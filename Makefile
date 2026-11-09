@@ -2,6 +2,11 @@ WITH_FUNCTION_AGENT_CORE=./scripts/with_function_agent_core.sh
 
 all: build
 
+# Validate the exact CI source pin and locked graph without compiling the SDK.
+.PHONY: check_function_agent_source_parity
+check_function_agent_source_parity:
+	@$(WITH_FUNCTION_AGENT_CORE) sh -c 'test "$$(cat .function-agent-core-staged)" = "$$(cat crates/function-agent-core/CEI_REVISION)" && $(CARGO) metadata --locked --format-version 1 >/dev/null'
+
 build:
 	@rm -rf dist
 	@$(WITH_FUNCTION_AGENT_CORE) poetry install --with=dev
@@ -76,9 +81,6 @@ check:
 test:
 	cd tests && ./run_tests.sh
 
-test_document_ai:
-	cd tests && ./run_tests.sh --document-ai
-
 test_sandbox:
 	@$(MAKE) build_cloud_sdk
 	cd tests/sandbox && poetry run python test_lifecycle.py -v
@@ -105,10 +107,39 @@ bump_version:
 	@test -n "$(VERSION)" || (echo "Usage: make bump_version VERSION=x.y.z" && exit 1)
 	@python3 .github/scripts/bump_version.py "$(VERSION)"
 
-.PHONY: all build build_proto build_cloud_sdk build_rust_py_client fmt check test test_document_ai test_sandbox test_function_executor_compatibility install-dev install-dev-release install-global build_release bump_version fs-posix-conformance
+.PHONY: all build build_proto build_cloud_sdk build_rust_py_client fmt check test test_sandbox test_function_executor_compatibility install-dev install-dev-release install-global build_release bump_version fs-posix-conformance
 
 # POSIX conformance for `tl fs mount` (Linux + FUSE + working credentials). Runs the ported
 # issue-#24 battery against a real mounted workspace, in fresh and snapshot-reattached phases.
 # Build tl first (cargo build -p tl) or point TL_BIN at a binary.
 fs-posix-conformance:
 	bash tests/fs-posix-conformance/run_conformance.sh
+
+# Filesystem placement wire contract and both public SDK wrappers (no cloud credentials).
+CARGO ?= cargo
+PYTHON ?= poetry run python
+.PHONY: test_filesystem_placement test_filesystem_placement_wrappers
+
+test_filesystem_placement:
+	@$(WITH_FUNCTION_AGENT_CORE) $(CARGO) test -p tensorlake --lib filesystem_region_
+	@$(WITH_FUNCTION_AGENT_CORE) $(CARGO) clippy -p tensorlake -p tensorlake-rust-cloud-sdk-py -p tensorlake-rust-cloud-sdk-node --all-targets --no-deps -- -D warnings
+
+test_filesystem_placement_wrappers:
+	PYTHONPATH=src $(PYTHON) -m unittest discover -s tests/filesystem -p 'test_filesystem_unit.py'
+	PYTHONPATH=src $(PYTHON) -m unittest tests.sandbox.test_file_systems
+	npm --prefix typescript run typecheck
+	npm --prefix typescript test
+
+# Socket-free wire checks complement the full placement retry/transport gate above.
+.PHONY: test_filesystem_placement_unit
+test_filesystem_placement_unit:
+	@$(WITH_FUNCTION_AGENT_CORE) $(CARGO) test -p tensorlake --lib artifact_storage::models::placement_tests
+	@$(WITH_FUNCTION_AGENT_CORE) $(CARGO) clippy -p tensorlake -p tensorlake-rust-cloud-sdk-py -p tensorlake-rust-cloud-sdk-node --all-targets --no-deps -- -D warnings
+
+# In-process wrapper checks; the full wrapper target retains the socket integration suite.
+.PHONY: test_filesystem_placement_wrapper_unit
+test_filesystem_placement_wrapper_unit:
+	PYTHONPATH=src $(PYTHON) -m unittest discover -s tests/filesystem -p 'test_filesystem_unit.py'
+	PYTHONPATH=src $(PYTHON) -m unittest tests.sandbox.test_file_systems
+	npm --prefix typescript run typecheck
+	npm --prefix typescript test -- --cache=false tests/filesystem.test.ts tests/sandbox.test.ts

@@ -1,12 +1,23 @@
 """Pydantic models for sandbox operations."""
 
+import json
 import warnings
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeVar
 from urllib.parse import urlparse, urlunparse
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_serializer
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    model_serializer,
+)
+
+from tensorlake._enums import ResponseEnum
 
 _SANDBOX_MANAGEMENT_PORT = 9501
 
@@ -41,8 +52,8 @@ def sandbox_url_from_ingress_endpoint(
     return urlunparse((parsed.scheme, netloc, "", "", "", ""))
 
 
-def _parse_timestamp(v: int | float | datetime | None) -> datetime | None:
-    """Convert a numeric timestamp to a UTC datetime.
+def _parse_timestamp(v: int | float | str | datetime | None) -> datetime | str | None:
+    """Convert numeric epochs to UTC datetimes; let Pydantic parse ISO strings.
 
     Handles seconds, milliseconds, and microseconds by checking magnitude.
     """
@@ -50,6 +61,13 @@ def _parse_timestamp(v: int | float | datetime | None) -> datetime | None:
         return None
     if isinstance(v, datetime):
         return v
+    if isinstance(v, str):
+        try:
+            v = float(v)
+        except ValueError:
+            # JSON serialization emits ISO timestamps. Leave those strings to
+            # the datetime validator, which also rejects malformed dates.
+            return v
     ts = float(v)
     if ts > 1e15:
         # Microseconds
@@ -90,13 +108,42 @@ class SandboxStatus(str, Enum):
     FAILED = "failed"
 
 
-class SnapshotStatus(str, Enum):
-    """Status of a snapshot."""
+class SandboxPendingReason(str, Enum):
+    """Why a pending sandbox is waiting (``pending_reason``).
+
+    The wire value is a snake_case string; unknown future reasons are kept as
+    plain strings on the models, so compare with ``.value`` or the string.
+    """
+
+    SCHEDULING = "scheduling"
+    WAITING_FOR_CONTAINER = "waiting_for_container"
+    NO_EXECUTORS_AVAILABLE = "no_executors_available"
+    NO_RESOURCES_AVAILABLE = "no_resources_available"
+    POOL_AT_CAPACITY = "pool_at_capacity"
+    MAX_CAPACITY_REACHED = "max_capacity_reached"
+    NO_EXECUTOR_FOR_SNAPSHOT_LOCATION = "no_executor_for_snapshot_location"
+    # The autoscaler reported that no fleet can ever place this shape.
+    UNPLACEABLE = "unplaceable"
+
+
+# Terminal ``termination_reason`` values introduced with asynchronous create.
+TERMINATION_REASON_NO_CAPACITY = "no_capacity"
+"""A ``max_pending_secs`` bound expired, or the shape is unplaceable."""
+
+TERMINATION_REASON_CANCELLED = "cancelled"
+"""A pending sandbox was deleted before it ran."""
+
+
+class SnapshotStatus(ResponseEnum):
+    """Status of a snapshot; future server values map to UNKNOWN."""
 
     IN_PROGRESS = "in_progress"
     LOCAL_READY = "local_ready"
     COMPLETED = "completed"
     FAILED = "failed"
+    DELETING = "deleting"
+    REPLICATING = "replicating"
+    UNKNOWN = "unknown"
 
 
 class SnapshotWaitCondition(str, Enum):
@@ -107,12 +154,11 @@ class SnapshotWaitCondition(str, Enum):
 
 
 def snapshot_satisfies_wait_condition(
-    status: SnapshotStatus | str,
+    status: SnapshotStatus,
     wait_until: SnapshotWaitCondition | str,
 ) -> bool:
     """Return whether a snapshot status satisfies the requested wait condition."""
 
-    status_value = status.value if isinstance(status, SnapshotStatus) else str(status)
     wait_value = (
         wait_until.value
         if isinstance(wait_until, SnapshotWaitCondition)
@@ -120,11 +166,11 @@ def snapshot_satisfies_wait_condition(
     )
 
     if wait_value == SnapshotWaitCondition.LOCAL_READY.value:
-        return status_value in (
-            SnapshotStatus.LOCAL_READY.value,
-            SnapshotStatus.COMPLETED.value,
+        return status in (
+            SnapshotStatus.LOCAL_READY,
+            SnapshotStatus.COMPLETED,
         )
-    return status_value == SnapshotStatus.COMPLETED.value
+    return status == SnapshotStatus.COMPLETED
 
 
 class SnapshotType(str, Enum):
@@ -135,7 +181,8 @@ class SnapshotType(str, Enum):
     - ``FILESYSTEM``: Capture filesystem state only. Sandboxes restored
       from this snapshot cold-boot from the snapshot tarball instead of
       warm-restoring VM state. Use this for sandbox image builds so that
-      the restored sandbox bypasses Firecracker's overlay-path constraints.
+      the restored sandbox bypasses the overlay-path constraints of non-CAS
+      sandboxes.
     """
 
     MEMORY = "memory"
@@ -154,14 +201,6 @@ class CheckpointType(str, Enum):
 
     MEMORY = "memory"
     FILESYSTEM = "filesystem"
-
-
-class ContainerResourcesInfo(BaseModel):
-    """Container resource configuration."""
-
-    cpus: float
-    memory_mb: int
-    disk_mb: int
 
 
 class GpuModel(str, Enum):
@@ -186,6 +225,24 @@ class GpuRequest(BaseModel):
 
 # Preserve the public name used by request/response models in older releases.
 GPUResources = GpuRequest
+
+
+class GpuAllocation(BaseModel):
+    """A reported GPU allocation, preserving the server's exact model identifier."""
+
+    count: int
+    model: str
+
+
+class ContainerResourcesInfo(BaseModel):
+    """Container resource configuration, including its GPU allocation."""
+
+    cpus: float
+    memory_mb: int
+    disk_mb: int
+    gpu_configs: list[GpuAllocation] | None = Field(
+        default=None, validation_alias=AliasChoices("gpu_configs", "gpus")
+    )
 
 
 class CreateSandboxResources(BaseModel):
@@ -387,14 +444,22 @@ class FileSystem(BaseModel):
 class CreateSandboxRequest(BaseModel):
     """Request payload for creating a sandbox."""
 
+    auto_resume: bool | None = None
+
     image: str | None = None
     resources: CreateSandboxResources | None = None
     timeout_secs: int | None = None
     entrypoint: list[str] | None = None
     network: NetworkConfig | None = None
     snapshot_id: str | None = None
+    allow_unauthenticated_access: bool | None = None
+    exposed_ports: list[int] | None = None
     name: str | None = None
     file_systems: list[FileSystemMount] | None = None
+    # ``False`` asks the server to answer as soon as the sandbox is durable
+    # (HTTP 202, ``state: pending``); unset is the blocking create.
+    wait: bool | None = None
+    max_pending_secs: int | None = None
 
     model_config = {"populate_by_name": True}
 
@@ -407,6 +472,45 @@ class ClaimSandboxRequest(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class ResizeStatus(str, Enum):
+    """Status of a live resource resize generation."""
+
+    PENDING = "pending"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+class ResizeErrorReason(str, Enum):
+    """Why a resize failed or its completion could not be observed."""
+
+    FAILED = "failed"
+    TIMEOUT = "timeout"
+    SUPERSEDED = "superseded"
+    INTERRUPTED = "interrupted"
+    INCOMPATIBLE_RESPONSE = "incompatible_response"
+
+
+class ResizeSandboxResources(BaseModel):
+    """Partial live resize targets, using the same names and units as create."""
+
+    cpus: float | None = None
+    memory_mb: int | None = None
+    disk_mb: int | None = None
+
+
+class SandboxResourceResizeInfo(BaseModel):
+    """Latest resize generation; SandboxInfo.resources is the confirmed allocation.
+
+    Known statuses use ResizeStatus; future server statuses remain plain strings
+    so the sandbox can still be fetched and inspected.
+    """
+
+    generation: int
+    requested: ContainerResourcesInfo
+    status: ResizeStatus | str = Field(union_mode="left_to_right")
+    error_message: str | None = None
+
+
 class UpdateSandboxRequest(BaseModel):
     """Request payload for updating a sandbox.
 
@@ -416,6 +520,9 @@ class UpdateSandboxRequest(BaseModel):
     :data:`CLEAR_NETWORK_POLICY` sentinel rather than this model.
     """
 
+    auto_resume: bool | None = None
+
+    resources: ResizeSandboxResources | None = None
     name: str | None = None
     allow_unauthenticated_access: bool | None = None
     exposed_ports: list[int] | None = None
@@ -437,11 +544,160 @@ class SandboxPoolRequest(BaseModel):
 # --- Response models ---
 
 
-class CreateSandboxResponse(BaseModel):
-    """Response from creating a sandbox."""
+class PendingSandbox(BaseModel):
+    """A sandbox requested with ``wait=False``: the handle returned by
+    ``Sandbox.create(..., wait=False)`` / ``SandboxClient.create(..., wait=False)``.
+
+    The sandbox is durable and starts whenever capacity allows. Collect it
+    with :meth:`ready`, look at it with :meth:`status`, or from any other
+    process with ``Sandbox.connect(sandbox_id)`` (which waits while it is
+    pending) or ``client.list()``. ``pending_reason`` is ``scheduling`` at
+    create time; the capacity reasons appear after the first scheduler pass.
+    A server that predates ``wait=False`` answers the blocking create's
+    shape instead, so ``state`` may already be ``running``.
+    """
 
     sandbox_id: str
-    status: SandboxStatus
+    name: str | None = None
+    state: SandboxStatus = Field(
+        default=SandboxStatus.PENDING,
+        validation_alias=AliasChoices("state", "status"),
+    )
+    pending_reason: str | None = None
+    routing_hint: str | None = None
+    ingress_endpoint: str | None = None
+    sandbox_url: str | None = None
+    reason: str | None = None
+    termination_reason: str | None = None
+    error_details: Any | None = None
+    trace_id: str | None = Field(default=None, exclude=True)
+
+    # Set by the client that issued the create; see ``_bind``.
+    _client: Any = PrivateAttr(default=None)
+    _proxy_url: str | None = PrivateAttr(default=None)
+    _request_timeout: float | None = PrivateAttr(default=None)
+    _requested_name: str | None = PrivateAttr(default=None)
+    _owns_sandbox: bool = PrivateAttr(default=False)
+
+    model_config = {"populate_by_name": True}
+
+    def _bind(
+        self,
+        client: Any,
+        *,
+        proxy_url: str | None,
+        request_timeout: float | None,
+        requested_name: str | None,
+        owns_sandbox: bool,
+    ) -> "PendingSandbox":
+        self._client = client
+        self._proxy_url = proxy_url
+        self._request_timeout = request_timeout
+        self._requested_name = requested_name
+        self._owns_sandbox = owns_sandbox
+        return self
+
+    def _require_client(self) -> Any:
+        if self._client is None:
+            raise RuntimeError(
+                "PendingSandbox is not bound to a client; use the handle returned "
+                "by create(wait=False)"
+            )
+        return self._client
+
+    def status(self) -> "SandboxInfo":
+        """Fetch the sandbox's current state with one ``GET``."""
+        return self._require_client().get(self.sandbox_id).value
+
+    def ready(
+        self,
+        timeout: float | None = None,
+        *,
+        poll_interval: float = 2.0,
+        cancel_on_timeout: bool = False,
+    ) -> "Any":
+        """Wait for the sandbox to be running and return a connected ``Sandbox``.
+
+        Polls ``GET /sandboxes/{id}`` every ``poll_interval`` seconds. Call it
+        again after a ``SandboxPending`` to keep waiting.
+
+        Args:
+            timeout: Seconds to wait; defaults to the client request timeout.
+                ``0`` observes the current state once.
+            poll_interval: Seconds between polls (default 2).
+            cancel_on_timeout: Delete the sandbox when ``timeout`` runs out
+                while it is still pending, then raise ``SandboxError``
+                (the pre-ADR-0086 behaviour). Default False.
+
+        Raises:
+            SandboxPending: ``timeout`` elapsed while the sandbox was still
+                pending. It keeps its place in the queue; the exception
+                carries ``sandbox_id`` and ``pending_reason``.
+            SandboxError: The sandbox settled somewhere else: ``terminated``
+                or ``failed`` (``reason`` is the server's, such as
+                ``no_capacity`` or ``cancelled``), or ``suspended``.
+        """
+        client = self._require_client()
+        budget = client._request_timeout if timeout is None else timeout
+        observed = client._wait_for_sandbox(self.sandbox_id, budget, poll_interval)
+        return client._settle_wait(
+            observed,
+            budget=budget,
+            proxy_url=self._proxy_url,
+            request_timeout=self._request_timeout,
+            cancel_on_timeout=cancel_on_timeout,
+            requested_name=self._requested_name,
+            owns_sandbox=self._owns_sandbox,
+            trace_id=self.trace_id,
+        )
+
+
+class AsyncPendingSandbox(PendingSandbox):
+    """Async mirror of :class:`PendingSandbox`: the handle returned by
+    ``AsyncSandbox.create(..., wait=False)`` /
+    ``AsyncSandboxClient.create(..., wait=False)``."""
+
+    async def status(self) -> "SandboxInfo":  # type: ignore[override]
+        """Fetch the sandbox's current state with one ``GET``."""
+        return (await self._require_client().get(self.sandbox_id)).value
+
+    async def ready(  # type: ignore[override]
+        self,
+        timeout: float | None = None,
+        *,
+        poll_interval: float = 2.0,
+        cancel_on_timeout: bool = False,
+    ) -> "Any":
+        """Wait for the sandbox to be running and return a connected
+        ``AsyncSandbox``; see :meth:`PendingSandbox.ready`."""
+        client = self._require_client()
+        budget = client._request_timeout if timeout is None else timeout
+        observed = await client._wait_for_sandbox(
+            self.sandbox_id, budget, poll_interval
+        )
+        return await client._settle_wait(
+            observed,
+            budget=budget,
+            proxy_url=self._proxy_url,
+            request_timeout=self._request_timeout,
+            cancel_on_timeout=cancel_on_timeout,
+            requested_name=self._requested_name,
+            owns_sandbox=self._owns_sandbox,
+            trace_id=self.trace_id,
+        )
+
+
+class CreateSandboxResponse(BaseModel):
+    """Response from a blocking create or a pool claim.
+
+    The server waits for readiness for at most the request timeout and can
+    already report ``running``; a ``pending`` answer carries a
+    ``pending_reason``. Use ``connect(sandbox_id)`` to wait for a pending
+    sandbox, or ``create(..., wait=False)`` for a :class:`PendingSandbox`.
+    """
+
+    sandbox_id: str
+    status: SandboxStatus = Field(validation_alias=AliasChoices("status", "state"))
     reason: str | None = None
     routing_hint: str | None = None
     ingress_endpoint: str | None = None
@@ -449,6 +705,9 @@ class CreateSandboxResponse(BaseModel):
     name: str | None = None
     termination_reason: str | None = None
     error_details: Any | None = None
+    pending_reason: str | None = None
+
+    model_config = {"populate_by_name": True}
 
 
 class CopiedSandboxResponse(BaseModel):
@@ -479,10 +738,21 @@ class CopySandboxResponse(BaseModel):
 class SandboxInfo(BaseModel):
     """Full sandbox information."""
 
+    auto_resume: bool = True
+
     sandbox_id: str = Field(alias="id")
     namespace: str
     status: SandboxStatus
     image: str | None = None
+    runtime: str | None = Field(
+        default=None,
+        description=(
+            "The runtime the server chose for this sandbox: 'firecracker', "
+            "'cloud-hypervisor' or 'gvisor'. Informational only; it is never "
+            "sent and is 'firecracker' when the server recorded none."
+        ),
+    )
+    resource_resize: SandboxResourceResizeInfo | None = None
     resources: ContainerResourcesInfo
     timeout_secs: int | None = None
     entrypoint: list[str] | None = None
@@ -494,6 +764,7 @@ class SandboxInfo(BaseModel):
     outcome: str | None = None
     termination_reason: str | None = None
     error_details: Any | None = None
+    pending_reason: str | None = None
     created_at: OptionalTimestamp = None
     terminated_at: OptionalTimestamp = None
     name: str | None = None
@@ -619,22 +890,53 @@ class ListSandboxPoolsResponse(BaseModel):
 
 # --- Snapshot models ---
 
+SnapshotResponseT = TypeVar("SnapshotResponseT", bound="_SnapshotResponse")
 
-class CreateSnapshotResponse(BaseModel):
+
+class _SnapshotResponse(BaseModel):
+    status: SnapshotStatus
+    raw: dict[str, Any] = Field(default_factory=dict, repr=False, exclude=True)
+
+    @classmethod
+    def from_response(
+        cls: type[SnapshotResponseT], payload: dict | str
+    ) -> SnapshotResponseT:
+        raw = json.loads(payload) if isinstance(payload, str) else payload
+        if not isinstance(raw, dict):
+            raise ValueError("snapshot response must be a JSON object")
+        if raw.get("status") is None:
+            raise ValueError("snapshot response must include status")
+        return cls.model_validate(
+            {
+                **raw,
+                "status": SnapshotStatus.from_response(raw["status"]),
+                "raw": dict(raw),
+            }
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        return all(
+            getattr(self, name) == getattr(other, name)
+            for name in type(self).model_fields
+            if name != "raw"
+        )
+
+
+class CreateSnapshotResponse(_SnapshotResponse):
     """Response from creating a snapshot."""
 
     snapshot_id: str
-    status: SnapshotStatus
 
 
-class SnapshotInfo(BaseModel):
+class SnapshotInfo(_SnapshotResponse):
     """Full snapshot information."""
 
     snapshot_id: str = Field(alias="id")
     namespace: str
     sandbox_id: str
     base_image: str | None = None
-    status: SnapshotStatus
     snapshot_type: SnapshotType | None = None
     error: str | None = None
     snapshot_uri: str | None = None
@@ -649,7 +951,21 @@ class SnapshotInfo(BaseModel):
 class ListSnapshotsResponse(BaseModel):
     """Response from listing snapshots (internal use)."""
 
-    snapshots: list[SnapshotInfo]
+    snapshots: list[SnapshotInfo] = Field(default_factory=list)
+
+    @classmethod
+    def from_response(cls, payload: dict | str) -> "ListSnapshotsResponse":
+        raw = json.loads(payload) if isinstance(payload, str) else payload
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, dict):
+            raise ValueError("snapshot response must contain a snapshots list")
+        snapshots = raw.get("snapshots")
+        if snapshots is None:
+            snapshots = []
+        if not isinstance(snapshots, list):
+            raise ValueError("snapshot response must contain a snapshots list")
+        return cls(snapshots=[SnapshotInfo.from_response(item) for item in snapshots])
 
 
 class SandboxLogLevel(str, Enum):
@@ -907,9 +1223,32 @@ class ListDirectoryResponse(BaseModel):
     entries: list[DirectoryEntry]
 
 
+class CommandExitReason(str, Enum):
+    """Why a command run with ``Sandbox.run`` ended."""
+
+    EXITED = "exited"
+    """The process exited on its own; ``exit_code`` is its exit status."""
+    SIGNALED = "signaled"
+    """The process was killed by a signal; ``exit_code`` is ``-signal``."""
+    OOM_KILLED = "oom_killed"
+    """The kernel OOM killer terminated the process (``exit_code`` is ``-9``)."""
+    TIMED_OUT = "timed_out"
+    """The run's ``timeout`` expired and the sandbox killed the process
+    (``exit_code`` is ``-9``)."""
+
+
 class CommandResult(BaseModel):
     """Result of running a command to completion."""
 
     exit_code: int
     stdout: str
     stderr: str
+    reason: CommandExitReason | None = None
+    """Why the command ended. ``Sandbox.run`` always sets it; sandboxes that
+    predate timeout reporting never report ``TIMED_OUT``, so a timed-out run
+    on them shows as ``SIGNALED``."""
+
+    @property
+    def timed_out(self) -> bool:
+        """True when the run's ``timeout`` expired and the process was killed."""
+        return self.reason == CommandExitReason.TIMED_OUT

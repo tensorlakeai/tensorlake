@@ -11,10 +11,13 @@ import asyncio
 import json
 import os
 import warnings
-from typing import TYPE_CHECKING
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Literal, overload
 from urllib.parse import urlparse
 
 from tensorlake._tracing import USER_AGENT, Traced, TracedIterator
+
+from ._resize import resize_resources, validate_resize_wait
 
 if TYPE_CHECKING:
     from .async_sandbox import AsyncSandbox
@@ -22,7 +25,9 @@ if TYPE_CHECKING:
 from . import _defaults
 from .client import (
     _RUST_SANDBOX_CLIENT_AVAILABLE,
+    DEFAULT_WAIT_POLL_INTERVAL_SEC,
     RustCloudSandboxClient,
+    _build_create_request,
     _build_gpu_resources,
     _explicit_proxy_url_override,
     _normalize_log_levels,
@@ -31,7 +36,7 @@ from .client import (
     _raise_as_sandbox_error,
     _resolve_sandbox_identifier,
     _rust_status_code,
-    _startup_failure_message,
+    _startup_failure,
     _unsupported_request_timeout_kwarg,
 )
 from .exceptions import (
@@ -41,15 +46,16 @@ from .exceptions import (
     SandboxError,
     SandboxNotFoundError,
     SandboxNotRoutableError,
+    SandboxPending,
 )
 from .models import (
     CLEAR_NETWORK_POLICY,
     ArchivedSandboxInfo,
+    AsyncPendingSandbox,
     ClaimSandboxRequest,
     ClearNetworkPolicy,
     CopySandboxResponse,
     CreateSandboxPoolResponse,
-    CreateSandboxRequest,
     CreateSandboxResources,
     CreateSandboxResponse,
     CreateSnapshotResponse,
@@ -235,6 +241,7 @@ class AsyncSandboxClient:
 
     # --- Sandbox lifecycle ---
 
+    @overload
     async def create(
         self,
         image: str | None = None,
@@ -252,37 +259,116 @@ class AsyncSandboxClient:
         name: str | None = None,
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
-    ) -> Traced[CreateSandboxResponse]:
-        _validate_mount_snapshot_pins(file_systems)
-        _validate_mount_owners(file_systems)
-        network = None
-        if not allow_internet_access or allow_out is not None or deny_out is not None:
-            network = NetworkConfig(
+        max_pending_secs: int | None = None,
+        wait: Literal[True] = True,
+        auto_resume: bool | None = None,
+        *,
+        allow_unauthenticated_access: bool | None = None,
+        exposed_ports: list[int] | None = None,
+    ) -> Traced[CreateSandboxResponse]: ...
+
+    @overload
+    async def create(
+        self,
+        image: str | None = None,
+        cpus: float | None = None,
+        memory_mb: int | None = None,
+        disk_mb: int | None = None,
+        gpus: int | None = None,
+        gpu_model: GpuModel | str | None = None,
+        timeout_secs: int | None = None,
+        entrypoint: list[str] | None = None,
+        allow_internet_access: bool = True,
+        allow_out: list[str] | None = None,
+        deny_out: list[str] | None = None,
+        snapshot_id: str | None = None,
+        name: str | None = None,
+        file_systems: list[FileSystemMount] | None = None,
+        gpu: GpuRequest | None = None,
+        max_pending_secs: int | None = None,
+        *,
+        wait: Literal[False],
+        auto_resume: bool | None = None,
+        allow_unauthenticated_access: bool | None = None,
+        exposed_ports: list[int] | None = None,
+    ) -> AsyncPendingSandbox: ...
+
+    async def create(
+        self,
+        image: str | None = None,
+        cpus: float | None = None,
+        memory_mb: int | None = None,
+        disk_mb: int | None = None,
+        gpus: int | None = None,
+        gpu_model: GpuModel | str | None = None,
+        timeout_secs: int | None = None,
+        entrypoint: list[str] | None = None,
+        allow_internet_access: bool = True,
+        allow_out: list[str] | None = None,
+        deny_out: list[str] | None = None,
+        snapshot_id: str | None = None,
+        name: str | None = None,
+        file_systems: list[FileSystemMount] | None = None,
+        gpu: GpuRequest | None = None,
+        max_pending_secs: int | None = None,
+        wait: bool = True,
+        auto_resume: bool | None = None,
+        *,
+        allow_unauthenticated_access: bool | None = None,
+        exposed_ports: list[int] | None = None,
+    ) -> "Traced[CreateSandboxResponse] | AsyncPendingSandbox":
+        """Create a new standalone sandbox.
+
+        Async mirror of :meth:`SandboxClient.create`. With ``wait=True`` (the
+        default) the server waits for readiness for at most the request
+        timeout and answers the blocking create's record; with
+        ``wait=False`` it answers as soon as the sandbox is durable and this
+        returns an :class:`AsyncPendingSandbox` at once: ``await pending.ready()`` waits
+        for it, ``await pending.status()`` looks at it. Give it a ``name``
+        when a retry must not create a second sandbox.
+        """
+        if not wait:
+            return await self._request_pending(
+                image=image,
+                cpus=cpus,
+                memory_mb=memory_mb,
+                disk_mb=disk_mb,
+                gpus=gpus,
+                gpu_model=gpu_model,
+                timeout_secs=timeout_secs,
+                entrypoint=entrypoint,
                 allow_internet_access=allow_internet_access,
-                allow_out=allow_out or [],
-                deny_out=deny_out or [],
+                allow_out=allow_out,
+                deny_out=deny_out,
+                snapshot_id=snapshot_id,
+                allow_unauthenticated_access=allow_unauthenticated_access,
+                exposed_ports=exposed_ports,
+                name=name,
+                file_systems=file_systems,
+                gpu=gpu,
+                max_pending_secs=max_pending_secs,
+                auto_resume=auto_resume,
             )
-        if snapshot_id is None:
-            cpus = 1.0 if cpus is None else cpus
-            memory_mb = 1024 if memory_mb is None else memory_mb
-        resources = CreateSandboxResources(
+        request_model = _build_create_request(
+            image=image,
             cpus=cpus,
             memory_mb=memory_mb,
             disk_mb=disk_mb,
-            gpus=_build_gpu_resources(gpus, gpu_model, gpu),
-        )
-        if all(value is None for value in resources.model_dump().values()):
-            resources = None
-
-        request_model = CreateSandboxRequest(
-            image=image,
-            resources=resources,
+            gpus=gpus,
+            gpu_model=gpu_model,
             timeout_secs=timeout_secs,
             entrypoint=entrypoint,
-            network=network,
+            allow_internet_access=allow_internet_access,
+            allow_out=allow_out,
+            deny_out=deny_out,
             snapshot_id=snapshot_id,
+            allow_unauthenticated_access=allow_unauthenticated_access,
+            exposed_ports=exposed_ports,
             name=name,
             file_systems=file_systems,
+            gpu=gpu,
+            max_pending_secs=max_pending_secs,
+            auto_resume=auto_resume,
         )
         try:
             trace_id, response_json = await self._rust_client.create_sandbox_async(
@@ -295,6 +381,187 @@ class AsyncSandboxClient:
             )
         except Exception as e:
             _raise_as_sandbox_error(e)
+
+    async def _create_and_wait(
+        self, **create_args: Any
+    ) -> Traced[CreateSandboxResponse]:
+        """Async mirror of :meth:`SandboxClient._create_and_wait`."""
+        request_model = _build_create_request(**create_args)
+        try:
+            trace_id, response_json = (
+                await self._rust_client.create_sandbox_and_wait_async(
+                    request_json=request_model.model_dump_json(
+                        by_alias=True, exclude_none=True
+                    )
+                )
+            )
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+        return Traced(
+            trace_id, CreateSandboxResponse.model_validate_json(response_json)
+        )
+
+    async def _request_pending(
+        self,
+        image: str | None = None,
+        cpus: float | None = None,
+        memory_mb: int | None = None,
+        disk_mb: int | None = None,
+        gpus: int | None = None,
+        gpu_model: GpuModel | str | None = None,
+        timeout_secs: int | None = None,
+        entrypoint: list[str] | None = None,
+        allow_internet_access: bool = True,
+        allow_out: list[str] | None = None,
+        deny_out: list[str] | None = None,
+        snapshot_id: str | None = None,
+        name: str | None = None,
+        file_systems: list[FileSystemMount] | None = None,
+        gpu: GpuRequest | None = None,
+        max_pending_secs: int | None = None,
+        proxy_url: str | None = None,
+        request_timeout: float | None = None,
+        owns_sandbox: bool = False,
+        auto_resume: bool | None = None,
+        *,
+        allow_unauthenticated_access: bool | None = None,
+        exposed_ports: list[int] | None = None,
+    ) -> AsyncPendingSandbox:
+        """Send the create with ``wait=False`` and return the pending handle,
+        bound to this client so ``ready()`` / ``status()`` work."""
+        request_model = _build_create_request(
+            image=image,
+            cpus=cpus,
+            memory_mb=memory_mb,
+            disk_mb=disk_mb,
+            gpus=gpus,
+            gpu_model=gpu_model,
+            timeout_secs=timeout_secs,
+            entrypoint=entrypoint,
+            allow_internet_access=allow_internet_access,
+            allow_out=allow_out,
+            deny_out=deny_out,
+            snapshot_id=snapshot_id,
+            allow_unauthenticated_access=allow_unauthenticated_access,
+            exposed_ports=exposed_ports,
+            name=name,
+            file_systems=file_systems,
+            gpu=gpu,
+            max_pending_secs=max_pending_secs,
+            auto_resume=auto_resume,
+            wait=False,
+        )
+        try:
+            trace_id, response_json = (
+                await self._rust_client.create_sandbox_no_wait_async(
+                    request_json=request_model.model_dump_json(
+                        by_alias=True, exclude_none=True
+                    )
+                )
+            )
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+        pending = AsyncPendingSandbox.model_validate_json(response_json)
+        pending.trace_id = trace_id
+        return pending._bind(
+            self,
+            proxy_url=proxy_url,
+            request_timeout=request_timeout,
+            requested_name=name,
+            owns_sandbox=owns_sandbox,
+        )
+
+    async def _wait_for_sandbox(
+        self,
+        sandbox_id: str,
+        timeout: float,
+        poll_interval: float,
+    ) -> Traced[SandboxInfo]:
+        """Poll ``get`` every ``poll_interval`` seconds until the sandbox
+        leaves ``pending`` or ``timeout`` elapses, returning the last
+        observation. Never raises for a timeout and never deletes."""
+        if timeout < 0:
+            raise SandboxError("timeout must be non-negative")
+        if poll_interval <= 0:
+            raise SandboxError("poll_interval must be positive")
+        try:
+            trace_id, response_json = await self._rust_client.wait_for_sandbox_async(
+                sandbox_id=sandbox_id,
+                timeout_sec=float(timeout),
+                poll_interval_sec=float(poll_interval),
+            )
+            return Traced(trace_id, SandboxInfo.model_validate_json(response_json))
+        except Exception as e:
+            if _rust_status_code(e) == 404:
+                raise SandboxNotFoundError(sandbox_id) from None
+            _raise_as_sandbox_error(e)
+
+    async def _settle_wait(
+        self,
+        observed: Traced[SandboxInfo],
+        *,
+        budget: float,
+        proxy_url: str | None,
+        request_timeout: float | None,
+        cancel_on_timeout: bool,
+        requested_name: str | None = None,
+        owns_sandbox: bool = False,
+        trace_id: str | None = None,
+    ) -> "AsyncSandbox":
+        """Turn the last observed sandbox state into a handle or an error."""
+        status = observed.status
+        sandbox_id = observed.sandbox_id
+        if status == SandboxStatus.PENDING:
+            if cancel_on_timeout:
+                try:
+                    await self.delete(sandbox_id)
+                except Exception:
+                    pass
+                raise SandboxError(
+                    f"Sandbox {sandbox_id} did not start within {budget:g}s",
+                    reason=observed.pending_reason,
+                    sandbox_id=sandbox_id,
+                )
+            raise SandboxPending(
+                sandbox_id,
+                pending_reason=observed.pending_reason,
+                timeout=budget,
+            )
+        if status == SandboxStatus.RUNNING:
+            sandbox = await self.connect(
+                sandbox_id,
+                proxy_url=proxy_url,
+                routing_hint=observed.routing_hint,
+                request_timeout=request_timeout,
+                _routing_info=observed.value,
+            )
+            sandbox._sandbox_id = sandbox_id
+            sandbox._owns_sandbox = owns_sandbox
+            sandbox._lifecycle_client = self
+            sandbox._trace_id = trace_id or observed.trace_id
+            sandbox._cached_info = observed.value
+            if observed.name is None and requested_name is not None:
+                sandbox._cached_info = observed.value.model_copy(
+                    update={"name": requested_name}
+                )
+            return sandbox
+        if status in (SandboxStatus.TERMINATED, SandboxStatus.FAILED):
+            raise _startup_failure(
+                sandbox_id,
+                status,
+                error_details=observed.error_details,
+                termination_reason=observed.termination_reason,
+            )
+        raise SandboxError(
+            f"Sandbox {sandbox_id} is {status.value}, not running; "
+            + (
+                "resume it to run it again"
+                if status == SandboxStatus.SUSPENDED
+                else "wait for it to settle"
+            ),
+            reason=status.value,
+            sandbox_id=sandbox_id,
+        )
 
     async def claim(
         self,
@@ -416,10 +683,85 @@ class AsyncSandboxClient:
         sandbox_id: str,
         name: str | None = None,
         *,
+        cpus: float | None = None,
+        memory_mb: int | None = None,
+        disk_mb: int | None = None,
+        wait: bool = True,
+        timeout: float = 300,
+        poll_interval: float = 1.0,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        auto_resume: bool | None = None,
         network: NetworkConfig | ClearNetworkPolicy | None = None,
     ) -> Traced[SandboxInfo]:
+        """Update sandbox properties, including auto_resume while suspended.
+
+        Resource names and units match create. Which runtimes and dimensions
+        support a live resize is decided by the server, whose policy error is
+        raised unchanged. Resize requires a running sandbox and cannot be mixed
+        with name, proxy, or network changes. Omitted dimensions retain their
+        confirmed allocation.
+        Integer-valued floats such as 2048.0 are accepted for memory and disk;
+        fractional values and booleans are rejected without rounding.
+
+        If all targets already match, no update is sent. The returned resources
+        are current, but resource_resize can be None or describe an earlier
+        operation, including a failed one. Wait options are ignored when no
+        resource targets are supplied.
+
+        Args:
+            sandbox_id: ID or name of the sandbox to update.
+            name: New sandbox name. Naming an ephemeral sandbox makes it
+                non-ephemeral and enables suspend/resume.
+            cpus: Finite positive whole-vCPU target, using create's CPU units.
+            memory_mb: Positive integer memory target in MiB.
+            disk_mb: Positive integer root disk target in MiB; cannot shrink
+                below the current confirmed disk size.
+            wait: Wait for resize completion (default True). False returns
+                admission; use wait_for_resource_resize() to continue later.
+            timeout: Maximum seconds to wait for resize completion (default
+                300). Does not change sandbox lifetime or cancel the resize.
+                Zero checks once. Ignored when wait is False.
+            poll_interval: Seconds between resize polls (default 1.0); must
+                be positive. Ignored when wait is False.
+            allow_unauthenticated_access: Whether exposed user ports should be
+                reachable without Tensorlake auth.
+            auto_resume: Omit to keep the current flag. False requires a named
+                sandbox. May be changed while suspended without waking it;
+                cannot be combined with resource resizing.
+            exposed_ports: User ports routable through the sandbox proxy.
+                Port 9501 is reserved for sandbox management.
+            network: Egress network policy. Omit to leave it unchanged, pass a
+                NetworkConfig to replace it atomically, or CLEAR_NETWORK_POLICY
+                to restore unrestricted egress. Unresolvable destinations
+                reject the update and leave the previous policy enforced.
+
+        Returns:
+            Traced[SandboxInfo] with confirmed resources and the latest resize
+            metadata, which may belong to an earlier operation for a no-op.
+
+        Raises:
+            SandboxResizeError: The resize failed, timed out, was interrupted,
+                was superseded, or returned incompatible completion metadata.
+                Carries generation, reason, and confirmed_resources.
+            SandboxError: Invalid targets, wait options, or mixed update fields.
+            SandboxNotFoundError: The sandbox does not exist.
+            RemoteAPIError: The API rejected the request.
+            SandboxConnectionError: The server is unreachable.
+        """
+        resources = resize_resources(cpus, memory_mb, disk_mb)
+        if resources is not None:
+            validate_resize_wait(timeout, poll_interval)
+            if (
+                name is not None
+                or allow_unauthenticated_access is not None
+                or exposed_ports is not None
+                or auto_resume is not None
+                or network is not None
+            ):
+                raise SandboxError(
+                    "resources cannot be combined with other sandbox update fields"
+                )
         normalized_ports = (
             _normalize_user_ports(exposed_ports) if exposed_ports is not None else None
         )
@@ -429,14 +771,18 @@ class AsyncSandboxClient:
             name is None
             and allow_unauthenticated_access is None
             and normalized_ports is None
+            and auto_resume is None
             and network_config is None
             and not clearing_network
+            and resources is None
         ):
             raise SandboxError("At least one sandbox update field must be provided.")
         request = UpdateSandboxRequest(
+            resources=resources,
             name=name,
             allow_unauthenticated_access=allow_unauthenticated_access,
             exposed_ports=normalized_ports,
+            auto_resume=auto_resume,
             network=network_config,
         )
         # exclude_none omits an unset policy (keep); CLEAR must reach the wire
@@ -444,10 +790,61 @@ class AsyncSandboxClient:
         payload = json.loads(request.model_dump_json(exclude_none=True))
         if clearing_network:
             payload["network"] = None
+        wait_options = (
+            dict(wait=wait, timeout_sec=timeout, poll_interval_sec=poll_interval)
+            if resources is not None
+            else {}
+        )
         try:
             trace_id, response_json = await self._rust_client.update_sandbox_async(
                 sandbox_id=sandbox_id,
                 request_json=json.dumps(payload),
+                **wait_options,
+            )
+            return Traced(trace_id, SandboxInfo.model_validate_json(response_json))
+        except Exception as e:
+            if _rust_status_code(e) == 404:
+                raise SandboxNotFoundError(sandbox_id) from None
+            _raise_as_sandbox_error(e)
+
+    async def wait_for_resource_resize(
+        self,
+        sandbox_id: str,
+        generation: int,
+        *,
+        timeout: float = 300,
+        poll_interval: float = 1.0,
+    ) -> Traced[SandboxInfo]:
+        """Wait for an exact resize generation without submitting another update.
+
+        Args:
+            sandbox_id: ID or name of the sandbox to observe.
+            generation: Positive generation returned by the update or timeout error.
+            timeout: Maximum wait in seconds (default 300). Timeout never
+                cancels the resize; call this method again to keep waiting.
+                Zero checks once.
+            poll_interval: Positive seconds between polls (default 1.0).
+
+        Returns:
+            Traced[SandboxInfo] with the completed generation's confirmed resources.
+
+        Raises:
+            SandboxResizeError: Failure, timeout, interruption, superseding, or
+                incompatible metadata; includes the last confirmed_resources.
+            SandboxError: Invalid generation or wait options.
+            SandboxNotFoundError: The sandbox does not exist.
+            RemoteAPIError: The API rejected the request.
+            SandboxConnectionError: The server is unreachable.
+        """
+        validate_resize_wait(timeout, poll_interval, generation)
+        try:
+            trace_id, response_json = (
+                await self._rust_client.wait_for_resource_resize_async(
+                    sandbox_id=sandbox_id,
+                    generation=generation,
+                    timeout_sec=timeout,
+                    poll_interval_sec=poll_interval,
+                )
             )
             return Traced(trace_id, SandboxInfo.model_validate_json(response_json))
         except Exception as e:
@@ -642,27 +1039,18 @@ class AsyncSandboxClient:
         timeout: float = 300,
         poll_interval: float = 1.0,
     ) -> Traced[None]:
-        try:
-            trace_id = await self._rust_client.suspend_sandbox_async(
-                sandbox_id=sandbox_id
-            )
-        except Exception as e:
-            if _rust_status_code(e) == 404:
-                raise SandboxNotFoundError(sandbox_id) from None
-            _raise_as_sandbox_error(e)
-        if not wait:
-            return Traced(trace_id, None)
-        deadline = asyncio.get_running_loop().time() + timeout
-        while asyncio.get_running_loop().time() < deadline:
-            info = (await self.get(sandbox_id)).value
-            if info.status == SandboxStatus.SUSPENDED:
-                return Traced(trace_id, None)
-            if info.status == SandboxStatus.TERMINATED:
-                raise SandboxError(
-                    f"Sandbox {sandbox_id!r} terminated while waiting for suspend"
-                )
-            await asyncio.sleep(poll_interval)
-        raise SandboxError(f"Sandbox {sandbox_id!r} did not suspend within {timeout}s")
+        return await self._change_lifecycle(
+            sandbox_id,
+            "suspend",
+            SandboxStatus.SUSPENDED,
+            lambda: self._rust_client.suspend_sandbox_async(sandbox_id=sandbox_id),
+            lambda wait_sec: self._rust_client.suspend_sandbox_and_wait_async(
+                sandbox_id=sandbox_id, wait_sec=wait_sec
+            ),
+            wait,
+            timeout,
+            poll_interval,
+        )
 
     async def resume(
         self,
@@ -671,27 +1059,60 @@ class AsyncSandboxClient:
         timeout: float = 300,
         poll_interval: float = 1.0,
     ) -> Traced[None]:
-        try:
-            trace_id = await self._rust_client.resume_sandbox_async(
-                sandbox_id=sandbox_id
-            )
-        except Exception as e:
-            if _rust_status_code(e) == 404:
-                raise SandboxNotFoundError(sandbox_id) from None
-            _raise_as_sandbox_error(e)
-        if not wait:
-            return Traced(trace_id, None)
+        return await self._change_lifecycle(
+            sandbox_id,
+            "resume",
+            SandboxStatus.RUNNING,
+            lambda: self._rust_client.resume_sandbox_async(sandbox_id=sandbox_id),
+            lambda wait_sec: self._rust_client.resume_sandbox_and_wait_async(
+                sandbox_id=sandbox_id, wait_sec=wait_sec
+            ),
+            wait,
+            timeout,
+            poll_interval,
+        )
+
+    async def _change_lifecycle(
+        self,
+        sandbox_id: str,
+        action: str,
+        target: SandboxStatus,
+        send: Callable[[], Awaitable[str]],
+        send_and_wait: Callable[[float], Awaitable[tuple[str, bool]]],
+        wait: bool,
+        timeout: float,
+        poll_interval: float,
+    ) -> Traced[None]:
+        """Async mirror of :meth:`SandboxClient._change_lifecycle`."""
         deadline = asyncio.get_running_loop().time() + timeout
+        try:
+            if not wait:
+                return Traced(await send(), None)
+            trace_id, settled = await send_and_wait(timeout)
+        except Exception as e:
+            status_code = _rust_status_code(e)
+            if status_code == 404:
+                raise SandboxNotFoundError(sandbox_id) from None
+            if status_code != 409:
+                _raise_as_sandbox_error(e)
+            # The request failed or another one superseded it. A concurrent
+            # request may still have reached the target.
+            info = await self.get(sandbox_id)
+            if info.value.status == target:
+                return Traced(info.trace_id, None)
+            _raise_as_sandbox_error(e)
+        if settled:
+            return Traced(trace_id, None)
         while asyncio.get_running_loop().time() < deadline:
             info = (await self.get(sandbox_id)).value
-            if info.status == SandboxStatus.RUNNING:
+            if info.status == target:
                 return Traced(trace_id, None)
             if info.status == SandboxStatus.TERMINATED:
                 raise SandboxError(
-                    f"Sandbox {sandbox_id!r} terminated while waiting for resume"
+                    f"Sandbox {sandbox_id!r} terminated while waiting for {action}"
                 )
             await asyncio.sleep(poll_interval)
-        raise SandboxError(f"Sandbox {sandbox_id!r} did not resume within {timeout}s")
+        raise SandboxError(f"Sandbox {sandbox_id!r} did not {action} within {timeout}s")
 
     # --- Snapshots ---
 
@@ -707,9 +1128,7 @@ class AsyncSandboxClient:
                     snapshot_type.value if snapshot_type is not None else None
                 ),
             )
-            return Traced(
-                trace_id, CreateSnapshotResponse.model_validate_json(response_json)
-            )
+            return Traced(trace_id, CreateSnapshotResponse.from_response(response_json))
         except Exception as e:
             if _rust_status_code(e) == 404:
                 raise SandboxNotFoundError(sandbox_id) from None
@@ -720,7 +1139,7 @@ class AsyncSandboxClient:
             trace_id, response_json = await self._rust_client.get_snapshot_json_async(
                 snapshot_id=snapshot_id
             )
-            return Traced(trace_id, SnapshotInfo.model_validate_json(response_json))
+            return Traced(trace_id, SnapshotInfo.from_response(response_json))
         except Exception as e:
             _raise_as_sandbox_error(e)
 
@@ -729,7 +1148,20 @@ class AsyncSandboxClient:
             trace_id, response_json = (
                 await self._rust_client.list_snapshots_json_async()
             )
-            data = ListSnapshotsResponse.model_validate(json.loads(response_json))
+            data = ListSnapshotsResponse.from_response(response_json)
+            return TracedIterator(trace_id, data.snapshots)
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
+    async def list_sandbox_snapshots(
+        self, sandbox_id: str
+    ) -> TracedIterator[SnapshotInfo]:
+        """List snapshots taken from one sandbox (its ID or name)."""
+        try:
+            trace_id, response_json = (
+                await self._rust_client.list_sandbox_snapshots_json_async(sandbox_id)
+            )
+            data = ListSnapshotsResponse.from_response(response_json)
             return TracedIterator(trace_id, data.snapshots)
         except Exception as e:
             _raise_as_sandbox_error(e)
@@ -766,6 +1198,10 @@ class AsyncSandboxClient:
                 raise SandboxError(
                     f"Snapshot {traced_create.snapshot_id} failed: {traced_info.error}"
                 )
+            if traced_info.status == SnapshotStatus.DELETING:
+                raise SandboxError(
+                    f"Snapshot {traced_create.snapshot_id} is being deleted"
+                )
             await asyncio.sleep(poll_interval)
         raise SandboxError(
             f"Snapshot {traced_create.snapshot_id} did not reach {wait_condition.value} within {timeout}s"
@@ -784,6 +1220,9 @@ class AsyncSandboxClient:
         max_containers: int | None = None,
         warm_containers: int | None = None,
         network: NetworkConfig | ClearNetworkPolicy | None = None,
+        gpus: int | None = None,
+        gpu_model: GpuModel | str | None = None,
+        gpu: GpuRequest | None = None,
     ) -> Traced[CreateSandboxPoolResponse]:
         """Create a sandbox pool.
 
@@ -791,6 +1230,11 @@ class AsyncSandboxClient:
         policy can be replaced later with ``update_pool``. Omit ``disk_mb`` to
         use the registered image's root disk size, or set it to grow a
         filesystem-only image.
+
+        Set ``gpus`` (with optional ``gpu_model``, default A10) or a typed
+        ``gpu`` request to allocate GPUs per container. GPU CAS pools require
+        a CAS image; ``gpu`` cannot be combined with ``gpus``/``gpu_model``.
+        A ``gpu_model`` without ``gpus`` allocates one GPU per container.
         """
         if network is CLEAR_NETWORK_POLICY:
             raise ValueError(
@@ -801,7 +1245,10 @@ class AsyncSandboxClient:
         request_model = SandboxPoolRequest(
             image=image,
             resources=CreateSandboxResources(
-                cpus=cpus, memory_mb=memory_mb, disk_mb=disk_mb
+                cpus=cpus,
+                memory_mb=memory_mb,
+                disk_mb=disk_mb,
+                gpus=_build_gpu_resources(gpus, gpu_model, gpu),
             ),
             timeout_secs=timeout_secs,
             entrypoint=entrypoint,
@@ -850,6 +1297,9 @@ class AsyncSandboxClient:
         max_containers: int | None = None,
         warm_containers: int | None = None,
         network: NetworkConfig | ClearNetworkPolicy | None = None,
+        gpus: int | None = None,
+        gpu_model: GpuModel | str | None = None,
+        gpu: GpuRequest | None = None,
     ) -> Traced[SandboxPoolInfo]:
         """Update a sandbox pool configuration.
 
@@ -857,16 +1307,24 @@ class AsyncSandboxClient:
         replace the policy, or pass :data:`CLEAR_NETWORK_POLICY` to remove the
         policy entirely. On a change the service recycles the pool's unclaimed
         warm containers onto the new policy, while containers already claimed
-        by sandboxes keep the policy they booted with. CPU, memory, disk, image,
-        and entrypoint changes likewise recycle unclaimed warm containers
-        asynchronously; stale containers are not used when suitable capacity is
-        unavailable. Omit ``disk_mb`` to use the registered image's root disk
-        size.
+        by sandboxes keep the policy they booted with. CPU, memory, disk, GPU
+        allocation, image, and entrypoint changes likewise recycle unclaimed
+        warm containers asynchronously; stale containers are not used when
+        suitable capacity is unavailable. Omit ``disk_mb`` to use the registered
+        image's root disk size.
+
+        Include ``gpus``/``gpu_model`` or a typed ``gpu`` request on each
+        update to keep a GPU CAS pool. Omitting the allocation configures a
+        CPU-only CAS pool. ``gpu`` is exclusive with ``gpus``/``gpu_model``.
+        A ``gpu_model`` without ``gpus`` allocates one GPU per container.
         """
         request_model = SandboxPoolRequest(
             image=image,
             resources=CreateSandboxResources(
-                cpus=cpus, memory_mb=memory_mb, disk_mb=disk_mb
+                cpus=cpus,
+                memory_mb=memory_mb,
+                disk_mb=disk_mb,
+                gpus=_build_gpu_resources(gpus, gpu_model, gpu),
             ),
             timeout_secs=timeout_secs,
             entrypoint=entrypoint,
@@ -934,6 +1392,33 @@ class AsyncSandboxClient:
             info = await self.get(sandbox_identifier)
             routing_info = info.value
             cached_info = info.value
+            if info.status == SandboxStatus.PENDING:
+                # The sandbox is queued for capacity. Wait for it here rather
+                # than failing: readiness is a property of the sandbox, not
+                # of the create call that requested it.
+                budget = (
+                    request_timeout
+                    if request_timeout is not None
+                    else self._request_timeout
+                )
+                observed = await self._wait_for_sandbox(
+                    info.sandbox_id, budget, DEFAULT_WAIT_POLL_INTERVAL_SEC
+                )
+                if observed.status == SandboxStatus.PENDING:
+                    raise SandboxPending(
+                        observed.sandbox_id,
+                        pending_reason=observed.pending_reason,
+                        timeout=budget,
+                    )
+                if observed.status in (SandboxStatus.TERMINATED, SandboxStatus.FAILED):
+                    raise _startup_failure(
+                        observed.sandbox_id,
+                        observed.status,
+                        error_details=observed.error_details,
+                        termination_reason=observed.termination_reason,
+                    )
+                routing_info = observed.value
+                cached_info = observed.value
         if routing_info is not None:
             proxy_sandbox_id = routing_info.sandbox_id
             routing_hint = routing_hint or routing_info.routing_hint
@@ -1005,12 +1490,31 @@ class AsyncSandboxClient:
         name: str | None = None,
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
+        max_pending_secs: int | None = None,
+        cancel_on_timeout: bool = False,
+        poll_interval: float = DEFAULT_WAIT_POLL_INTERVAL_SEC,
+        auto_resume: bool | None = None,
+        *,
+        allow_unauthenticated_access: bool | None = None,
+        exposed_ports: list[int] | None = None,
     ) -> "AsyncSandbox":
         """Create a sandbox, wait for it to start, and return a connection.
 
-        When ``proxy_url`` is omitted, the connected sandbox uses the
-        server-returned ``sandbox_url``.
+        Async mirror of :meth:`SandboxClient.create_and_connect`:
+        a create that waits on the server, which answers as soon as the
+        sandbox runs. **When the wait runs out the sandbox is not deleted**;
+        ``SandboxPending`` is raised with its id and it keeps its place in the
+        queue. Pass
+        ``cancel_on_timeout=True`` for the previous delete-then-raise
+        behaviour, or ``max_pending_secs`` for a server-side bound.
         """
+        if pool_id is not None and (
+            allow_unauthenticated_access is not None or exposed_ports is not None
+        ):
+            raise SandboxError(
+                "allow_unauthenticated_access and exposed_ports cannot be combined "
+                "with pool_id: pool claims inherit access settings from the pool."
+            )
         wait_timeout = (
             request_timeout
             if request_timeout is not None
@@ -1021,12 +1525,18 @@ class AsyncSandboxClient:
             )
         )
         request_client = self._with_request_timeout(wait_timeout)
+        deadline = asyncio.get_running_loop().time() + wait_timeout
 
+        if pool_id is not None and auto_resume is not None:
+            raise SandboxError("auto_resume cannot be set when claiming from a pool")
         requested_name = None if pool_id is not None else name
         if pool_id is not None:
             result = await request_client.claim(pool_id, file_systems=file_systems)
         else:
-            result = await request_client.create(
+            # The server waits on its own state changes and answers as soon
+            # as the sandbox runs, fails, or the request timeout (less a
+            # response grace) runs out. A timed-out sandbox stays queued.
+            result = await request_client._create_and_wait(
                 image=image,
                 cpus=cpus,
                 memory_mb=memory_mb,
@@ -1039,11 +1549,14 @@ class AsyncSandboxClient:
                 allow_out=allow_out,
                 deny_out=deny_out,
                 snapshot_id=snapshot_id,
+                allow_unauthenticated_access=allow_unauthenticated_access,
+                exposed_ports=exposed_ports,
                 name=name,
                 file_systems=file_systems,
                 gpu=gpu,
+                max_pending_secs=max_pending_secs,
+                auto_resume=auto_resume,
             )
-
         if result.status == SandboxStatus.RUNNING:
             sandbox = await request_client.connect(
                 result.sandbox_id,
@@ -1069,55 +1582,29 @@ class AsyncSandboxClient:
             SandboxStatus.TERMINATED,
             SandboxStatus.FAILED,
         ):
-            raise SandboxError(
-                _startup_failure_message(
-                    result.sandbox_id,
-                    result.status,
-                    error_details=result.error_details,
-                    termination_reason=result.termination_reason or result.reason,
-                )
+            raise _startup_failure(
+                result.sandbox_id,
+                result.status,
+                error_details=result.error_details,
+                termination_reason=result.termination_reason or result.reason,
             )
-        if result.status == SandboxStatus.TIMEOUT:
-            try:
-                await request_client.delete(result.sandbox_id)
-            except Exception:
-                pass
-            raise SandboxError(
-                f"Sandbox {result.sandbox_id} did not start within {wait_timeout}s"
-            )
+        sandbox_id = result.sandbox_id
+        trace_id = result.trace_id
 
-        deadline = asyncio.get_running_loop().time() + wait_timeout
-        while asyncio.get_running_loop().time() < deadline:
-            info = await request_client.get(result.sandbox_id)
-            if info.status == SandboxStatus.RUNNING:
-                sandbox = await request_client.connect(
-                    info.sandbox_id,
-                    proxy_url=proxy_url,
-                    routing_hint=info.routing_hint,
-                    request_timeout=wait_timeout,
-                    _routing_info=info.value,
-                )
-                sandbox._sandbox_id = info.sandbox_id
-                sandbox._cached_info = info.value
-                sandbox._owns_sandbox = True
-                sandbox._lifecycle_client = request_client
-                sandbox._trace_id = result.trace_id
-                return sandbox
-            if info.status in (SandboxStatus.SUSPENDED, SandboxStatus.TERMINATED):
-                raise SandboxError(
-                    _startup_failure_message(
-                        result.sandbox_id,
-                        info.status,
-                        error_details=info.error_details,
-                        termination_reason=info.termination_reason,
-                    )
-                )
-            await asyncio.sleep(0.5)
-
-        try:
-            await request_client.delete(result.sandbox_id)
-        except Exception:
-            pass
-        raise SandboxError(
-            f"Sandbox {result.sandbox_id} did not start within {wait_timeout}s"
+        # A `timeout` answer: the sandbox exists and keeps its place in the
+        # queue. Poll it with whatever budget is left (a zero budget observes
+        # its state once without sleeping).
+        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+        observed = await request_client._wait_for_sandbox(
+            sandbox_id, remaining, poll_interval
+        )
+        return await request_client._settle_wait(
+            observed,
+            budget=wait_timeout,
+            proxy_url=proxy_url,
+            request_timeout=wait_timeout,
+            cancel_on_timeout=cancel_on_timeout,
+            requested_name=requested_name,
+            owns_sandbox=True,
+            trace_id=trace_id,
         )

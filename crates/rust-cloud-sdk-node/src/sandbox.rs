@@ -17,7 +17,8 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tensorlake::sandboxes::resize::ResizeOptions;
 use tokio::sync::OnceCell;
 
 use napi::bindgen_prelude::{Buffer, Either, Promise};
@@ -33,8 +34,8 @@ use tensorlake::sandboxes::models::{
     UpdateSandboxPoolRequest, UpdateSandboxRequest,
 };
 use tensorlake::sandboxes::{
-    SandboxProxyClient, SandboxProxyTarget, SandboxesClient, resolve_sandbox_proxy_target,
-    select_sandbox_proxy_url,
+    DEFAULT_WAIT_POLL_INTERVAL, SandboxProxyClient, SandboxProxyTarget, SandboxesClient,
+    resolve_sandbox_proxy_target, select_sandbox_proxy_url,
 };
 use tensorlake::{
     ClientBuilder,
@@ -89,7 +90,12 @@ fn make_napi_error(category: &str, status: Option<u16>, message: String) -> napi
 /// a string that contains neither "connect" nor "timeout". Classifying it by
 /// substring reported real DNS and TCP failures as opaque internal errors.
 pub(crate) fn into_napi_error(error: SdkError) -> napi::Error {
-    match error {
+    match error.into_original() {
+        SdkError::SandboxResize(error) => make_napi_error(
+            "resize",
+            None,
+            serde_json::to_string(&error).expect("serializable resize error"),
+        ),
         SdkError::Authentication(message) => make_napi_error("sdk_usage", Some(401), message),
         SdkError::Authorization(message) => make_napi_error("sdk_usage", Some(403), message),
         SdkError::ServerError { status, message } => {
@@ -167,6 +173,17 @@ pub(crate) fn duration_from_seconds(name: &str, seconds: f64) -> napi::Result<Du
     Ok(Duration::from_secs_f64(seconds))
 }
 
+/// Like [`duration_from_seconds`] but accepts zero: a zero wait budget is a
+/// single non-blocking observation of the sandbox state.
+fn duration_from_non_negative_seconds(name: &str, seconds: f64) -> napi::Result<Duration> {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(usage_error(format!(
+            "{name} must be a non-negative finite number"
+        )));
+    }
+    Ok(Duration::from_secs_f64(seconds))
+}
+
 fn parse_json_payload<T: DeserializeOwned>(request_json: &str) -> napi::Result<T> {
     serde_json::from_str(request_json)
         .map_err(|error| usage_error(format!("invalid JSON payload: {error}")))
@@ -180,23 +197,9 @@ fn is_localhost_api_url(api_url: &str) -> bool {
 }
 
 fn resolve_sandbox_lifecycle_url(api_url: &str) -> String {
-    if is_localhost_api_url(api_url) {
-        return api_url.to_string();
-    }
-    if let Ok(mut parsed) = reqwest::Url::parse(api_url)
-        && let Some(host) = parsed.host_str()
-        && let Some(rest) = host.strip_prefix("api.")
-    {
-        let new_host = format!("sandbox.{rest}");
-        if parsed.set_host(Some(&new_host)).is_ok() {
-            let mut result = parsed.to_string();
-            if result.ends_with('/') {
-                result.pop();
-            }
-            return result;
-        }
-    }
-    "https://sandbox.tensorlake.ai".to_string()
+    // Single source of truth, including the TENSORLAKE_SANDBOX_API_URL
+    // override, lives in the cloud SDK crate.
+    tensorlake::resolve_sandbox_lifecycle_url(api_url)
 }
 
 fn parse_archived_sandboxes_params(
@@ -289,12 +292,14 @@ impl NativeSandboxClient {
     async fn client(&self) -> napi::Result<SandboxesClient> {
         let client = self.client.get().await?;
         let log_client = client.with_base_url(&self.api_url);
-        Ok(SandboxesClient::new(
-            client,
-            self.namespace.clone(),
-            is_localhost_api_url(&self.api_url),
+        // A TENSORLAKE_SANDBOX_API_URL override names a sandbox proxy, which
+        // takes the flat cloud paths even when the API URL is a local server.
+        let use_namespaced_endpoints =
+            tensorlake::sandbox_api_url_override().is_none() && is_localhost_api_url(&self.api_url);
+        Ok(
+            SandboxesClient::new(client, self.namespace.clone(), use_namespaced_endpoints)
+                .with_log_client(log_client),
         )
-        .with_log_client(log_client))
     }
 }
 
@@ -389,6 +394,76 @@ impl NativeSandboxClient {
         })
         .await
         .map_err(into_napi_error)?;
+        let json =
+            serde_json::to_string(&*traced).map_err(|e| into_napi_error(SdkError::from(e)))?;
+        Ok(TracedJson {
+            trace_id: traced.trace_id.clone(),
+            json,
+        })
+    }
+
+    /// Blocking create for create-and-connect: resolves with the server's
+    /// `running`, `failed` or `timeout` record, each with the sandbox id.
+    /// Replays only failures that provably never reached the server.
+    #[napi]
+    pub async fn create_sandbox_and_wait(&self, request_json: String) -> napi::Result<TracedJson> {
+        let request: CreateSandboxRequest = parse_json_payload(&request_json)?;
+        let traced = replay_if_never_delivered(self.client().await?, |client| {
+            let request = request.clone();
+            async move { client.create_and_wait(&request).await }
+        })
+        .await
+        .map_err(into_napi_error)?;
+        let json =
+            serde_json::to_string(&*traced).map_err(|e| into_napi_error(SdkError::from(e)))?;
+        Ok(TracedJson {
+            trace_id: traced.trace_id.clone(),
+            json,
+        })
+    }
+
+    /// Wait-free create (ADR 0086): sends `wait: false` and returns the
+    /// acknowledgement as soon as the sandbox is durable. Like the blocking
+    /// create it is not idempotent, so only failures that provably never
+    /// reached the server are replayed.
+    #[napi]
+    pub async fn create_sandbox_no_wait(&self, request_json: String) -> napi::Result<TracedJson> {
+        let request: CreateSandboxRequest = parse_json_payload(&request_json)?;
+        let traced = replay_if_never_delivered(self.client().await?, |client| {
+            let request = request.clone();
+            async move { client.create_no_wait(&request).await }
+        })
+        .await
+        .map_err(into_napi_error)?;
+        let json =
+            serde_json::to_string(&*traced).map_err(|e| into_napi_error(SdkError::from(e)))?;
+        Ok(TracedJson {
+            trace_id: traced.trace_id.clone(),
+            json,
+        })
+    }
+
+    /// Poll the sandbox every `poll_interval_sec` until it leaves `pending`
+    /// or `timeout_sec` elapses (ADR 0086), resolving with the last observed
+    /// `SandboxInfo`. A still-pending result means the budget ran out while
+    /// the sandbox kept its place in the queue; nothing here deletes it.
+    #[napi]
+    pub async fn wait_for_sandbox(
+        &self,
+        sandbox_id: String,
+        timeout_sec: f64,
+        poll_interval_sec: Option<f64>,
+    ) -> napi::Result<TracedJson> {
+        let timeout = duration_from_non_negative_seconds("timeout_sec", timeout_sec)?;
+        let poll_interval = poll_interval_sec
+            .map(|seconds| duration_from_seconds("poll_interval_sec", seconds))
+            .transpose()?
+            .unwrap_or(DEFAULT_WAIT_POLL_INTERVAL);
+        let client = self.client().await?;
+        let traced = client
+            .wait_until_settled(&sandbox_id, timeout, poll_interval)
+            .await
+            .map_err(into_napi_error)?;
         let json =
             serde_json::to_string(&*traced).map_err(|e| into_napi_error(SdkError::from(e)))?;
         Ok(TracedJson {
@@ -529,19 +604,71 @@ impl NativeSandboxClient {
         &self,
         sandbox_id: String,
         request_json: String,
+        wait: Option<bool>,
+        timeout_sec: Option<f64>,
+        poll_interval_sec: Option<f64>,
     ) -> napi::Result<TracedJson> {
         let request: UpdateSandboxRequest = parse_json_payload(&request_json)?;
+        let options = resize_options(wait, timeout_sec, poll_interval_sec)?;
+        if request.resources.is_some() {
+            let traced = self
+                .client()
+                .await?
+                .update_with_options(&sandbox_id, &request, options)
+                .await
+                .map_err(into_napi_error)?;
+            return Ok(TracedJson {
+                trace_id: traced.trace_id.clone(),
+                json: serde_json::to_string(&*traced).map_err(|e| into_napi_error(e.into()))?,
+            });
+        }
         with_retry(self.client().await?, 5, move |c| {
-            let sandbox_id = sandbox_id.clone();
+            let id = sandbox_id.clone();
             let request = request.clone();
             async move {
-                let traced = c.update(&sandbox_id, &request).await?;
-                let trace_id = traced.trace_id.clone();
-                let json = serde_json::to_string(&*traced)?;
-                Ok(TracedJson { trace_id, json })
+                let traced = c.update(&id, &request).await?;
+                Ok(TracedJson {
+                    trace_id: traced.trace_id.clone(),
+                    json: serde_json::to_string(&*traced)?,
+                })
             }
         })
         .await
+    }
+
+    #[napi]
+    pub async fn wait_for_resource_resize(
+        &self,
+        sandbox_id: String,
+        generation: f64,
+        timeout_sec: Option<f64>,
+        poll_interval_sec: Option<f64>,
+    ) -> napi::Result<TracedJson> {
+        if !generation.is_finite()
+            || generation < 1.0
+            || generation.fract() != 0.0
+            || generation > 9_007_199_254_740_991.0
+        {
+            return Err(usage_error(
+                "generation must be a positive safe integer".into(),
+            ));
+        }
+        let options = resize_options(Some(true), timeout_sec, poll_interval_sec)?;
+        let traced = self
+            .client()
+            .await?
+            .wait_for_resource_resize(
+                &sandbox_id,
+                generation as u64,
+                options.timeout,
+                options.poll_interval,
+            )
+            .await
+            .map_err(into_napi_error)?;
+        Ok(TracedJson {
+            trace_id: traced.trace_id.clone(),
+            json: serde_json::to_string(&*traced).map_err(|e| into_napi_error(e.into()))?,
+        })
     }
 
     #[napi]
@@ -567,6 +694,46 @@ impl NativeSandboxClient {
         with_retry(self.client().await?, 5, move |c| {
             let sandbox_id = sandbox_id.clone();
             async move { c.resume(&sandbox_id).await.map(|t| t.trace_id) }
+        })
+        .await
+    }
+
+    /// Suspend that waits on the server for up to `wait_sec`. Resolves `true`
+    /// when the server answered that the sandbox is suspended and `false`
+    /// when the wait ran out first.
+    #[napi]
+    pub async fn suspend_sandbox_and_wait(
+        &self,
+        sandbox_id: String,
+        wait_sec: f64,
+    ) -> napi::Result<bool> {
+        let wait = duration_from_non_negative_seconds("wait_sec", wait_sec)?;
+        // Retries share one budget, so a retried wait never runs past it.
+        let deadline = Instant::now() + wait;
+        with_retry(self.client().await?, 5, move |c| {
+            let sandbox_id = sandbox_id.clone();
+            let wait = deadline.saturating_duration_since(Instant::now());
+            async move { c.suspend_and_wait(&sandbox_id, wait).await.map(|t| *t) }
+        })
+        .await
+    }
+
+    /// Resume that waits on the server for up to `wait_sec`. Resolves `true`
+    /// when the server answered that the sandbox is running and `false` when
+    /// the wait ran out first.
+    #[napi]
+    pub async fn resume_sandbox_and_wait(
+        &self,
+        sandbox_id: String,
+        wait_sec: f64,
+    ) -> napi::Result<bool> {
+        let wait = duration_from_non_negative_seconds("wait_sec", wait_sec)?;
+        // Retries share one budget, so a retried wait never runs past it.
+        let deadline = Instant::now() + wait;
+        with_retry(self.client().await?, 5, move |c| {
+            let sandbox_id = sandbox_id.clone();
+            let wait = deadline.saturating_duration_since(Instant::now());
+            async move { c.resume_and_wait(&sandbox_id, wait).await.map(|t| *t) }
         })
         .await
     }
@@ -670,6 +837,20 @@ impl NativeSandboxClient {
             let trace_id = traced.trace_id.clone();
             let json = serde_json::to_string(&serde_json::json!({ "snapshots": *traced }))?;
             Ok(TracedJson { trace_id, json })
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn list_sandbox_snapshots(&self, sandbox_id: String) -> napi::Result<TracedJson> {
+        with_retry(self.client().await?, 5, move |c| {
+            let sandbox_id = sandbox_id.clone();
+            async move {
+                let traced = c.list_sandbox_snapshots(&sandbox_id).await?;
+                let trace_id = traced.trace_id.clone();
+                let json = serde_json::to_string(&serde_json::json!({ "snapshots": *traced }))?;
+                Ok(TracedJson { trace_id, json })
+            }
         })
         .await
     }
@@ -1256,4 +1437,26 @@ async fn emit_event<E: serde::Serialize>(
             .await
             .map_err(|error| SdkError::ClientError(error.to_string())),
     }
+}
+
+fn resize_options(
+    wait: Option<bool>,
+    timeout: Option<f64>,
+    poll: Option<f64>,
+) -> napi::Result<ResizeOptions> {
+    let timeout = timeout.unwrap_or(300.0);
+    let poll = poll.unwrap_or(1.0);
+    if !timeout.is_finite() || timeout < 0.0 || !poll.is_finite() || poll <= 0.0 {
+        return Err(usage_error(
+            "timeout must be finite and non-negative; pollInterval must be finite and positive"
+                .into(),
+        ));
+    }
+    Ok(ResizeOptions {
+        wait: wait.unwrap_or(true),
+        timeout: std::time::Duration::try_from_secs_f64(timeout)
+            .map_err(|e| usage_error(e.to_string()))?,
+        poll_interval: std::time::Duration::try_from_secs_f64(poll)
+            .map_err(|e| usage_error(e.to_string()))?,
+    })
 }

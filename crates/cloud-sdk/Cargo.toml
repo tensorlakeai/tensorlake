@@ -19,11 +19,15 @@ bollard = { workspace = true }
 chrono = { workspace = true }
 dirs = { workspace = true }
 docker-credentials-config = { workspace = true }
+docker_credential = { workspace = true }
 utoipa = { workspace = true, optional = true }
 derive_builder = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
+hickory-resolver = "0.26.2"
+hyper-util = { version = "0.1", features = ["client-proxy"] }
+httpdate = "1"
 ignore = { workspace = true }
 pin-project-lite = { workspace = true }
 png = { workspace = true }
@@ -45,6 +49,7 @@ shlex = { workspace = true }
 tar = { workspace = true }
 tempfile = "3"
 thiserror = { workspace = true }
+tracing = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tokio-util = { workspace = true }
@@ -55,16 +60,24 @@ des = { workspace = true }
 rand = "0.9.2"
 nanoid = { workspace = true }
 # Chunk-pack assembly for presigned-PUT staging (matches the server's chunk frame encoding).
-zstd = "0.13"
+zstd = "0.13.4"
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 xattr = { workspace = true }
 
 [dev-dependencies]
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+http-body-util = { workspace = true }
+async-trait = { workspace = true }
+http = { workspace = true }
+rcgen = "0.14"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 data-encoding = "2.5"
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tokio = { workspace = true, features = ["test-util"] }
-zip = "0.6"
+zip = { workspace = true }
 
 [lints.clippy]
 too_many_arguments = "allow"

@@ -112,6 +112,10 @@ pub struct ContainerResourcesInfo {
     pub cpus: f64,
     pub memory_mb: i64,
     pub disk_mb: i64,
+    /// GPU allocation reported by the service. Include it in pool updates to
+    /// retain the allocation when replacing the pool configuration.
+    #[serde(default, alias = "gpus", skip_serializing_if = "Option::is_none")]
+    pub gpu_configs: Option<Vec<GPUResources>>,
 }
 
 /// GPU models supported by the sandbox scheduler.
@@ -230,7 +234,7 @@ pub struct CreateSandboxResources {
     pub memory_mb: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_mb: Option<u64>,
-    /// GPU allocation. The server accepts GPU sandboxes only with a CAS
+    /// GPU allocation. The server accepts GPU CAS sandboxes only with a CAS
     /// (`content_addressed_streaming_v1`) image; omitting `image` asks the
     /// server to select its configured GPU default.
     #[serde(rename = "gpus", skip_serializing_if = "Option::is_none")]
@@ -330,6 +334,10 @@ pub struct FileSystemMount {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateSandboxRequest {
+    /// Whether proxy traffic may wake a suspended sandbox. False requires a name.
+    /// Omitted on create defaults to true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resume: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     /// Resource overrides for the new sandbox. Snapshot restores may leave
@@ -344,6 +352,14 @@ pub struct CreateSandboxRequest {
     pub network: Option<NetworkConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
+    /// Whether exposed user ports are reachable without authentication.
+    /// Fresh creates default to false; snapshot restores inherit when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_unauthenticated_access: Option<bool>,
+    /// User ports routable through the sandbox proxy. Snapshot restores inherit
+    /// when omitted; an empty list clears them. Does not enable unauthenticated access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposed_ports: Option<Vec<u16>>,
     /// Optional name for the sandbox. Named sandboxes support suspend/resume.
     /// When absent the sandbox is ephemeral.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -352,6 +368,21 @@ pub struct CreateSandboxRequest {
     /// absolute, unique guest mount path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_systems: Vec<FileSystemMount>,
+    /// `Some(false)` asks the server to answer as soon as the sandbox is
+    /// durable (HTTP 202 with `state: pending`) instead of waiting for it to
+    /// run. Unset or `Some(true)` is the blocking create. Omitted from the
+    /// wire when unset so older servers keep accepting the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<bool>,
+    /// Longest the sandbox may wait for capacity before the server fails it
+    /// with reason `no_capacity`. `0` fails at once when it cannot be placed;
+    /// unset (the default) waits indefinitely. Applies to capacity waits
+    /// only, not to image pull or boot. A bound shorter than the fleet's boot
+    /// time (up to 20 minutes on metal hosts) expires the very demand that
+    /// made the autoscaler launch a host; 30 minutes or more is recommended
+    /// for capacity waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pending_secs: Option<u64>,
 }
 
 /// Sandbox-specific state to apply while claiming a warm pool container.
@@ -372,8 +403,41 @@ pub struct DetachFileSystemRequest {
     pub mount_path: String,
 }
 
+/// Resource targets for a running sandbox. Which runtimes and dimensions can
+/// be resized live is decided by the server; its policy error is returned
+/// unchanged. Names and numeric types match create; values are optional for
+/// partial updates.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResizeSandboxResources {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_mb: Option<u64>,
+}
+
+/// Latest resize operation. `SandboxInfo.resources` is the confirmed allocation,
+/// including when a failed operation only partially converged.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SandboxResourceResizeInfo {
+    pub generation: u64,
+    pub requested: ContainerResourcesInfo,
+    pub status: String,
+    #[serde(default)]
+    pub error_message: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UpdateSandboxRequest {
+    /// Whether proxy traffic may wake a suspended sandbox. False requires a name.
+    /// Omitted leaves it unchanged. May be patched while suspended without waking
+    /// the sandbox, but cannot be combined with resources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resume: Option<bool>,
+    /// Standalone live resize; omitted dimensions retain their confirmed allocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResizeSandboxResources>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -392,6 +456,9 @@ pub struct UpdateSandboxRequest {
 pub struct SandboxPoolRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// Per-container allocation, including GPUs for a GPU CAS pool. Pool
+    /// updates replace this allocation; include GPUs on each update to keep
+    /// the pool GPU-enabled. Claims inherit these resources.
     pub resources: CreateSandboxResources,
     #[serde(default)]
     pub timeout_secs: i64,
@@ -635,8 +702,58 @@ pub struct CopySandboxResponse {
     pub sandboxes: Vec<CreateSandboxResponse>,
 }
 
+fn default_pending_state() -> String {
+    "pending".to_string()
+}
+
+/// The acknowledgement of a `wait: false` create (ADR 0086): the sandbox is
+/// durable and starts whenever capacity allows. Wait for it with
+/// [`super::SandboxesClient::wait_until_settled`] or poll [`super::SandboxesClient::get`].
+///
+/// A server that predates `wait: false` ignores the field and answers the
+/// blocking create's shape instead, so `status` is accepted as an alias of
+/// `state` and the routing fields are kept when present.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SandboxAccepted {
+    pub sandbox_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default = "default_pending_state", alias = "status")]
+    pub state: String,
+    /// Why the sandbox is waiting, in snake_case (`scheduling` at create
+    /// time; the capacity reasons appear after the first scheduler pass).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_details: Option<serde_json::Value>,
+}
+
+fn default_auto_resume() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SandboxInfo {
+    /// Whether proxy traffic may wake this sandbox. Older servers default to true.
+    #[serde(default = "default_auto_resume")]
+    pub auto_resume: bool,
+    /// The runtime the server chose for this sandbox: `firecracker`,
+    /// `cloud-hypervisor` or `gvisor`. Informational only; it is never sent
+    /// and is `firecracker` when the server recorded none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_resize: Option<SandboxResourceResizeInfo>,
     #[serde(alias = "id", alias = "sandbox_id")]
     pub sandbox_id: String,
     pub namespace: String,
@@ -659,6 +776,9 @@ pub struct SandboxInfo {
     pub termination_reason: Option<String>,
     #[serde(default)]
     pub error_details: Option<serde_json::Value>,
+    /// Why a pending sandbox is waiting, in snake_case.
+    #[serde(default)]
+    pub pending_reason: Option<String>,
     #[serde(default)]
     pub created_at: Option<serde_json::Value>,
     #[serde(default)]
@@ -685,6 +805,10 @@ pub struct SandboxInfo {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ListSandboxesResponse {
     pub sandboxes: Vec<SandboxInfo>,
+    /// Where the next page starts. The Sandbox Engine pages its listing; a
+    /// server that answers in one response sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 /// Sandbox information plus the archival timestamp. Returned by
@@ -815,6 +939,10 @@ pub struct SnapshotInfo {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ListSnapshotsResponse {
     pub snapshots: Vec<SnapshotInfo>,
+    /// Where the next page starts. The Sandbox Engine pages its listing; a
+    /// server that answers in one response sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1006,7 +1134,28 @@ pub enum RunProcessEvent {
         signal: Option<i64>,
         #[serde(default)]
         oom_killed: bool,
+        /// Why the process ended. Absent from daemons older than this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<ProcessExitReason>,
     },
+}
+
+/// Why a process run to completion ended, as reported by the sandbox daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessExitReason {
+    /// The process exited on its own; `exit_code` holds its status.
+    Exited,
+    /// The process was killed by a signal; `signal` holds its number.
+    Signaled,
+    /// The kernel OOM killer terminated the process.
+    OomKilled,
+    /// The run's `timeout` expired and the daemon killed the process.
+    TimedOut,
+    /// A reason this SDK version does not know. `exit_code` and `signal`
+    /// still describe how the process ended.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1145,6 +1294,36 @@ mod tests {
             serde_json::to_value(&policy).unwrap()
         );
         assert!(out.get("network").is_none());
+    }
+
+    #[test]
+    fn container_resources_info_retains_gpu_allocations() {
+        let allocation = serde_json::json!([{"count": 2, "model": "H100"}]);
+        for field in ["gpu_configs", "gpus"] {
+            let mut wire = serde_json::json!({"cpus": 2.0, "memory_mb": 4096, "disk_mb": 20480});
+            wire[field] = allocation.clone();
+            let resources: ContainerResourcesInfo = serde_json::from_value(wire).unwrap();
+            assert_eq!(
+                resources.gpu_configs,
+                Some(vec![
+                    GpuRequest {
+                        count: 2,
+                        model: GpuModel::H100
+                    }
+                    .into()
+                ])
+            );
+            let serialized = serde_json::to_value(&resources).unwrap();
+            assert_eq!(serialized["gpu_configs"], allocation);
+            assert!(serialized.get("gpus").is_none());
+        }
+        for allocation in [serde_json::Value::Null, serde_json::json!([])] {
+            let resources: ContainerResourcesInfo = serde_json::from_value(serde_json::json!({
+                "cpus": 1.0, "memory_mb": 1024, "disk_mb": 20480, "gpu_configs": allocation
+            }))
+            .unwrap();
+            assert!(resources.gpu_configs.as_ref().is_none_or(Vec::is_empty));
+        }
     }
 
     #[test]
@@ -1388,6 +1567,7 @@ mod tests {
                 exit_code: Some(0),
                 signal: None,
                 oom_killed: false,
+                reason: None,
             }
         ));
     }
@@ -1402,6 +1582,7 @@ mod tests {
                 exit_code: None,
                 signal: Some(9),
                 oom_killed: false,
+                reason: None,
             }
         ));
     }
@@ -1416,8 +1597,49 @@ mod tests {
                 exit_code: None,
                 signal: Some(9),
                 oom_killed: true,
+                reason: None,
             }
         ));
+    }
+
+    #[test]
+    fn run_process_event_deserializes_timed_out_reason() {
+        let json = r#"{"signal": 9, "reason": "timed_out"}"#;
+        let event: RunProcessEvent = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            event,
+            RunProcessEvent::Exited {
+                exit_code: None,
+                signal: Some(9),
+                oom_killed: false,
+                reason: Some(ProcessExitReason::TimedOut),
+            }
+        ));
+        // The reason survives re-encoding: the Python and TypeScript SDKs
+        // read the events this crate serializes.
+        let encoded = serde_json::to_value(&event).unwrap();
+        assert_eq!(encoded["reason"], "timed_out");
+    }
+
+    #[test]
+    fn run_process_event_tolerates_unknown_reason() {
+        let json = r#"{"signal": 9, "reason": "some_future_reason"}"#;
+        let event: RunProcessEvent = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            event,
+            RunProcessEvent::Exited {
+                signal: Some(9),
+                reason: Some(ProcessExitReason::Unknown),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn run_process_event_omits_absent_reason() {
+        let event: RunProcessEvent = serde_json::from_str(r#"{"exit_code": 0}"#).unwrap();
+        let encoded = serde_json::to_value(&event).unwrap();
+        assert!(encoded.get("reason").is_none());
     }
 
     #[test]

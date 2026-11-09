@@ -1,9 +1,10 @@
 use crate::auth::context::CliContext;
 use crate::commands::sbx::{
     DEFAULT_SANDBOX_IMAGE_DISPLAY_NAME, SandboxFailureDetails, SandboxTimestamp,
-    error_details_message, native_ssh, sandbox_endpoint,
+    error_details_message, format_gpu_allocation, native_ssh, sandbox_endpoint,
 };
 use crate::error::{CliError, Result};
+use crate::output::terminal::message;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -13,9 +14,11 @@ struct SandboxDescription {
     name: Option<String>,
     namespace: Option<String>,
     status: Option<String>,
+    runtime: Option<String>,
     #[serde(flatten)]
     failure: SandboxFailureDetails,
     resources: Option<SandboxResources>,
+    resource_resize: Option<tensorlake::sandboxes::models::SandboxResourceResizeInfo>,
     #[serde(alias = "allow_unauthenticated_proxy_access")]
     allow_unauthenticated_access: Option<bool>,
     network_policy: Option<SandboxNetwork>,
@@ -37,6 +40,8 @@ struct SandboxResources {
     memory_mb: Option<i64>,
     disk_mb: Option<i64>,
     ephemeral_disk_mb: Option<i64>,
+    #[serde(default, alias = "gpus")]
+    gpu_configs: Option<Vec<tensorlake::sandboxes::models::GPUResources>>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +141,10 @@ fn print_sandbox_details(item: &SandboxDescription) {
     println!("Namespace:       {}", namespace);
     println!("Status:          {}", status);
     println!("Image:           {}", image);
+    println!(
+        "Runtime:         {}",
+        item.runtime.as_deref().unwrap_or("-")
+    );
 
     let resources = item.resources.as_ref();
     let cpus = resources
@@ -144,15 +153,36 @@ fn print_sandbox_details(item: &SandboxDescription) {
         .unwrap_or_else(|| "-".to_string());
     let memory = resources
         .and_then(|r| r.memory_mb)
-        .map(|v| format!("{} MB", v))
+        .map(|v| format!("{} MiB", v))
         .unwrap_or_else(|| "-".to_string());
     let disk = resources
         .and_then(|r| r.disk_mb.or(r.ephemeral_disk_mb))
-        .map(|v| format!("{} MB", v))
+        .map(|v| format!("{} MiB", v))
         .unwrap_or_else(|| "-".to_string());
     println!("CPUs:            {}", cpus);
     println!("Memory:          {}", memory);
     println!("Disk:            {}", disk);
+    println!(
+        "GPUs:            {}",
+        format_gpu_allocation(
+            resources
+                .and_then(|r| r.gpu_configs.as_deref())
+                .unwrap_or_default()
+        )
+    );
+    if let Some(resize) = &item.resource_resize {
+        println!(
+            "Resize:          generation {}: {}",
+            resize.generation, resize.status
+        );
+        println!(
+            "Requested:       {} CPUs, {} MiB memory, {} MiB disk",
+            resize.requested.cpus, resize.requested.memory_mb, resize.requested.disk_mb
+        );
+        if let Some(error) = &resize.error_message {
+            println!("Resize error:    {}", message(error));
+        }
+    }
 
     let allow_unauthenticated = item.allow_unauthenticated_access.unwrap_or(false);
     println!(
@@ -233,14 +263,15 @@ fn print_sandbox_details(item: &SandboxDescription) {
         println!("Terminated:      {}", terminated_at);
 
         let reason = item.failure.termination_reason.as_deref().unwrap_or("");
-        println!("Reason:          {}", reason);
+        println!("Reason:          {}", message(reason));
         if let Some(details) = item
             .failure
             .error_details
             .as_ref()
             .and_then(error_details_message)
         {
-            println!("Error details:   {}", details);
+            // Error details can carry text from inside the sandbox.
+            println!("Error details:   {}", message(&details));
         }
 
         let outcome = item.outcome.as_deref().unwrap_or("");

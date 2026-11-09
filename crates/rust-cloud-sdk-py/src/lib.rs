@@ -5,11 +5,13 @@
 #![allow(clippy::too_many_arguments)]
 
 mod function_agent;
+mod tunnel;
 
 use std::future::Future;
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tensorlake::sandboxes::resize::ResizeOptions;
 
 use futures::StreamExt;
 use pyo3::create_exception;
@@ -27,20 +29,24 @@ use tensorlake::artifact_storage::merge::MergeRequest;
 use tensorlake::artifact_storage::models::{
     NativeDirectFilePathWrite, NativeDirectFileWrite, REPO_KIND_FILESYSTEM,
 };
-use tensorlake::document_ai::DocumentAiClient;
+use tensorlake::image_builds::{
+    CancelBuildSelector, ImageBuildClient, ImageBuildClientOptions, ImageBuildError,
+    ImageBuildWaitOptions, InterruptSignal,
+};
 use tensorlake::images::ImagesClient;
 use tensorlake::images::models::{ApplicationBuildContext, CreateApplicationBuildRequest};
-use tensorlake::sandbox_images::SandboxImageBuildEvent;
-use tensorlake::sandbox_templates::SandboxTemplatesClient;
+use tensorlake::sandbox_image_catalog::SandboxImageCatalog;
+use tensorlake::sandbox_images::{SandboxImageBuildError, SandboxImageBuildEvent};
 use tensorlake::sandboxes::models::{
     ArchivedSandboxesPaginationDirection, ClaimSandboxRequest, CreateSandboxPoolRequest,
     CreateSandboxRequest, GetSandboxLogsRequest, ListArchivedSandboxesParams, SnapshotType,
     UpdateSandboxPoolRequest, UpdateSandboxRequest,
 };
 use tensorlake::sandboxes::{
-    SandboxDesktopClient as RustSandboxDesktopClient, SandboxProxyClient, SandboxesClient,
-    resolve_sandbox_proxy_target, select_sandbox_proxy_url,
+    DEFAULT_WAIT_POLL_INTERVAL, SandboxDesktopClient as RustSandboxDesktopClient,
+    SandboxProxyClient, SandboxesClient, resolve_sandbox_proxy_target, select_sandbox_proxy_url,
 };
+use tensorlake::usage::{UsageClient, UsageWindow};
 use tensorlake::{
     Client, ClientBuilder,
     error::{SdkError, TransportFailure},
@@ -50,7 +56,6 @@ use tokio::runtime::Runtime;
 
 create_exception!(_cloud_sdk, CloudApiClientError, PyException);
 create_exception!(_cloud_sdk, CloudSandboxClientError, PyException);
-create_exception!(_cloud_sdk, CloudDocumentAIClientError, PyException);
 
 const DEFAULT_HTTP_REQUEST_TIMEOUT_SEC: f64 = 300.0;
 
@@ -131,6 +136,45 @@ impl CloudApiClient {
         // reqwest clients are closed when dropped; this is a no-op for API parity.
     }
 
+    /// Organization usage totals for the current billing period, the last
+    /// `1d`, `7d` or `30d`, or an RFC 3339 range.
+    #[pyo3(signature = (organization_id, last=None, from_date=None, to_date=None))]
+    fn sandbox_usage_summary_json(
+        &self,
+        organization_id: String,
+        last: Option<String>,
+        from_date: Option<String>,
+        to_date: Option<String>,
+    ) -> PyResult<String> {
+        let window = usage_window(last.as_deref(), from_date.as_deref(), to_date.as_deref())?;
+        self.run_with_retry(5, move |client| {
+            let usage = UsageClient::new(client, organization_id.clone());
+            async move {
+                let traced = usage.summary(window).await?;
+                serde_json::to_string(&*traced).map_err(SdkError::from)
+            }
+        })
+    }
+
+    /// Every sandbox of the window with its usage and attributed charge.
+    #[pyo3(signature = (organization_id, last=None, from_date=None, to_date=None))]
+    fn sandbox_usage_export_json(
+        &self,
+        organization_id: String,
+        last: Option<String>,
+        from_date: Option<String>,
+        to_date: Option<String>,
+    ) -> PyResult<String> {
+        let window = usage_window(last.as_deref(), from_date.as_deref(), to_date.as_deref())?;
+        self.run_with_retry(5, move |client| {
+            let usage = UsageClient::new(client, organization_id.clone());
+            async move {
+                let traced = usage.sandboxes(window).await?;
+                serde_json::to_string(&*traced).map_err(SdkError::from)
+            }
+        })
+    }
+
     /// Return the project selected by ingress for Artifact Storage operations.
     ///
     /// This uses the ordinary short-lived Artifact Storage credential mint. It does not
@@ -188,91 +232,96 @@ impl CloudApiClient {
         })
     }
 
-    fn delete_sandbox_image(&self, image_name: String) -> PyResult<()> {
-        let namespace = self.namespace.clone();
-        self.run_with_retry(5, move |client| {
-            let encoded_image = urlencoding::encode(&image_name).into_owned();
-            let path = format!("/v1/namespaces/{namespace}/sandbox-images/{encoded_image}");
-            async move {
-                let request = client.request(Method::DELETE, &path).build()?;
-                let _response = client.execute(request).await?;
-                Ok(())
-            }
-        })
+    /// Delete a registered sandbox image by name or id through the merged
+    /// catalog (ADR 0107): an `image_` id or a name known to the CAS image
+    /// registry deletes a CAS image, a `sandbox_template_` id or a name known
+    /// only to the legacy image registry deletes a legacy one. A name whose CAS
+    /// image is deleted also loses its same-named legacy image, which can no
+    /// longer start sandboxes. Not found in either raises the 404 as a
+    /// `remote_api` error. Replayed only when the request provably never
+    /// reached a server: a lost response must not retry into deleting a
+    /// same-named image in the other catalog.
+    ///
+    /// Returns `None`, or `(legacy_image_name, legacy_image_id, error)` when
+    /// the name's CAS image was deleted but its same-named legacy image could
+    /// not be. The delete still succeeded; the Python layer turns this into
+    /// a warning.
+    #[pyo3(signature = (image_name, organization_id=None, project_id=None))]
+    fn delete_sandbox_image(
+        &self,
+        image_name: String,
+        organization_id: Option<String>,
+        project_id: Option<String>,
+    ) -> PyResult<Option<(String, Option<String>, String)>> {
+        let catalog = self.sandbox_image_catalog(organization_id, project_id)?;
+        run_with_connect_replay_blocking(
+            catalog,
+            "rust cloud API request",
+            into_py_error,
+            move |catalog| {
+                let image_name = image_name.clone();
+                async move {
+                    let deletion = catalog.delete_reporting(&image_name).await?;
+                    Ok(deletion.failed_legacy_cleanup().map(|(name, id, error)| {
+                        (name.to_string(), id.map(str::to_string), error.to_string())
+                    }))
+                }
+            },
+        )
     }
 
-    /// Look up a registered sandbox image (template) by name.
-    ///
-    /// Returns the template JSON, or `None` when no image with that name
-    /// exists. When organization/project are both omitted, the authenticated
-    /// API key supplies the scope through the token-scoped Platform API route.
+    /// Look up a registered sandbox image by name or id through the merged
+    /// catalog. Returns the record in the platform template shape (CAS
+    /// images are mapped onto it), or `None` when neither catalog knows the
+    /// reference. When organization/project are both omitted, the
+    /// authenticated API key supplies the scope.
     fn find_sandbox_image_by_name(
         &self,
         organization_id: Option<String>,
         project_id: Option<String>,
         image_name: String,
     ) -> PyResult<Option<String>> {
-        let scope = match (organization_id, project_id) {
-            (Some(organization_id), Some(project_id)) => Some((organization_id, project_id)),
-            (None, None) => None,
-            _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "organization_id and project_id must be provided together",
-                ));
-            }
-        };
-        self.run_with_retry(5, move |client| {
-            let scope = scope.clone();
-            let image_name = image_name.clone();
-            async move {
-                let templates = match scope {
-                    Some((organization_id, project_id)) => {
-                        SandboxTemplatesClient::new(client, organization_id, project_id)
+        let catalog = self.sandbox_image_catalog(organization_id, project_id)?;
+        run_with_retry_blocking(
+            catalog,
+            5,
+            "rust cloud API request",
+            into_py_error,
+            move |catalog| {
+                let image_name = image_name.clone();
+                async move {
+                    match catalog.find(&image_name).await? {
+                        Some(image) => {
+                            let json = serde_json::to_string(&image).map_err(SdkError::from)?;
+                            Ok(Some(json))
+                        }
+                        None => Ok(None),
                     }
-                    None => SandboxTemplatesClient::new_api_key_scoped(client),
-                };
-                match templates.find_by_name(&image_name).await? {
-                    Some(traced) => {
-                        let json = serde_json::to_string(&*traced).map_err(SdkError::from)?;
-                        Ok(Some(json))
-                    }
-                    None => Ok(None),
                 }
-            }
-        })
+            },
+        )
     }
 
-    /// List all registered sandbox images (templates) for the given scope.
-    ///
-    /// Returns a JSON array of templates. When organization/project are both
-    /// omitted, the authenticated API key supplies the scope.
+    /// List every registered sandbox image of both families, newest first
+    /// (ADR 0107 D20), as a JSON array in the platform template shape. When
+    /// organization/project are both omitted, the authenticated API key
+    /// supplies the scope.
     fn list_sandbox_images(
         &self,
         organization_id: Option<String>,
         project_id: Option<String>,
     ) -> PyResult<String> {
-        let scope = match (organization_id, project_id) {
-            (Some(organization_id), Some(project_id)) => Some((organization_id, project_id)),
-            (None, None) => None,
-            _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "organization_id and project_id must be provided together",
-                ));
-            }
-        };
-        self.run_with_retry(5, move |client| {
-            let scope = scope.clone();
-            async move {
-                let templates = match scope {
-                    Some((organization_id, project_id)) => {
-                        SandboxTemplatesClient::new(client, organization_id, project_id)
-                    }
-                    None => SandboxTemplatesClient::new_api_key_scoped(client),
-                };
-                let traced = templates.list().await?;
-                serde_json::to_string(&*traced).map_err(SdkError::from)
-            }
-        })
+        let catalog = self.sandbox_image_catalog(organization_id, project_id)?;
+        run_with_retry_blocking(
+            catalog,
+            5,
+            "rust cloud API request",
+            into_py_error,
+            move |catalog| async move {
+                let images = catalog.list().await?;
+                serde_json::to_string(&images).map_err(SdkError::from)
+            },
+        )
     }
 
     fn git_repo_url(&self, project_id: String, repo: String) -> PyResult<String> {
@@ -520,11 +569,18 @@ impl CloudApiClient {
     /// Returns JSON `{"trace_id", "default_branch"}` — the effective default
     /// branch differs from "main" only when a lost-response retry adopted a
     /// pre-existing filesystem.
-    fn create_filesystem(&self, project_id: String, name: String) -> PyResult<String> {
+    #[pyo3(signature = (project_id, name, region=None))]
+    fn create_filesystem(
+        &self,
+        project_id: String,
+        name: String,
+        region: Option<String>,
+    ) -> PyResult<String> {
         let maybe_executed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.run_artifact_with_retry(5, move |client| {
             let project_id = project_id.clone();
             let name = name.clone();
+            let region = region.clone();
             let maybe_executed = maybe_executed.clone();
             async move {
                 // Minted before the forgiveness-tracked call: a mint failure
@@ -532,11 +588,10 @@ impl CloudApiClient {
                 // it must never arm the 409 forgiveness below.
                 let credential = client.git_credential_for_project(&project_id).await?;
                 match client
-                    .create_repo_with_credential(
+                    .create_filesystem_with_credential(
                         &project_id,
                         &name,
-                        Some("main"),
-                        Some(REPO_KIND_FILESYSTEM),
+                        region.as_deref(),
                         &credential.git_username,
                         &credential.token,
                     )
@@ -569,7 +624,7 @@ impl CloudApiClient {
                                 &credential.token,
                             )
                             .await?;
-                        if meta.is_filesystem() {
+                        if meta.matches_filesystem_region(region.as_deref()) {
                             // Report the adopted filesystem's real default
                             // branch so the SDK handle never assumes "main".
                             serde_json::to_string(&serde_json::json!({
@@ -579,7 +634,7 @@ impl CloudApiClient {
                             .map_err(SdkError::from)
                         } else {
                             Err(SdkError::ClientError(format!(
-                                "a non-filesystem repo named {name} already exists"
+                                "an existing repo named {name} does not match the requested filesystem kind and region"
                             )))
                         }
                     }
@@ -1477,7 +1532,10 @@ impl CloudSandboxClient {
 
         let client = lifecycle_builder.build().map_err(into_sandbox_py_error)?;
         let log_client = api_builder.build().map_err(into_sandbox_py_error)?;
-        let use_namespaced_endpoints = is_localhost_api_url(&api_url);
+        // A TENSORLAKE_SANDBOX_API_URL override names a sandbox proxy, which
+        // takes the flat cloud paths even when the API URL is a local server.
+        let use_namespaced_endpoints =
+            tensorlake::sandbox_api_url_override().is_none() && is_localhost_api_url(&api_url);
         let sandboxes_client = SandboxesClient::new(
             client,
             namespace.unwrap_or_else(|| "default".to_string()),
@@ -1526,6 +1584,75 @@ impl CloudSandboxClient {
                 Ok((trace_id, json))
             }
         })
+    }
+
+    /// Blocking create for create-and-connect: returns the server's
+    /// `running`, `failed` or `timeout` record, each with the sandbox id.
+    /// Replays only failures that provably never reached the server.
+    fn create_sandbox_and_wait(&self, request_json: String) -> PyResult<(String, String)> {
+        let request: CreateSandboxRequest = parse_json_payload(&request_json)?;
+        self.run_with_connect_replay(move |client| {
+            let request = request.clone();
+            async move {
+                let traced = client.create_and_wait(&request).await?;
+                let trace_id = traced.trace_id.clone();
+                let json = serde_json::to_string(&*traced).map_err(SdkError::from)?;
+                Ok((trace_id, json))
+            }
+        })
+    }
+
+    /// Wait-free create (ADR 0086): sends `wait: false` and returns the
+    /// acknowledgement as soon as the sandbox is durable. Like the blocking
+    /// create it is not idempotent, so only failures that provably never
+    /// reached the server are replayed.
+    fn create_sandbox_no_wait(&self, request_json: String) -> PyResult<(String, String)> {
+        let request: CreateSandboxRequest = parse_json_payload(&request_json)?;
+        self.run_with_connect_replay(move |client| {
+            let request = request.clone();
+            async move {
+                let traced = client.create_no_wait(&request).await?;
+                let trace_id = traced.trace_id.clone();
+                let json = serde_json::to_string(&*traced).map_err(SdkError::from)?;
+                Ok((trace_id, json))
+            }
+        })
+    }
+
+    /// Poll the sandbox every `poll_interval_sec` until it leaves `pending`
+    /// or `timeout_sec` elapses (ADR 0086), returning the last observed
+    /// `SandboxInfo`. A still-pending result means the budget ran out while
+    /// the sandbox kept its place in the queue; nothing here deletes it.
+    #[pyo3(signature = (sandbox_id, timeout_sec, poll_interval_sec=None))]
+    fn wait_for_sandbox(
+        &self,
+        sandbox_id: String,
+        timeout_sec: f64,
+        poll_interval_sec: Option<f64>,
+    ) -> PyResult<(String, String)> {
+        let timeout = duration_from_non_negative_seconds("timeout_sec", timeout_sec)?;
+        let poll_interval = poll_interval_sec
+            .map(|seconds| duration_from_seconds("poll_interval_sec", seconds))
+            .transpose()?
+            .unwrap_or(DEFAULT_WAIT_POLL_INTERVAL);
+        // The loop owns its retries; nothing is replayed around it.
+        run_bounded_blocking(
+            self.client.clone(),
+            RetryPolicy::non_idempotent(),
+            "rust sandbox wait",
+            into_sandbox_py_error,
+            move |client| {
+                let sandbox_id = sandbox_id.clone();
+                async move {
+                    let traced = client
+                        .wait_until_settled(&sandbox_id, timeout, poll_interval)
+                        .await?;
+                    let trace_id = traced.trace_id.clone();
+                    let json = serde_json::to_string(&*traced).map_err(SdkError::from)?;
+                    Ok((trace_id, json))
+                }
+            },
+        )
     }
 
     #[pyo3(signature = (pool_id, request_json=None))]
@@ -1642,22 +1769,69 @@ impl CloudSandboxClient {
         })
     }
 
+    #[pyo3(signature = (sandbox_id, request_json, wait=true, timeout_sec=300.0, poll_interval_sec=1.0))]
     fn update_sandbox(
         &self,
         sandbox_id: String,
         request_json: String,
+        wait: bool,
+        timeout_sec: f64,
+        poll_interval_sec: f64,
     ) -> PyResult<(String, String)> {
         let request: UpdateSandboxRequest = parse_json_payload(&request_json)?;
-        self.run_with_retry(5, move |client| {
-            let sandbox_id = sandbox_id.clone();
-            let request = request.clone();
-            async move {
-                let traced = client.update(&sandbox_id, &request).await?;
-                let trace_id = traced.trace_id.clone();
-                let json = serde_json::to_string(&*traced).map_err(SdkError::from)?;
-                Ok((trace_id, json))
-            }
-        })
+        let options = ResizeOptions {
+            wait,
+            timeout: duration_from_non_negative_seconds("timeout_sec", timeout_sec)?,
+            poll_interval: duration_from_seconds("poll_interval_sec", poll_interval_sec)?,
+        };
+        let policy = if request.resources.is_some() {
+            RetryPolicy::non_idempotent()
+        } else {
+            RetryPolicy::idempotent(5)
+        };
+        run_bounded_blocking(
+            self.client.clone(),
+            policy,
+            "sandbox update",
+            into_sandbox_py_error,
+            move |client| {
+                let sandbox_id = sandbox_id.clone();
+                let request = request.clone();
+                async move {
+                    let traced = client
+                        .update_with_options(&sandbox_id, &request, options)
+                        .await?;
+                    Ok((traced.trace_id.clone(), serde_json::to_string(&*traced)?))
+                }
+            },
+        )
+    }
+
+    #[pyo3(signature = (sandbox_id, generation, timeout_sec=300.0, poll_interval_sec=1.0))]
+    fn wait_for_resource_resize(
+        &self,
+        sandbox_id: String,
+        generation: u64,
+        timeout_sec: f64,
+        poll_interval_sec: f64,
+    ) -> PyResult<(String, String)> {
+        let timeout = duration_from_non_negative_seconds("timeout_sec", timeout_sec)?;
+        let poll = duration_from_seconds("poll_interval_sec", poll_interval_sec)?;
+        run_bounded_blocking(
+            self.client.clone(),
+            RetryPolicy::non_idempotent(),
+            "sandbox resize wait",
+            into_sandbox_py_error,
+            move |client| {
+                let id = sandbox_id.clone();
+                async move {
+                    let traced = client
+                        .wait_for_resource_resize(&id, generation, timeout, poll)
+                        .await?;
+                    Ok((traced.trace_id.clone(), serde_json::to_string(&*traced)?))
+                }
+            },
+        )
     }
 
     fn delete_sandbox(&self, sandbox_id: String) -> PyResult<String> {
@@ -1678,6 +1852,48 @@ impl CloudSandboxClient {
         self.run_with_retry(5, move |client| {
             let sandbox_id = sandbox_id.clone();
             async move { client.resume(&sandbox_id).await.map(|t| t.trace_id) }
+        })
+    }
+
+    /// Suspend that waits on the server for up to `wait_sec`. Returns the
+    /// trace id and whether the server answered that the sandbox is
+    /// suspended; `false` means the wait ran out first.
+    fn suspend_sandbox_and_wait(
+        &self,
+        sandbox_id: String,
+        wait_sec: f64,
+    ) -> PyResult<(String, bool)> {
+        let wait = duration_from_non_negative_seconds("wait_sec", wait_sec)?;
+        // Retries share one budget, so a retried wait never runs past it.
+        let deadline = Instant::now() + wait;
+        self.run_with_retry(5, move |client| {
+            let sandbox_id = sandbox_id.clone();
+            let wait = deadline.saturating_duration_since(Instant::now());
+            async move {
+                let traced = client.suspend_and_wait(&sandbox_id, wait).await?;
+                Ok((traced.trace_id.clone(), *traced))
+            }
+        })
+    }
+
+    /// Resume that waits on the server for up to `wait_sec`. Returns the
+    /// trace id and whether the server answered that the sandbox is running;
+    /// `false` means the wait ran out first.
+    fn resume_sandbox_and_wait(
+        &self,
+        sandbox_id: String,
+        wait_sec: f64,
+    ) -> PyResult<(String, bool)> {
+        let wait = duration_from_non_negative_seconds("wait_sec", wait_sec)?;
+        // Retries share one budget, so a retried wait never runs past it.
+        let deadline = Instant::now() + wait;
+        self.run_with_retry(5, move |client| {
+            let sandbox_id = sandbox_id.clone();
+            let wait = deadline.saturating_duration_since(Instant::now());
+            async move {
+                let traced = client.resume_and_wait(&sandbox_id, wait).await?;
+                Ok((traced.trace_id.clone(), *traced))
+            }
         })
     }
 
@@ -1783,6 +1999,19 @@ impl CloudSandboxClient {
         })
     }
 
+    fn list_sandbox_snapshots_json(&self, sandbox_id: String) -> PyResult<(String, String)> {
+        self.run_with_retry(5, move |client| {
+            let sandbox_id = sandbox_id.clone();
+            async move {
+                let traced = client.list_sandbox_snapshots(&sandbox_id).await?;
+                let trace_id = traced.trace_id.clone();
+                let response = serde_json::json!({ "snapshots": *traced });
+                let json = serde_json::to_string(&response).map_err(SdkError::from)?;
+                Ok((trace_id, json))
+            }
+        })
+    }
+
     fn delete_snapshot(&self, snapshot_id: String) -> PyResult<String> {
         self.run_with_retry(5, move |client| {
             let snapshot_id = snapshot_id.clone();
@@ -1868,6 +2097,74 @@ impl CloudSandboxClient {
             })
             .await
             .map_err(into_sandbox_py_error)?;
+            let trace_id = traced.trace_id.clone();
+            let json = serde_json::to_string(&*traced).map_err(sandbox_serde_err)?;
+            Ok((trace_id, json))
+        })
+    }
+
+    /// Awaitable counterpart of `create_sandbox_and_wait`.
+    fn create_sandbox_and_wait_async<'py>(
+        &self,
+        py: Python<'py>,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request: CreateSandboxRequest = parse_json_payload(&request_json)?;
+        let client = self.client.clone();
+        future_into_py(py, async move {
+            let traced = replay_if_never_delivered(client, move |c| {
+                let request = request.clone();
+                async move { c.create_and_wait(&request).await }
+            })
+            .await
+            .map_err(into_sandbox_py_error)?;
+            let trace_id = traced.trace_id.clone();
+            let json = serde_json::to_string(&*traced).map_err(sandbox_serde_err)?;
+            Ok((trace_id, json))
+        })
+    }
+
+    /// Awaitable counterpart of `create_sandbox_no_wait`.
+    fn create_sandbox_no_wait_async<'py>(
+        &self,
+        py: Python<'py>,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request: CreateSandboxRequest = parse_json_payload(&request_json)?;
+        let client = self.client.clone();
+        future_into_py(py, async move {
+            let traced = replay_if_never_delivered(client, move |c| {
+                let request = request.clone();
+                async move { c.create_no_wait(&request).await }
+            })
+            .await
+            .map_err(into_sandbox_py_error)?;
+            let trace_id = traced.trace_id.clone();
+            let json = serde_json::to_string(&*traced).map_err(sandbox_serde_err)?;
+            Ok((trace_id, json))
+        })
+    }
+
+    /// Awaitable counterpart of `wait_for_sandbox`.
+    #[pyo3(signature = (sandbox_id, timeout_sec, poll_interval_sec=None))]
+    fn wait_for_sandbox_async<'py>(
+        &self,
+        py: Python<'py>,
+        sandbox_id: String,
+        timeout_sec: f64,
+        poll_interval_sec: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let timeout = duration_from_non_negative_seconds("timeout_sec", timeout_sec)?;
+        let poll_interval = poll_interval_sec
+            .map(|seconds| duration_from_seconds("poll_interval_sec", seconds))
+            .transpose()?
+            .unwrap_or(DEFAULT_WAIT_POLL_INTERVAL);
+        let client = self.client.clone();
+        future_into_py(py, async move {
+            let traced = client
+                .wait_until_settled(&sandbox_id, timeout, poll_interval)
+                .await
+                .map_err(into_sandbox_py_error)?;
             let trace_id = traced.trace_id.clone();
             let json = serde_json::to_string(&*traced).map_err(sandbox_serde_err)?;
             Ok((trace_id, json))
@@ -2029,25 +2326,65 @@ impl CloudSandboxClient {
         })
     }
 
+    #[pyo3(signature = (sandbox_id, request_json, wait=true, timeout_sec=300.0, poll_interval_sec=1.0))]
     fn update_sandbox_async<'py>(
         &self,
         py: Python<'py>,
         sandbox_id: String,
         request_json: String,
+        wait: bool,
+        timeout_sec: f64,
+        poll_interval_sec: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
         let request: UpdateSandboxRequest = parse_json_payload(&request_json)?;
+        let options = ResizeOptions {
+            wait,
+            timeout: duration_from_non_negative_seconds("timeout_sec", timeout_sec)?,
+            poll_interval: duration_from_seconds("poll_interval_sec", poll_interval_sec)?,
+        };
         let client = self.client.clone();
         future_into_py(py, async move {
-            let traced = retry_async_op(client, 5, move |c| {
-                let sandbox_id = sandbox_id.clone();
-                let request = request.clone();
-                async move { c.update(&sandbox_id, &request).await }
-            })
-            .await
+            let traced = if request.resources.is_some() {
+                client
+                    .update_with_options(&sandbox_id, &request, options)
+                    .await
+            } else {
+                retry_async_op(client, 5, move |c| {
+                    let id = sandbox_id.clone();
+                    let request = request.clone();
+                    async move { c.update(&id, &request).await }
+                })
+                .await
+            }
             .map_err(into_sandbox_py_error)?;
-            let trace_id = traced.trace_id.clone();
-            let json = serde_json::to_string(&*traced).map_err(sandbox_serde_err)?;
-            Ok((trace_id, json))
+            Ok((
+                traced.trace_id.clone(),
+                serde_json::to_string(&*traced).map_err(sandbox_serde_err)?,
+            ))
+        })
+    }
+
+    #[pyo3(signature = (sandbox_id, generation, timeout_sec=300.0, poll_interval_sec=1.0))]
+    fn wait_for_resource_resize_async<'py>(
+        &self,
+        py: Python<'py>,
+        sandbox_id: String,
+        generation: u64,
+        timeout_sec: f64,
+        poll_interval_sec: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let timeout = duration_from_non_negative_seconds("timeout_sec", timeout_sec)?;
+        let poll = duration_from_seconds("poll_interval_sec", poll_interval_sec)?;
+        let client = self.client.clone();
+        future_into_py(py, async move {
+            let traced = client
+                .wait_for_resource_resize(&sandbox_id, generation, timeout, poll)
+                .await
+                .map_err(into_sandbox_py_error)?;
+            Ok((
+                traced.trace_id.clone(),
+                serde_json::to_string(&*traced).map_err(sandbox_serde_err)?,
+            ))
         })
     }
 
@@ -2099,6 +2436,52 @@ impl CloudSandboxClient {
             .await
             .map_err(into_sandbox_py_error)?;
             Ok(trace_id)
+        })
+    }
+
+    /// Awaitable counterpart of `suspend_sandbox_and_wait`.
+    fn suspend_sandbox_and_wait_async<'py>(
+        &self,
+        py: Python<'py>,
+        sandbox_id: String,
+        wait_sec: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let wait = duration_from_non_negative_seconds("wait_sec", wait_sec)?;
+        let client = self.client.clone();
+        future_into_py(py, async move {
+            // Retries share one budget, so a retried wait never runs past it.
+            let deadline = Instant::now() + wait;
+            let traced = retry_async_op(client, 5, move |c| {
+                let sandbox_id = sandbox_id.clone();
+                let wait = deadline.saturating_duration_since(Instant::now());
+                async move { c.suspend_and_wait(&sandbox_id, wait).await }
+            })
+            .await
+            .map_err(into_sandbox_py_error)?;
+            Ok((traced.trace_id.clone(), *traced))
+        })
+    }
+
+    /// Awaitable counterpart of `resume_sandbox_and_wait`.
+    fn resume_sandbox_and_wait_async<'py>(
+        &self,
+        py: Python<'py>,
+        sandbox_id: String,
+        wait_sec: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let wait = duration_from_non_negative_seconds("wait_sec", wait_sec)?;
+        let client = self.client.clone();
+        future_into_py(py, async move {
+            // Retries share one budget, so a retried wait never runs past it.
+            let deadline = Instant::now() + wait;
+            let traced = retry_async_op(client, 5, move |c| {
+                let sandbox_id = sandbox_id.clone();
+                let wait = deadline.saturating_duration_since(Instant::now());
+                async move { c.resume_and_wait(&sandbox_id, wait).await }
+            })
+            .await
+            .map_err(into_sandbox_py_error)?;
+            Ok((traced.trace_id.clone(), *traced))
         })
     }
 
@@ -2221,6 +2604,26 @@ impl CloudSandboxClient {
                 retry_async_op(client, 5, move |c| async move { c.list_snapshots().await })
                     .await
                     .map_err(into_sandbox_py_error)?;
+            let trace_id = traced.trace_id.clone();
+            let response = serde_json::json!({ "snapshots": *traced });
+            let json = serde_json::to_string(&response).map_err(sandbox_serde_err)?;
+            Ok((trace_id, json))
+        })
+    }
+
+    fn list_sandbox_snapshots_json_async<'py>(
+        &self,
+        py: Python<'py>,
+        sandbox_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client.clone();
+        future_into_py(py, async move {
+            let traced = retry_async_op(client, 5, move |c| {
+                let sandbox_id = sandbox_id.clone();
+                async move { c.list_sandbox_snapshots(&sandbox_id).await }
+            })
+            .await
+            .map_err(into_sandbox_py_error)?;
             let trace_id = traced.trace_id.clone();
             let response = serde_json::json!({ "snapshots": *traced });
             let json = serde_json::to_string(&response).map_err(sandbox_serde_err)?;
@@ -3354,93 +3757,6 @@ impl CloudSandboxDesktopClient {
     }
 }
 
-#[pyclass]
-pub struct CloudDocumentAIClient {
-    client: DocumentAiClient,
-}
-
-#[pymethods]
-impl CloudDocumentAIClient {
-    #[new]
-    #[pyo3(signature = (api_url, api_key))]
-    fn new(api_url: String, api_key: String) -> PyResult<Self> {
-        let client = ClientBuilder::new(&api_url)
-            .bearer_token(&api_key)
-            .build()
-            .map_err(into_document_ai_py_error)?;
-        let document_ai_client = DocumentAiClient::new(client);
-
-        Ok(Self {
-            client: document_ai_client,
-        })
-    }
-
-    fn close(&self) {
-        // reqwest clients are closed when dropped; this is a no-op for API parity.
-    }
-
-    #[pyo3(signature = (method, path, body_json=None))]
-    fn request_json(
-        &self,
-        method: String,
-        path: String,
-        body_json: Option<String>,
-    ) -> PyResult<String> {
-        let method = Method::from_bytes(method.as_bytes()).map_err(|error| {
-            CloudDocumentAIClientError::new_err((
-                "sdk_usage",
-                Option::<u16>::None,
-                format!("invalid HTTP method `{method}`: {error}"),
-            ))
-        })?;
-        let body_json = body_json
-            .as_deref()
-            .map(serde_json::from_str::<Value>)
-            .transpose()
-            .map_err(|error| {
-                CloudDocumentAIClientError::new_err((
-                    "sdk_usage",
-                    Option::<u16>::None,
-                    format!("invalid JSON payload: {error}"),
-                ))
-            })?;
-
-        self.run_with_retry(5, move |client| {
-            let method = method.clone();
-            let path = path.clone();
-            let body_json = body_json.clone();
-            async move {
-                let response = client.request(method, &path, body_json.as_ref()).await?;
-                serde_json::to_string(&response).map_err(SdkError::from)
-            }
-        })
-    }
-
-    fn upload_file_json(&self, file_name: String, content: Vec<u8>) -> PyResult<String> {
-        self.run_with_retry(5, move |client| {
-            let file_name = file_name.clone();
-            let content = content.clone();
-            async move {
-                let response = client.upload_file(&file_name, content).await?;
-                serde_json::to_string(&response).map_err(SdkError::from)
-            }
-        })
-    }
-
-    fn parse_events_json(&self, parse_id: String) -> PyResult<Vec<String>> {
-        self.run_with_retry(10, move |client| {
-            let parse_id = parse_id.clone();
-            async move {
-                let events = client.parse_events(&parse_id).await?;
-                events
-                    .into_iter()
-                    .map(|event| serde_json::to_string(&event).map_err(SdkError::from))
-                    .collect()
-            }
-        })
-    }
-}
-
 fn run_with_retry_blocking<C, T, F, Fut>(
     client: C,
     max_retries: usize,
@@ -3490,11 +3806,30 @@ where
 /// Drive `operation` to completion on the shared runtime, retrying under
 /// `policy`, with the GIL released for the whole loop.
 ///
-/// The sync bindings reach this from `&self` methods that hold the GIL. An
-/// undelivered request can be replayed for up to
-/// [`tensorlake::retry::UNDELIVERED_REPLAY_BUDGET`], and holding the GIL
-/// across those sleeps would freeze every other Python thread for the length
-/// of a control-plane rollout.
+/// Every caller of this function is reached from a `#[pymethods]` entry
+/// point, which holds the GIL for the whole call. Without an explicit release
+/// region the GIL would stay held across the network round-trips and every
+/// back-off sleep below, so no other Python thread could run for the duration
+/// of an SDK call. An undelivered request can be replayed for up to
+/// [`tensorlake::retry::UNDELIVERED_REPLAY_BUDGET`], so holding the GIL would
+/// freeze every other Python thread for the length of a control-plane
+/// rollout. The async bindings in this file already take a token and are
+/// unaffected.
+///
+/// `Python::attach` re-derives a token for the GIL the caller already holds;
+/// it does not acquire a second one (when called with the GIL already
+/// released — the build-log streamers below detach first — it re-acquires
+/// briefly, and the `py.detach` below releases it again). Threading a
+/// `Python<'_>` parameter down from each entry point would state that
+/// contract in the signatures, but this function is reached from ~95
+/// `#[pymethods]` entry points, none of which take a token today. Deriving the
+/// token in one place keeps the release region and its safety argument
+/// together, which is where a reader needs them.
+///
+/// The released region returns the raw `SdkError` and never a `PyErr`: the
+/// conversion happens below, once the GIL is held again, so the region
+/// provably contains only Rust network I/O, retry bookkeeping, and
+/// sleeping — no Python object construction of any kind.
 fn run_bounded_blocking<C, T, F, Fut>(
     client: C,
     policy: RetryPolicy,
@@ -3508,7 +3843,11 @@ where
     F: FnMut(C) -> Fut + Send,
     Fut: Future<Output = Result<T, SdkError>>,
 {
-    Python::attach(|py| {
+    let result: Result<T, SdkError> = Python::attach(|py| {
+        // Release the GIL for the ENTIRE blocking section: the request(s)
+        // and every back-off sleep. Nothing inside touches Python objects,
+        // which is the condition for releasing it. Wrapping the whole loop
+        // rather than each iteration releases once instead of per retry.
         py.detach(move || {
             let started = std::time::Instant::now();
             let mut state = RetryState::new(policy);
@@ -3516,7 +3855,7 @@ where
                 match shared_runtime().block_on(operation(client.clone())) {
                     Ok(value) => return Ok(value),
                     Err(err) => match state.decide(&err, started.elapsed()) {
-                        RetryDecision::Stop => return Err(into_err(err)),
+                        RetryDecision::Stop => return Err(err),
                         RetryDecision::Retry(wait) => {
                             eprintln!(
                                 "Retrying {label} after {:.2} seconds. Retry count: {}. Retryable exception: {err}",
@@ -3527,19 +3866,44 @@ where
                             if started.elapsed() >= UNDELIVERED_REPLAY_BUDGET
                                 && err.never_reached_server()
                             {
-                                return Err(into_err(err));
+                                return Err(err);
                             }
                         }
                     },
                 }
             }
         })
-    })
+    });
+    result.map_err(into_err)
 }
 
 impl CloudApiClient {
     fn artifact_storage_client(&self) -> ArtifactStorageClient {
         self.artifact_storage.clone()
+    }
+
+    /// The merged image catalog over this client's credentials. Explicit
+    /// organization/project address the platform's project routes (PAT
+    /// callers); both omitted means the API key supplies the scope.
+    fn sandbox_image_catalog(
+        &self,
+        organization_id: Option<String>,
+        project_id: Option<String>,
+    ) -> PyResult<SandboxImageCatalog> {
+        let scope = match (organization_id, project_id) {
+            (Some(organization_id), Some(project_id)) => Some((organization_id, project_id)),
+            (None, None) => None,
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "organization_id and project_id must be provided together",
+                ));
+            }
+        };
+        Ok(SandboxImageCatalog::new(
+            self.client.clone(),
+            &self.api_url,
+            scope,
+        ))
     }
 
     fn run_with_retry<T, F, Fut>(&self, max_retries: usize, operation: F) -> PyResult<T>
@@ -3606,23 +3970,6 @@ impl CloudSandboxClient {
     }
 }
 
-impl CloudDocumentAIClient {
-    fn run_with_retry<T, F, Fut>(&self, max_retries: usize, operation: F) -> PyResult<T>
-    where
-        F: FnMut(DocumentAiClient) -> Fut + Send,
-        T: Send,
-        Fut: Future<Output = Result<T, SdkError>>,
-    {
-        run_with_retry_blocking(
-            self.client.clone(),
-            max_retries,
-            "rust document-ai request",
-            into_document_ai_py_error,
-            operation,
-        )
-    }
-}
-
 async fn retry_async_op<C, T, F, Fut>(client: C, max_retries: usize, op: F) -> Result<T, SdkError>
 where
     C: Clone,
@@ -3644,7 +3991,32 @@ fn duration_from_seconds(name: &str, seconds: f64) -> PyResult<Duration> {
             format!("{name} must be a positive finite number"),
         )));
     }
-    Ok(Duration::from_secs_f64(seconds))
+    Duration::try_from_secs_f64(seconds).map_err(|_| {
+        CloudSandboxClientError::new_err((
+            "sdk_usage",
+            Option::<u16>::None,
+            format!("{name} is outside the supported duration range"),
+        ))
+    })
+}
+
+/// Like [`duration_from_seconds`] but accepts zero: a zero wait budget is a
+/// single non-blocking observation of the sandbox state.
+fn duration_from_non_negative_seconds(name: &str, seconds: f64) -> PyResult<Duration> {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(CloudSandboxClientError::new_err((
+            "sdk_usage",
+            Option::<u16>::None,
+            format!("{name} must be a non-negative finite number"),
+        )));
+    }
+    Duration::try_from_secs_f64(seconds).map_err(|_| {
+        CloudSandboxClientError::new_err((
+            "sdk_usage",
+            Option::<u16>::None,
+            format!("{name} is outside the supported duration range"),
+        ))
+    })
 }
 
 /// Replay `op` only while its failures provably never reached the server —
@@ -3660,8 +4032,13 @@ where
     retry(client, RetryPolicy::non_idempotent(), op).await
 }
 
+fn usage_window(last: Option<&str>, from: Option<&str>, to: Option<&str>) -> PyResult<UsageWindow> {
+    UsageWindow::resolve(last, from, to)
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+}
+
 fn into_py_error(error: SdkError) -> PyErr {
-    match error {
+    match error.into_original() {
         SdkError::Authentication(message) => {
             CloudApiClientError::new_err(("sdk_usage", Some(401u16), message))
         }
@@ -3683,7 +4060,12 @@ fn into_py_error(error: SdkError) -> PyErr {
 }
 
 fn into_sandbox_py_error(error: SdkError) -> PyErr {
-    match error {
+    match error.into_original() {
+        SdkError::SandboxResize(error) => CloudSandboxClientError::new_err((
+            "resize",
+            Option::<u16>::None,
+            serde_json::to_string(&error).expect("serializable resize error"),
+        )),
         SdkError::Authentication(message) => {
             CloudSandboxClientError::new_err(("sdk_usage", Some(401u16), message))
         }
@@ -3704,34 +4086,6 @@ fn into_sandbox_py_error(error: SdkError) -> PyErr {
                 }
                 None => {
                     CloudSandboxClientError::new_err(("internal", Option::<u16>::None, message))
-                }
-            }
-        }
-    }
-}
-
-fn into_document_ai_py_error(error: SdkError) -> PyErr {
-    match error {
-        SdkError::Authentication(message) => {
-            CloudDocumentAIClientError::new_err(("sdk_usage", Some(401u16), message))
-        }
-        SdkError::Authorization(message) => {
-            CloudDocumentAIClientError::new_err(("sdk_usage", Some(403u16), message))
-        }
-        SdkError::ServerError { status, message } => {
-            CloudDocumentAIClientError::new_err(("remote_api", Some(status.as_u16()), message))
-        }
-        other => {
-            let message = other.detail();
-            match other.transport_failure() {
-                Some(TransportFailure::Timeout) => {
-                    CloudDocumentAIClientError::new_err(("connection", Some(504u16), message))
-                }
-                Some(TransportFailure::Connect) => {
-                    CloudDocumentAIClientError::new_err(("connection", Some(503u16), message))
-                }
-                None => {
-                    CloudDocumentAIClientError::new_err(("internal", Option::<u16>::None, message))
                 }
             }
         }
@@ -3911,23 +4265,9 @@ fn is_localhost_api_url(api_url: &str) -> bool {
 }
 
 fn resolve_sandbox_lifecycle_url(api_url: &str) -> String {
-    if is_localhost_api_url(api_url) {
-        return api_url.to_string();
-    }
-    if let Ok(mut parsed) = reqwest::Url::parse(api_url)
-        && let Some(host) = parsed.host_str()
-        && let Some(rest) = host.strip_prefix("api.")
-    {
-        let new_host = format!("sandbox.{rest}");
-        if parsed.set_host(Some(&new_host)).is_ok() {
-            let mut result = parsed.to_string();
-            if result.ends_with('/') {
-                result.pop();
-            }
-            return result;
-        }
-    }
-    "https://sandbox.tensorlake.ai".to_string()
+    // Single source of truth, including the TENSORLAKE_SANDBOX_API_URL
+    // override, lives in the cloud SDK crate.
+    tensorlake::resolve_sandbox_lifecycle_url(api_url)
 }
 
 /// Create a Docker build context tar.gz for a Tensorlake image definition.
@@ -3974,6 +4314,13 @@ fn create_image_context_file(
     Ok(())
 }
 
+/// Capture Docker config contents at CLI startup, before asynchronous work.
+#[pyfunction]
+fn load_docker_config_json() -> PyResult<String> {
+    tensorlake::docker_config::load_docker_config_json()
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+}
+
 #[pyfunction]
 #[pyo3(signature = (
     api_url,
@@ -3993,9 +4340,10 @@ fn create_image_context_file(
     docker_compat=false,
     dockerfile_text=None,
     context_dir=None,
-    cas=false,
+    cas=true,
     build_args=None,
     emit=None,
+    docker_config_json=None,
 ))]
 fn build_sandbox_image(
     py: Python<'_>,
@@ -4019,6 +4367,7 @@ fn build_sandbox_image(
     cas: bool,
     build_args: Option<std::collections::BTreeMap<String, String>>,
     emit: Option<Py<PyAny>>,
+    docker_config_json: Option<String>,
 ) -> PyResult<String> {
     let options = tensorlake::sandbox_images::SandboxImageBuildOptions {
         common: common_build_options(
@@ -4047,14 +4396,46 @@ fn build_sandbox_image(
             .unwrap_or_default(),
     };
 
+    if cas {
+        // CAS builds run as an interruptible Image Service operation:
+        // KeyboardInterrupt reaches the remote cancellation handshake and
+        // a raising callback stops the wait. The legacy branch below is
+        // untouched.
+        let result = run_cas_image_operation(
+            py,
+            "sandbox_image_build",
+            emit,
+            |interrupt, emit| async move {
+                tensorlake::sandbox_images::build_sandbox_image_with_interrupt(
+                    options,
+                    docker_config_json,
+                    &interrupt,
+                    emit,
+                )
+                .await
+            },
+        )?;
+        return serde_json::to_string(&result).map_err(|error| {
+            CloudSandboxClientError::new_err((
+                "sandbox_image_build",
+                Option::<u16>::None,
+                error.to_string(),
+            ))
+        });
+    }
+
     let result = py
         .detach(move || {
             shared_runtime().block_on(async move {
-                tensorlake::sandbox_images::build_sandbox_image(options, |event| {
-                    if let Some(callback) = emit.as_ref() {
-                        emit_sandbox_image_event(callback, event);
-                    }
-                })
+                tensorlake::sandbox_images::build_sandbox_image(
+                    options,
+                    docker_config_json,
+                    |event| {
+                        if let Some(callback) = emit.as_ref() {
+                            emit_sandbox_image_event(callback, event);
+                        }
+                    },
+                )
                 .await
             })
         })
@@ -4092,8 +4473,9 @@ fn build_sandbox_image(
     use_scope_headers=false,
     user_agent=None,
     docker_compat=false,
-    cas=false,
+    cas=true,
     emit=None,
+    docker_config_json=None,
 ))]
 fn import_sandbox_image(
     py: Python<'_>,
@@ -4114,6 +4496,7 @@ fn import_sandbox_image(
     docker_compat: bool,
     cas: bool,
     emit: Option<Py<PyAny>>,
+    docker_config_json: Option<String>,
 ) -> PyResult<String> {
     let options = tensorlake::sandbox_images::SandboxImageImportOptions {
         common: common_build_options(
@@ -4136,14 +4519,42 @@ fn import_sandbox_image(
         image_reference,
     };
 
+    if cas {
+        let result = run_cas_image_operation(
+            py,
+            "sandbox_image_import",
+            emit,
+            |interrupt, emit| async move {
+                tensorlake::sandbox_images::import_sandbox_image_with_interrupt(
+                    options,
+                    docker_config_json,
+                    &interrupt,
+                    emit,
+                )
+                .await
+            },
+        )?;
+        return serde_json::to_string(&result).map_err(|error| {
+            CloudSandboxClientError::new_err((
+                "sandbox_image_import",
+                Option::<u16>::None,
+                error.to_string(),
+            ))
+        });
+    }
+
     let result = py
         .detach(move || {
             shared_runtime().block_on(async move {
-                tensorlake::sandbox_images::import_sandbox_image(options, |event| {
-                    if let Some(callback) = emit.as_ref() {
-                        emit_sandbox_image_event(callback, event);
-                    }
-                })
+                tensorlake::sandbox_images::import_sandbox_image(
+                    options,
+                    docker_config_json,
+                    |event| {
+                        if let Some(callback) = emit.as_ref() {
+                            emit_sandbox_image_event(callback, event);
+                        }
+                    },
+                )
                 .await
             })
         })
@@ -4203,27 +4614,677 @@ fn common_build_options(
     }
 }
 
+/// The legacy event emitter: a raising callback is swallowed and the build
+/// or import wait completes as it always has. The CAS operation API uses
+/// [`CasImageEventEmitter`] instead, which propagates callback errors.
 fn emit_sandbox_image_event(callback: &Py<PyAny>, event: SandboxImageBuildEvent) {
     let _ = Python::attach(|py| -> PyResult<()> {
-        let dict = PyDict::new(py);
-        match event {
-            SandboxImageBuildEvent::Status(message) => {
-                dict.set_item("type", "status")?;
-                dict.set_item("message", message)?;
-            }
-            SandboxImageBuildEvent::BuildLog { stream, message } => {
-                dict.set_item("type", "build_log")?;
-                dict.set_item("stream", stream)?;
-                dict.set_item("message", message)?;
-            }
-            SandboxImageBuildEvent::Warning(message) => {
-                dict.set_item("type", "warning")?;
-                dict.set_item("message", message)?;
-            }
-        }
+        let dict = sandbox_image_event_dict(py, event)?;
         callback.call1(py, (dict,))?;
         Ok(())
     });
+}
+
+/// The Python dict for one build event, shared by both emitters.
+fn sandbox_image_event_dict(
+    py: Python<'_>,
+    event: SandboxImageBuildEvent,
+) -> PyResult<Bound<'_, PyDict>> {
+    let dict = PyDict::new(py);
+    match event {
+        SandboxImageBuildEvent::Status(message) => {
+            dict.set_item("type", "status")?;
+            dict.set_item("message", message)?;
+        }
+        SandboxImageBuildEvent::BuildLog { stream, message } => {
+            dict.set_item("type", "build_log")?;
+            dict.set_item("stream", stream)?;
+            dict.set_item("message", message)?;
+        }
+        SandboxImageBuildEvent::Warning(message) => {
+            dict.set_item("type", "warning")?;
+            dict.set_item("message", message)?;
+        }
+        SandboxImageBuildEvent::Accepted {
+            build_id,
+            client_request_id,
+        } => {
+            dict.set_item("type", "build_accepted")?;
+            dict.set_item("message", format!("Build {build_id} accepted"))?;
+            dict.set_item("build_id", build_id)?;
+            dict.set_item("client_request_id", client_request_id)?;
+        }
+        SandboxImageBuildEvent::Progress {
+            build_id,
+            status,
+            phase,
+            attempt,
+        }
+        | SandboxImageBuildEvent::Terminal {
+            build_id,
+            status,
+            phase,
+            attempt,
+        } => {
+            let terminal = status.is_terminal();
+            dict.set_item(
+                "type",
+                if terminal {
+                    "build_terminal"
+                } else {
+                    "build_progress"
+                },
+            )?;
+            dict.set_item(
+                "message",
+                format!("Build {build_id}: {status} (attempt {attempt})"),
+            )?;
+            dict.set_item("build_id", build_id)?;
+            dict.set_item("status", status.as_str())?;
+            dict.set_item("phase", phase.map(|phase| phase.as_str().to_string()))?;
+            dict.set_item("attempt", attempt)?;
+        }
+        SandboxImageBuildEvent::Interrupted(report) => {
+            dict.set_item("type", "interrupted")?;
+            dict.set_item("message", report.to_string())?;
+            dict.set_item("build_id", report.build_id.clone())?;
+            dict.set_item("client_request_id", report.client_request_id.clone())?;
+            dict.set_item("outcome", report.outcome.name())?;
+            dict.set_item("confirmed", report.is_confirmed_cancelled())?;
+        }
+    }
+    Ok(dict)
+}
+
+// ---- Image Service build operations (CAS only) ----------------------------
+//
+// Every function here addresses the Image Service build plane. Legacy image
+// builds, lookups and deletes keep the bindings above, including their
+// `py.detach(block_on)` call shape, the error-swallowing legacy emitter and
+// their interruption behavior; nothing in this section is reached by them.
+
+/// The CAS event adapter: forwards events to the Python callback and keeps
+/// the first error the callback raised, so the operation stops and the
+/// error propagates instead of being discarded. Also remembers the admitted
+/// build id for the interruption messages.
+#[derive(Clone)]
+struct CasImageEventEmitter {
+    callback: Option<std::sync::Arc<Py<PyAny>>>,
+    error: std::sync::Arc<std::sync::Mutex<Option<PyErr>>>,
+    build_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl CasImageEventEmitter {
+    fn new(callback: Option<Py<PyAny>>) -> Self {
+        Self {
+            callback: callback.map(std::sync::Arc::new),
+            error: std::sync::Arc::default(),
+            build_id: std::sync::Arc::default(),
+        }
+    }
+
+    fn emit(&self, event: SandboxImageBuildEvent) {
+        if let SandboxImageBuildEvent::Accepted { build_id, .. } = &event {
+            *self.build_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(build_id.clone());
+        }
+        let Some(callback) = self.callback.as_ref() else {
+            return;
+        };
+        if self
+            .error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return;
+        }
+        let result = Python::attach(|py| -> PyResult<()> {
+            let dict = sandbox_image_event_dict(py, event)?;
+            callback.call1(py, (dict,))?;
+            Ok(())
+        });
+        if let Err(error) = result {
+            *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+        }
+    }
+
+    fn take_error(&self) -> Option<PyErr> {
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn build_id(&self) -> Option<String> {
+        self.build_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_build_id(&self, build_id: String) {
+        *self.build_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(build_id);
+    }
+
+    /// Deliver a binding-generated event (the forced second interrupt).
+    fn emit_dict(&self, py: Python<'_>, fields: &[(&str, Option<String>)]) {
+        let Some(callback) = self.callback.as_ref() else {
+            return;
+        };
+        let _ = (|| -> PyResult<()> {
+            let dict = PyDict::new(py);
+            for (key, value) in fields {
+                dict.set_item(*key, value.clone())?;
+            }
+            callback.call1(py, (dict,))?;
+            Ok(())
+        })();
+    }
+}
+
+/// How long the binding waits for the remote cancellation handshake after
+/// an interrupt before giving up locally. Above the core's 30 s budget so
+/// the core's own report normally arrives first.
+const CAS_INTERRUPT_GRACE: Duration = Duration::from_secs(45);
+const CAS_POLL_TICK: Duration = Duration::from_millis(50);
+
+/// Run a CAS operation so Python can interrupt it: the future runs on the
+/// shared runtime while this thread releases the GIL in short bounded
+/// ticks, checking for signals and callback errors between them.
+///
+/// - A `KeyboardInterrupt` (from the signal check or raised by the callback)
+///   triggers the core's interrupt signal, which runs the bounded remote
+///   cancellation handshake; its outcome is delivered as an `interrupted`
+///   event, then the `KeyboardInterrupt` propagates.
+/// - A second interrupt forces an immediate local exit: the task is
+///   abandoned and an `interrupted` event with outcome `unconfirmed` says
+///   the remote cancellation might not be confirmed.
+/// - Any other callback exception stops the operation locally — no remote
+///   cancellation is requested for it — and propagates.
+fn run_cas_image_operation<T, Fut>(
+    py: Python<'_>,
+    label: &'static str,
+    callback: Option<Py<PyAny>>,
+    operation: impl FnOnce(InterruptSignal, Box<dyn FnMut(SandboxImageBuildEvent) + Send>) -> Fut,
+) -> PyResult<T>
+where
+    T: Send + 'static,
+    Fut: Future<Output = Result<T, SandboxImageBuildError>> + Send + 'static,
+{
+    run_cas_image_operation_on(py, label, callback, None, operation)
+}
+
+/// [`run_cas_image_operation`] for an operation on a build whose id the
+/// caller already knows (a wait by id): the forced-exit message can name it
+/// before any event has.
+fn run_cas_image_operation_on<T, Fut>(
+    py: Python<'_>,
+    label: &'static str,
+    callback: Option<Py<PyAny>>,
+    known_build_id: Option<String>,
+    operation: impl FnOnce(InterruptSignal, Box<dyn FnMut(SandboxImageBuildEvent) + Send>) -> Fut,
+) -> PyResult<T>
+where
+    T: Send + 'static,
+    Fut: Future<Output = Result<T, SandboxImageBuildError>> + Send + 'static,
+{
+    let emitter = CasImageEventEmitter::new(callback);
+    if let Some(build_id) = known_build_id {
+        emitter.set_build_id(build_id);
+    }
+    let interrupt = InterruptSignal::new();
+    let task_emitter = emitter.clone();
+    let future = operation(
+        interrupt.clone(),
+        Box::new(move |event| task_emitter.emit(event)),
+    );
+    let mut task = shared_runtime().spawn(future);
+    let mut pending_interrupt: Option<PyErr> = None;
+    let mut interrupt_deadline: Option<std::time::Instant> = None;
+
+    let force_exit = |py: Python<'_>, task: &tokio::task::JoinHandle<_>, error: PyErr| {
+        task.abort();
+        let build_id = emitter.build_id();
+        let message = match &build_id {
+            Some(build_id) => format!(
+                "Interrupted again; remote cancellation of build {build_id} might not be \
+                 confirmed. Check it by build id and cancel it again if needed."
+            ),
+            None => "Interrupted again before the build was admitted; remote cancellation \
+                     might not be confirmed."
+                .to_string(),
+        };
+        emitter.emit_dict(
+            py,
+            &[
+                ("type", Some("interrupted".to_string())),
+                ("message", Some(message)),
+                ("build_id", build_id),
+                ("outcome", Some("unconfirmed".to_string())),
+            ],
+        );
+        Err(error)
+    };
+
+    loop {
+        let tick = py.detach(|| {
+            shared_runtime()
+                .block_on(async { tokio::time::timeout(CAS_POLL_TICK, &mut task).await })
+        });
+        if let Ok(joined) = tick {
+            let outcome = joined.map_err(|error| {
+                CloudSandboxClientError::new_err((
+                    label,
+                    Option::<u16>::None,
+                    format!("image operation task failed: {error}"),
+                ))
+            })?;
+            if let Some(error) = emitter.take_error() {
+                return Err(error);
+            }
+            if let Some(error) = pending_interrupt {
+                // The handshake ran and reported through the event stream;
+                // the interrupt itself is what Python sees.
+                return Err(error);
+            }
+            return outcome.map_err(|error| cas_image_error(label, error));
+        }
+
+        if let Some(error) = emitter.take_error() {
+            if error.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py) {
+                if pending_interrupt.is_some() {
+                    return force_exit(py, &task, error);
+                }
+                interrupt.trigger();
+                pending_interrupt = Some(error);
+                interrupt_deadline = Some(std::time::Instant::now() + CAS_INTERRUPT_GRACE);
+                continue;
+            }
+            // An ordinary callback exception is not a cancel request: stop
+            // waiting locally and surface it as is.
+            task.abort();
+            return Err(error);
+        }
+        if let Err(error) = py.check_signals() {
+            if pending_interrupt.is_some() {
+                return force_exit(py, &task, error);
+            }
+            interrupt.trigger();
+            pending_interrupt = Some(error);
+            interrupt_deadline = Some(std::time::Instant::now() + CAS_INTERRUPT_GRACE);
+            continue;
+        }
+        if let (Some(deadline), Some(error)) = (interrupt_deadline, pending_interrupt.as_ref())
+            && std::time::Instant::now() >= deadline
+        {
+            let error = error.clone_ref(py);
+            return force_exit(py, &task, error);
+        }
+    }
+}
+
+/// Map a CAS operation failure to the Python exception. Typed CAS image build
+/// outcomes become `CloudSandboxClientError(("image_build", None, json))`
+/// where `json` carries `code`, `message`, the build id and the outcome
+/// fields; the Python layer turns them into typed exceptions. Other failures
+/// keep the legacy `(label, None, message)` shape.
+fn cas_image_error(label: &'static str, error: SandboxImageBuildError) -> PyErr {
+    match error {
+        SandboxImageBuildError::Build(error) => image_build_py_error(error),
+        other => CloudSandboxClientError::new_err((label, Option::<u16>::None, other.to_string())),
+    }
+}
+
+fn image_build_py_error(error: ImageBuildError) -> PyErr {
+    let payload = error.to_json();
+    CloudSandboxClientError::new_err(("image_build", Option::<u16>::None, payload.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn image_build_client(
+    api_url: String,
+    token: String,
+    organization_id: Option<String>,
+    project_id: Option<String>,
+    namespace: Option<String>,
+    use_scope_headers: bool,
+    user_agent: Option<String>,
+) -> PyResult<ImageBuildClient> {
+    ImageBuildClient::new(ImageBuildClientOptions {
+        api_url,
+        bearer_token: token,
+        use_scope_headers,
+        organization_id,
+        project_id,
+        namespace: namespace.unwrap_or_else(|| "default".to_string()),
+        user_agent,
+    })
+    .map_err(image_build_py_error)
+}
+
+fn image_build_json<T: serde::Serialize>(value: &T) -> PyResult<String> {
+    serde_json::to_string(value).map_err(|error| {
+        CloudSandboxClientError::new_err(("image_build", Option::<u16>::None, error.to_string()))
+    })
+}
+
+/// Admit a CAS Dockerfile build (upload and seal its context) without
+/// waiting. Returns JSON `{"build": <BuildInfo>, "client_request_id": ...}`.
+#[pyfunction]
+#[pyo3(signature = (
+    api_url,
+    token,
+    dockerfile_path,
+    registered_name=None,
+    disk_mb=None,
+    cpus=None,
+    memory_mb=None,
+    is_public=false,
+    organization_id=None,
+    project_id=None,
+    namespace=None,
+    use_scope_headers=false,
+    user_agent=None,
+    dockerfile_text=None,
+    context_dir=None,
+    build_args=None,
+    emit=None,
+    docker_config_json=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn start_image_build(
+    py: Python<'_>,
+    api_url: String,
+    token: String,
+    dockerfile_path: String,
+    registered_name: Option<String>,
+    disk_mb: Option<u64>,
+    cpus: Option<f64>,
+    memory_mb: Option<i64>,
+    is_public: bool,
+    organization_id: Option<String>,
+    project_id: Option<String>,
+    namespace: Option<String>,
+    use_scope_headers: bool,
+    user_agent: Option<String>,
+    dockerfile_text: Option<String>,
+    context_dir: Option<String>,
+    build_args: Option<std::collections::BTreeMap<String, String>>,
+    emit: Option<Py<PyAny>>,
+    docker_config_json: Option<String>,
+) -> PyResult<String> {
+    let options = tensorlake::sandbox_images::SandboxImageBuildOptions {
+        common: common_build_options(
+            api_url,
+            token,
+            use_scope_headers,
+            organization_id,
+            project_id,
+            namespace,
+            registered_name,
+            disk_mb,
+            None,
+            cpus,
+            memory_mb,
+            is_public,
+            user_agent,
+            false,
+            true,
+        ),
+        dockerfile_path: PathBuf::from(dockerfile_path),
+        dockerfile_text,
+        context_dir: context_dir.map(PathBuf::from),
+        context_files: Vec::new(),
+        build_args: build_args
+            .map(|args| args.into_iter().collect())
+            .unwrap_or_default(),
+    };
+    let handle = run_cas_image_operation(py, "image_build", emit, |interrupt, emit| async move {
+        tensorlake::image_builds::start_build(options, docker_config_json, &interrupt, emit)
+            .await
+            .map_err(SandboxImageBuildError::Build)
+    })?;
+    image_build_json(&serde_json::json!({
+        "build": handle.info(),
+        "client_request_id": handle.client_request_id(),
+    }))
+}
+
+/// Admit a CAS registry import without waiting.
+#[pyfunction]
+#[pyo3(signature = (
+    api_url,
+    token,
+    image_reference,
+    registered_name=None,
+    disk_mb=None,
+    cpus=None,
+    memory_mb=None,
+    is_public=false,
+    organization_id=None,
+    project_id=None,
+    namespace=None,
+    use_scope_headers=false,
+    user_agent=None,
+    emit=None,
+    docker_config_json=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn start_image_import(
+    py: Python<'_>,
+    api_url: String,
+    token: String,
+    image_reference: String,
+    registered_name: Option<String>,
+    disk_mb: Option<u64>,
+    cpus: Option<f64>,
+    memory_mb: Option<i64>,
+    is_public: bool,
+    organization_id: Option<String>,
+    project_id: Option<String>,
+    namespace: Option<String>,
+    use_scope_headers: bool,
+    user_agent: Option<String>,
+    emit: Option<Py<PyAny>>,
+    docker_config_json: Option<String>,
+) -> PyResult<String> {
+    let options = tensorlake::sandbox_images::SandboxImageImportOptions {
+        common: common_build_options(
+            api_url,
+            token,
+            use_scope_headers,
+            organization_id,
+            project_id,
+            namespace,
+            registered_name,
+            disk_mb,
+            None,
+            cpus,
+            memory_mb,
+            is_public,
+            user_agent,
+            false,
+            true,
+        ),
+        image_reference,
+    };
+    let handle = run_cas_image_operation(py, "image_build", emit, |interrupt, emit| async move {
+        tensorlake::image_builds::start_import(options, docker_config_json, &interrupt, emit)
+            .await
+            .map_err(SandboxImageBuildError::Build)
+    })?;
+    image_build_json(&serde_json::json!({
+        "build": handle.info(),
+        "client_request_id": handle.client_request_id(),
+    }))
+}
+
+/// `GET /builds/{build_id}` as BuildInfo JSON. Unknown and foreign builds
+/// raise the `not_found` code; legacy references are refused locally.
+#[pyfunction]
+#[pyo3(signature = (
+    api_url,
+    token,
+    build_id,
+    organization_id=None,
+    project_id=None,
+    namespace=None,
+    use_scope_headers=false,
+    user_agent=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn get_image_build(
+    py: Python<'_>,
+    api_url: String,
+    token: String,
+    build_id: String,
+    organization_id: Option<String>,
+    project_id: Option<String>,
+    namespace: Option<String>,
+    use_scope_headers: bool,
+    user_agent: Option<String>,
+) -> PyResult<String> {
+    let client = image_build_client(
+        api_url,
+        token,
+        organization_id,
+        project_id,
+        namespace,
+        use_scope_headers,
+        user_agent,
+    )?;
+    let handle = py
+        .detach(move || shared_runtime().block_on(async move { client.get(&build_id).await }))
+        .map_err(image_build_py_error)?;
+    image_build_json(handle.info())
+}
+
+/// Wait for a build to finish and return its immutable result JSON.
+/// `timeout_secs` bounds the wait on top of the service-informed deadline;
+/// expiry raises the `timeout` code and leaves the build running.
+/// KeyboardInterrupt cancels the build through the bounded handshake.
+#[pyfunction]
+#[pyo3(signature = (
+    api_url,
+    token,
+    build_id,
+    timeout_secs=None,
+    follow_logs=false,
+    organization_id=None,
+    project_id=None,
+    namespace=None,
+    use_scope_headers=false,
+    user_agent=None,
+    emit=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn wait_image_build(
+    py: Python<'_>,
+    api_url: String,
+    token: String,
+    build_id: String,
+    timeout_secs: Option<f64>,
+    follow_logs: bool,
+    organization_id: Option<String>,
+    project_id: Option<String>,
+    namespace: Option<String>,
+    use_scope_headers: bool,
+    user_agent: Option<String>,
+    emit: Option<Py<PyAny>>,
+) -> PyResult<String> {
+    let client = image_build_client(
+        api_url,
+        token,
+        organization_id,
+        project_id,
+        namespace,
+        use_scope_headers,
+        user_agent,
+    )?;
+    let timeout = match timeout_secs {
+        Some(secs) if secs.is_finite() && secs >= 0.0 => Some(Duration::from_secs_f64(secs)),
+        Some(_) => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "timeout_secs must be a non-negative number",
+            ));
+        }
+        None => None,
+    };
+    // The lookup runs inside the interruptible operation too: a
+    // KeyboardInterrupt during a slow or stalled first request cancels the
+    // build by its id instead of ending the call without a request.
+    let known_build_id = build_id.clone();
+    let result = run_cas_image_operation_on(
+        py,
+        "image_build",
+        emit,
+        Some(known_build_id),
+        |interrupt, mut emit| async move {
+            client
+                .wait_build(
+                    &build_id,
+                    ImageBuildWaitOptions {
+                        timeout,
+                        follow_logs,
+                    },
+                    &interrupt,
+                    &mut emit,
+                )
+                .await
+                .map_err(SandboxImageBuildError::Build)
+        },
+    )?;
+    image_build_json(&result)
+}
+
+/// Cancel a build by build id (sufficient) or, to recover an admission whose
+/// response was lost, by client request id. Exactly one selector. Returns
+/// JSON `{"outcome": ..., "build": BuildInfo|null}`; `not_admitted` is not a
+/// confirmed cancellation.
+#[pyfunction]
+#[pyo3(signature = (
+    api_url,
+    token,
+    build_id=None,
+    client_request_id=None,
+    organization_id=None,
+    project_id=None,
+    namespace=None,
+    use_scope_headers=false,
+    user_agent=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn cancel_image_build(
+    py: Python<'_>,
+    api_url: String,
+    token: String,
+    build_id: Option<String>,
+    client_request_id: Option<String>,
+    organization_id: Option<String>,
+    project_id: Option<String>,
+    namespace: Option<String>,
+    use_scope_headers: bool,
+    user_agent: Option<String>,
+) -> PyResult<String> {
+    let selector = match (build_id, client_request_id) {
+        (Some(build_id), None) => CancelBuildSelector::BuildId(build_id),
+        (None, Some(request_id)) => CancelBuildSelector::ClientRequestId(request_id),
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "exactly one of build_id or client_request_id is required",
+            ));
+        }
+    };
+    let client = image_build_client(
+        api_url,
+        token,
+        organization_id,
+        project_id,
+        namespace,
+        use_scope_headers,
+        user_agent,
+    )?;
+    let response = py
+        .detach(move || shared_runtime().block_on(async move { client.cancel(selector).await }))
+        .map_err(image_build_py_error)?;
+    image_build_json(&response)
 }
 
 /// Validate a managed-process name client-side, raising `ValueError` on failure. Wraps the
@@ -4246,19 +5307,21 @@ fn _cloud_sdk(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
         "CloudSandboxClientError",
         _py.get_type::<CloudSandboxClientError>(),
     )?;
-    module.add(
-        "CloudDocumentAIClientError",
-        _py.get_type::<CloudDocumentAIClientError>(),
-    )?;
     module.add_class::<CloudApiClient>()?;
     module.add_class::<CloudSandboxClient>()?;
     module.add_class::<CloudSandboxProxyClient>()?;
     module.add_class::<CloudSandboxDesktopClient>()?;
-    module.add_class::<CloudDocumentAIClient>()?;
+    module.add_class::<tunnel::CloudTcpTunnel>()?;
     module.add_class::<function_agent::FunctionAgentCore>()?;
     module.add_function(wrap_pyfunction!(create_image_context_file, module)?)?;
+    module.add_function(wrap_pyfunction!(load_docker_config_json, module)?)?;
     module.add_function(wrap_pyfunction!(build_sandbox_image, module)?)?;
     module.add_function(wrap_pyfunction!(import_sandbox_image, module)?)?;
+    module.add_function(wrap_pyfunction!(start_image_build, module)?)?;
+    module.add_function(wrap_pyfunction!(start_image_import, module)?)?;
+    module.add_function(wrap_pyfunction!(get_image_build, module)?)?;
+    module.add_function(wrap_pyfunction!(wait_image_build, module)?)?;
+    module.add_function(wrap_pyfunction!(cancel_image_build, module)?)?;
     module.add_function(wrap_pyfunction!(validate_managed_name, module)?)?;
     Ok(())
 }

@@ -15,7 +15,7 @@
 
 </div>
 
-Tensorlake is a compute infrastructure platform for building agentic applications with sandboxes. 
+Tensorlake is a compute infrastructure platform for building agentic applications with sandboxes.
 
 The Sandbox API creates MicroVM sandboxes which you can use to run agents, or use them as an isolated environment for running tools or LLM generated code.
 
@@ -23,7 +23,7 @@ In addition to stateful VMs, you can also add long running orchestration capabil
 
 ## Sandboxes
 
-Tensorlake Sandboxes are stateful Firecracker MicroVMs built for instant, stateful execution environments for AI agents — spin up millions of VMs with near-SSD filesystem performance.
+Tensorlake Sandboxes provide instant, stateful execution environments for AI agents — spin up millions of sandboxes with near-SSD filesystem performance.
 
 ### Key capabilities
 * **Fastest Filesystem I/O** — Block-based storage achieving near-SSD speeds inside virtual machines. In SQLite benchmarks (2 vCPUs, 4 GB RAM), Tensorlake completes in **2.45s** vs Vercel 3.00s (1.2×), E2B 3.92s (1.6×), Modal 4.66s (1.9×), and Daytona 5.51s (2.2×).
@@ -57,13 +57,47 @@ export TENSORLAKE_API_KEY="your-api-key"
 tl login
 ```
 
+### Work in More Than One Project (CLI)
+
+`tl login` saves a context named `default`. A context is one organization, one
+project, and one token. Each token comes from its own browser login and works for
+that one project only. Log in once for each project you use, then switch between
+the saved contexts with no new login:
+
+```bash
+tl login --context staging                        # browser login; pick the staging project there
+tl context list                                   # the current context is marked with *
+tl context use staging                            # switch; no network
+tl --context default sbx ls                       # run one command in another context
+TENSORLAKE_CONTEXT=staging tl sbx ls
+tl context delete staging                         # forget its token and remove it
+tl logout                                         # forget the token of the current context
+tl logout --all                                   # forget every saved token
+```
+
+With `--context` or `TENSORLAKE_CONTEXT` set, `tl login` saves into that context, so
+`TENSORLAKE_CONTEXT=staging tl login` creates or refreshes `staging`. `tl login`,
+`tl logout --all`, and `tl context` run even when the named context does not exist.
+
+`tl profile` is an alias for `tl context`. `tl whoami` shows the active context and
+where it came from. Contexts live in `~/.config/tensorlake/contexts.toml` (no secrets).
+Tokens go to the OS keychain: the macOS Keychain, the Windows Credential Manager, or
+the Secret Service on Linux. Where there is no keychain, for example in CI or in a
+container, the token goes to `credentials.toml`, which only you can read. Set
+`TENSORLAKE_TOKEN_STORAGE=file` to keep tokens in that file, for example over SSH to
+a Mac. `tl context list` shows where each token is.
+
 ### Create Your First Sandbox (CLI)
 
 Create a sandbox, run a command, and clean up:
 
 ```bash
-# Create a sandbox
+# Create a sandbox (one blocking request; a timeout leaves it queued, never cancels it)
 tl sbx create
+
+# Queue a sandbox and return at once, then collect it later
+tl sbx create --queue
+tl sbx wait <sandbox-id> --timeout 1800
 
 # Run a command inside it
 tl sbx exec <sandbox-id> -- sh -lc "printf 'Hello from the sandbox!\n'"
@@ -115,6 +149,202 @@ with client.create_and_connect() as sandbox:
 # Sandbox is automatically terminated when the context manager exits
 ```
 
+`create_and_connect()` (and `Sandbox.create()`) send a create that the server
+answers as soon as the sandbox runs. **If the wait runs out, the sandbox is not
+deleted**: a `SandboxPending` is raised with its `sandbox_id`, and the sandbox
+keeps its place in the queue until capacity arrives. Collect it later with
+`Sandbox.connect(sandbox_id)`, or request sandboxes ahead of capacity with
+`Sandbox.create(..., wait=False)`, which returns a `PendingSandbox` handle, and
+call `pending.ready()` on each one when you need it. Pass
+`cancel_on_timeout=True` for the previous delete-then-raise behaviour, or
+`max_pending_secs` to let the server give up after a bound. See
+[wait-free create and readiness by polling](docs/sandbox-create-and-wait.md).
+
+```python
+from tensorlake.sandbox import Sandbox, SandboxPending
+
+pending = Sandbox.create(
+    name="job-17", image="tensorlake/ubuntu-minimal", max_pending_secs=45 * 60, wait=False
+)
+try:
+    sandbox = pending.ready(timeout=30)
+except SandboxPending as still:
+    print(still.pending_reason)  # still queued; call ready() again
+```
+
+Running CPU-only CAS sandboxes support live CPU, memory, and root-disk updates
+through `tl sbx update` and every Sandbox SDK. Running GPU CAS sandboxes support
+root-disk growth; CPU and memory changes are rejected. Non-CAS sandboxes do not
+support live resize. Resource arguments match create, and updates wait for
+confirmed completion by default.
+See [sandbox resource resize](docs/sandbox-resize.md).
+
+### CAS and legacy sandbox images
+
+`tl sbx image create`, `tl sbx image import` and the SDK build and import calls
+(`Image.build()`, `build_sandbox_image()`, `import_sandbox_image()`,
+`createSandboxImage()`, `importSandboxImage()`) build CAS images by default. A
+CAS image cold-boots by faulting content in on demand instead of copying a whole
+snapshot first, and GPU sandboxes require one. Pass `--no-cas` in the CLI, or
+`cas=False` / `cas: false` in the SDKs, to build a legacy image instead.
+
+```bash
+tl sbx image create -n app ./Dockerfile            # CAS image
+tl sbx image import -n base ubuntu:24.04           # CAS image
+tl sbx image create --no-cas -n app ./Dockerfile   # legacy image
+```
+
+- **CAS images only:** `--build-arg` / `build_args`, `--no-wait` and the build
+  operations below.
+- **Legacy images only:** `--builder_disk_mb` / `builder_disk_mb` and
+  `--docker_compat` / `docker_compat`. A CAS image build ignores them.
+- **Names.** The CAS image registry stores names in lowercase, so `-n MyApp`
+  registers the CAS image `myapp`, and `MyApp` still finds and deletes it. A
+  default CAS image name (the Dockerfile's directory or the imported image's
+  name) is lowercased and made valid, with other characters replaced by `-`:
+  `My Project/Dockerfile` becomes `my-project`. Legacy image names are kept and
+  matched exactly as given.
+- **Base images.** A CAS image build can use CAS images and registry images as a
+  base, but not legacy images: rebuild a legacy base image as a CAS image first.
+- Application images built by `tensorlake deploy` stay legacy images.
+
+### Registry credentials for image builds and imports
+
+Supply Docker `config.json` contents per operation when importing private images
+or building Dockerfiles with private base images. Each call keeps its own
+configuration, so concurrent calls can use different credentials without changing
+`DOCKER_CONFIG`.
+
+```ts
+import { readFile } from "node:fs/promises";
+import { createSandboxImage, importSandboxImage } from "@tensorlakeai/tensorlake";
+
+const dockerConfigJson = await readFile("/credentials/config.json", "utf8");
+await importSandboxImage("registry.example.com/team/image:latest", { dockerConfigJson });
+await createSandboxImage("./Dockerfile", { dockerConfigJson });
+// Image.build({ dockerConfigJson }) accepts the same option.
+```
+
+```python
+from pathlib import Path
+from tensorlake import import_sandbox_image
+from tensorlake.image.sandbox_builder import build_sandbox_image
+
+config_json = Path("/credentials/config.json").read_text(encoding="utf-8")
+import_sandbox_image("registry.example.com/team/image:latest", docker_config_json=config_json)
+build_sandbox_image("./Dockerfile", docker_config_json=config_json)
+# image.build(docker_config_json=config_json) accepts the same option.
+```
+
+Omitting the option preserves local Docker-config discovery. Configuration is
+captured and credentials are resolved at the start of the build/import, before
+provisioning. Supplied contents replace discovery entirely; pass `"{}"` to use no
+registry credentials. Empty strings and malformed configurations are errors.
+Credential helpers (`credHelpers` and `credsStore`) run locally using the captured
+configuration; only resolved registry credentials are forwarded to the builder.
+Both CAS and legacy image builds use this behavior.
+
+The CLI captures Docker configuration immediately after parsing a build/import or
+deploy command, before authentication and application loading. It looks for
+`$DOCKER_CONFIG/config.json`, then `~/.docker/config.json`, and passes the captured
+contents to every image operation in that invocation. A missing config supplies
+an explicit empty document. Credential changes during a running invocation do not
+cause the CLI to reread the config file.
+
+Python deployers that advertise pipe support receive this snapshot through a
+dedicated anonymous pipe before loading application code. Credentials are never
+written to temporary files, command-line arguments, or environment variables, and
+stdin remains available to the application. Older protocol-v1 deployers continue
+using their existing Docker-config discovery behavior.
+
+Rust callers must now supply the additional `Option<String>` argument:
+`build_sandbox_image(options, docker_config_json, emit)` and
+`import_sandbox_image(options, docker_config_json, emit)`. Use `None` for discovery
+or `Some(contents)` for explicit configuration. Python and TypeScript callers that
+omit the option continue to work unchanged.
+
+Sandbox metadata reads automatically retry transient connection failures with a
+bounded deadline and address failover. See [read resilience and timeout behavior](docs/sdk-read-resilience.md).
+
+### CAS image build operations
+
+A CAS image is built or imported by a *build operation* with a
+service-generated build ID. The convenience calls
+above still wait to publication; the operation can also be driven directly,
+which is how a build is left running, inspected or cancelled:
+
+```python
+from tensorlake.image import start_import, get_build, cancel_build
+
+handle = start_import("ubuntu:24.04", registered_name="base")   # admitted, not waited
+print(handle.build_id)
+result = get_build(handle.build_id).wait(timeout=1800)           # this build's own result
+cancel_build(handle.build_id)                                    # by build id alone
+```
+
+```ts
+import { startImageBuild, getImageBuild, cancelImageBuild } from "@tensorlakeai/tensorlake";
+
+const handle = await startImageBuild("./Dockerfile", { registeredName: "app" });
+const result = await (await getImageBuild(handle.buildId)).wait({ timeoutMs: 1_800_000 });
+await cancelImageBuild({ buildId: handle.buildId });
+```
+
+```bash
+tl sbx image create --no-wait -n app ./Dockerfile   # prints the build ID
+tl sbx image build get BUILD_ID [--json]
+tl sbx image build wait BUILD_ID [--json] [--timeout SECS]
+tl sbx image build cancel BUILD_ID
+```
+
+Behavior shared by every language:
+
+- **CAS images only.** Legacy images (create/import with `--no-cas` or
+  `cas=False`, `sandbox_template_` ids, `.tlsnap` snapshots) have no build
+  operation; passing a legacy reference fails locally before any request, and
+  the legacy create/import/describe/ls/register/snapshot flows keep their
+  existing requests, output, errors and interrupt behavior.
+- **The build ID is the record.** Admission returns it and the CLI prints it
+  (`Build ID: ...`) before any upload or wait. `wait` returns that build's own
+  published result even after the CAS image was rebuilt or deleted; a CAS
+  image name or `image_` id names the *current* CAS image, which a rebuild
+  replaces.
+- **Cancel by build ID.** `cancel` takes only the build ID. The admission's
+  client request ID (`Idempotency-Key`) is kept as a recovery aid for an
+  admission whose response was lost (`tl sbx image build cancel --request-id`);
+  its `not_admitted` answer is an observation, not a cancellation. One
+  unfinished build or import per CAS image name: a second one is refused with
+  `image_build_in_progress` naming the active build to cancel first; nothing is
+  cancelled automatically. `rm` removes published CAS and legacy images and
+  never cancels a build.
+- **Interrupts cancel, timeouts do not.** Ctrl+C in the CLI, `KeyboardInterrupt`
+  in Python and an `AbortSignal` in TypeScript request remote cancellation
+  through a bounded (30 s) handshake and report `cancelled`, `already
+  completed`, or an unconfirmed acknowledgement with the build ID. A second
+  Ctrl+C exits at once and says the remote cancellation might not be confirmed.
+  A wait timeout only stops waiting and leaves the build running. Disconnecting,
+  dropping a handle or losing the process never cancels a build. Waits
+  otherwise run until the service-reported operation deadline plus a recovery
+  allowance, reconnecting across transient service failures.
+
+### Deleting sandbox images
+
+`tl sbx image rm`, `delete_sandbox_image()` in Python and `deleteSandboxImage()`
+in TypeScript delete a published CAS or legacy image by name or ID.
+
+- **A name is deleted from both registries.** Deleting a name removes its CAS
+  image and any legacy image of the same name. Once the CAS image is deleted, a
+  legacy image of the same name can no longer start sandboxes, so it is deleted
+  too. The CLI reports it with `Also deleted legacy image ...`. If deleting the
+  legacy image fails, the call still succeeds because the CAS image is gone; the
+  CLI prints the `tl sbx image rm sandbox_template_...` command that removes it,
+  and the SDKs warn (`warnings.warn` in Python, `console.warn` in TypeScript)
+  with the legacy image, the error and the delete call that removes it.
+- **An ID deletes only that image.** An `image_` ID deletes that CAS image and a
+  `sandbox_template_` ID that legacy image. When deleting an `image_` ID leaves a
+  legacy image of the same name behind, the CLI warns that it can no longer be
+  used: rebuild or re-import it with `--no-cas` to use it again, or delete it.
+
 ### Snapshots
 
 Save the state of a sandbox and restore it later:
@@ -165,6 +395,31 @@ sandbox = client.connect("stable-name")
 Pool root disks default to the registered image's size. Pass `disk_mb` to grow
 a filesystem-only image; a pool disk cannot be smaller than its image.
 
+GPU CAS pools allocate GPUs per container. Use a CAS image and pass `gpus=1`
+with `gpu_model="A10"` (or `gpu=GpuRequest(count=1, model=GpuModel.A10)`) to
+`create_pool` and `update_pool`. The asynchronous Python API accepts the same
+arguments; TypeScript uses `gpus`, `gpuModel`, or `gpu` in its pool options.
+Passing only `gpu_model` / `gpuModel` allocates one GPU per container for
+both standalone sandbox creation and pool APIs, matching `tl sbx create --gpu`.
+Claimed sandboxes inherit the pool's GPU allocation. Include that allocation
+on each pool update; omitting it configures a CPU-only CAS pool. Changing the
+allocation recycles unclaimed warm containers while claimed sandboxes keep
+their original allocation. Set `max_containers=1` and `warm_containers=1` for
+a single-GPU pool; it can replenish warm capacity after the claim releases
+its GPU.
+
+Pool responses expose the allocation as `pool.resources.gpu_configs` in
+Python and Rust, and `pool.resources.gpuConfigs` in TypeScript.
+Python response allocations use `GpuAllocation`, whose `model` preserves the
+server's exact identifier, such as `H100-PCIe-80GB`. Typed requests use
+`GpuRequest` with a supported `GpuModel`. When updating a pool, pass the
+reported count and the corresponding supported request model.
+
+Inspect a claimed sandbox's GPU allocation with `tl sbx describe <sandbox-id>`
+or the `GPUs` column in `tl sbx ls`. Both show count and model, such as
+`2 x H100`; sandboxes without a GPU allocation show `-`. Archived sandboxes
+show the same information with `tl sbx ls --archived`.
+
 Set the pool network policy when you create the pool, replace it later with a
 pool update, or pass `CLEAR_NETWORK_POLICY` (Python) / `null` (TypeScript) to
 remove it. On a change the service recycles the pool's unclaimed warm
@@ -187,7 +442,7 @@ records directly from signed object-store URLs. File payloads normally do not pa
 Tensorlake API service.
 
 ```ts
-import { FilesystemClient } from "tensorlake";
+import { FilesystemClient } from "@tensorlakeai/tensorlake";
 
 const client = new FilesystemClient({
   apiKey: "your-api-key",
@@ -219,6 +474,27 @@ await fork.writeFile("results/score.txt", "0.98");
 
 await fs.deleteSnapshot(snapshot.id);
 ```
+
+Choose storage placement when creating a filesystem in an enabled region. The API endpoint stays
+the same; uploads and read plans use the selected region's object store:
+
+```python
+from tensorlake.filesystem import FilesystemClient
+
+client = FilesystemClient(api_key="your-api-key")
+fs = client.create("frankfurt-artifacts", region="eu-central-1")
+```
+
+```ts
+const fs = await client.create("frankfurt-artifacts", { region: "eu-central-1" });
+```
+
+Rust callers use `artifact_storage.create_filesystem(project, name, Some("eu-central-1"))`.
+Omitting `region` keeps the legacy location. Placement is fixed for the filesystem's storage
+network: forks inherit it, and changes to a project's region do not move existing files.
+An unsupported region is rejected; the SDK never silently substitutes another region.
+The compatibility `create_file_system(..., region="eu-central-1")` and
+`createFileSystem(name, description, { region: "eu-central-1" })` helpers accept the same choice.
 
 `writeFile()` and `writeFiles()` accept bytes already in memory. Prefer `writeFileFromPath()` or
 `writeFilesFromPaths()` for large local files so neither JavaScript nor Rust retains the complete
@@ -318,6 +594,16 @@ deployment, invocation, output, listing, and inspection all use that same
 origin. Trusted split local installations can set `TENSORLAKE_IMAGE_SERVICE_URL`
 and `TENSORLAKE_FUNCTION_SERVICE_URL` independently.
 
+Sandbox create, list, snapshot and pool requests go to the sandbox API, which
+is derived from `TENSORLAKE_API_URL` (`api.tensorlake.ai` becomes
+`sandbox.tensorlake.ai`). Set `TENSORLAKE_SANDBOX_API_URL` to an absolute
+`http(s)` origin (no query string, fragment or credentials) to send them
+elsewhere, for example to a dedicated BYOC proxy
+such as `https://byoc-<customer>.tensorlake.ai`. The CLI, the Python SDK and the
+TypeScript SDK all honor it; `tl whoami --output json` shows the resolved value
+as `sandboxApi`. `TENSORLAKE_SANDBOX_PROXY_URL` is different: it only affects
+per-sandbox connections when the server did not return a sandbox URL.
+
 #### Call via HTTP
 
 ```bash
@@ -347,7 +633,7 @@ curl https://api.tensorlake.ai/applications/city_guide_app \
 Tensorlake is the sandbox-native cloud for AI agents — a compute platform for securely running untrusted, LLM-generated code in isolated sandboxes and orchestrating agentic applications at scale.
 
 **How do I run untrusted or LLM-generated code safely?**
-Each Tensorlake sandbox is an isolated Firecracker MicroVM, so untrusted or LLM-generated code runs in a hardware-virtualized environment separate from your infrastructure and other sandboxes. Create one with the Python or TypeScript SDK, or the CLI, in a few lines.
+Each Tensorlake sandbox provides an isolated environment for running untrusted or LLM-generated code. Create a CPU-only CAS or GPU CAS sandbox with the Python or TypeScript SDK, or the CLI, in a few lines.
 
 **How is Tensorlake different from E2B, Modal, or Daytona?**
 Tensorlake is built for heavy filesystem I/O, fast startup, and large-scale fan-out. In SQLite benchmarks (2 vCPUs, 4 GB RAM) it completes in 2.45s versus E2B (3.92s), Modal (4.66s), and Daytona (5.51s), and it supports snapshots, auto suspend/resume, live migration, and up to 5 million sandboxes per project.

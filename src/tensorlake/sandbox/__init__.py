@@ -13,6 +13,8 @@ from .exceptions import (
     SandboxException,
     SandboxNotFoundError,
     SandboxNotRoutableError,
+    SandboxPending,
+    SandboxResizeError,
 )
 from .file_system import (
     create_file_system,
@@ -21,9 +23,13 @@ from .file_system import (
 )
 from .models import (
     CLEAR_NETWORK_POLICY,
+    TERMINATION_REASON_CANCELLED,
+    TERMINATION_REASON_NO_CAPACITY,
     ArchivedSandboxInfo,
+    AsyncPendingSandbox,
     CheckpointType,
     ClearNetworkPolicy,
+    CommandExitReason,
     CommandResult,
     ContainerResourcesInfo,
     CopiedSandboxResponse,
@@ -36,6 +42,7 @@ from .models import (
     FileSystem,
     FileSystemMount,
     GetOrCreateOutcome,
+    GpuAllocation,
     GpuModel,
     GpuRequest,
     GPUResources,
@@ -50,6 +57,7 @@ from .models import (
     OutputEvent,
     OutputMode,
     OutputResponse,
+    PendingSandbox,
     PoolContainerInfo,
     ProcessHealthCheck,
     ProcessHealthCheckType,
@@ -57,16 +65,21 @@ from .models import (
     ProcessStatus,
     ProcessUser,
     ProcessUserSpec,
+    ResizeErrorReason,
+    ResizeSandboxResources,
+    ResizeStatus,
     RestartPolicy,
     RestartPolicyConfig,
     SandboxInfo,
     SandboxLogLevel,
     SandboxLogSignal,
     SandboxLogsResponse,
+    SandboxPendingReason,
     SandboxPoolInfo,
     SandboxPortAccess,
     SandboxProcessLogFilter,
     SandboxProcessLogFiltersResponse,
+    SandboxResourceResizeInfo,
     SandboxStatus,
     SendSignalResponse,
     SnapshotInfo,
@@ -78,6 +91,7 @@ from .models import (
 )
 from .pty import AsyncPty, Pty
 from .sandbox import Sandbox
+from .tunnel import AsyncTcpTunnel, TcpTunnel, TunnelAddress
 
 __all__ = [
     # Lifecycle management
@@ -89,10 +103,23 @@ __all__ = [
     "Pty",
     "AsyncPty",
     "Desktop",
+    "TcpTunnel",
+    "AsyncTcpTunnel",
+    "TunnelAddress",
     # Lifecycle models
     "SandboxStatus",
+    "SandboxPendingReason",
     "GetOrCreateOutcome",
     "SandboxInfo",
+    "ResizeStatus",
+    "ResizeErrorReason",
+    "SandboxResourceResizeInfo",
+    "ResizeSandboxResources",
+    # Wait-free create and polling readiness (ADR 0086)
+    "PendingSandbox",
+    "AsyncPendingSandbox",
+    "TERMINATION_REASON_NO_CAPACITY",
+    "TERMINATION_REASON_CANCELLED",
     "SandboxPortAccess",
     "CreateSandboxResponse",
     "CopiedSandboxResponse",
@@ -102,6 +129,7 @@ __all__ = [
     "CreateSandboxPoolResponse",
     "ContainerResourcesInfo",
     "GPUResources",
+    "GpuAllocation",
     "GpuModel",
     "GpuRequest",
     "CLEAR_NETWORK_POLICY",
@@ -124,6 +152,7 @@ __all__ = [
     "CheckpointType",
     "CreateSnapshotResponse",
     # Command result
+    "CommandExitReason",
     "CommandResult",
     # Process models
     "ProcessStatus",
@@ -160,6 +189,8 @@ __all__ = [
     "SandboxConnectionError",
     "SandboxNotFoundError",
     "SandboxNotRoutableError",
+    "SandboxPending",
+    "SandboxResizeError",
     "PoolNotFoundError",
     "PoolInUseError",
     "RemoteAPIError",

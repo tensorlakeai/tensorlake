@@ -3,7 +3,9 @@ export type NativeClientKind =
   | "NativeCloudClient"
   | "NativeSandboxClient"
   | "NativeSandboxProxyClient"
-  | "NativeRepositoryClient";
+  | "NativeTcpTunnel"
+  | "NativeRepositoryClient"
+  | "NativeUsageClient";
 
 export interface NativeHandle {
   id: number;

@@ -90,6 +90,10 @@ class _FakeRustClient:
         self.create_request_json = request_json
         return ("trace-create", '{"sandbox_id":"sbx-1","status":"pending"}')
 
+    def create_sandbox_no_wait(self, *, request_json):
+        self.create_request_json = request_json
+        return ("trace-create", '{"sandbox_id":"sbx-1","state":"pending"}')
+
     def claim_sandbox(self, **kwargs):
         self.claim_calls.append(kwargs)
         return ("trace-claim", '{"sandbox_id":"sbx-1","status":"pending"}')
@@ -977,6 +981,20 @@ class TestFileSystemRegistry(unittest.TestCase):
         self.assertEqual(fs.id, "skills")
         self.assertEqual(fs.name, "skills")
         self.assertEqual(fs.description, "skills volume")
+
+    def test_create_file_system_in_region(self):
+        fake = _FakeFilesystemClient()
+        with (
+            patch(
+                "tensorlake.sandbox.file_system._filesystem_client", return_value=fake
+            ),
+            patch.object(
+                fake, "create", return_value=SimpleNamespace(name="regional")
+            ) as create,
+        ):
+            fs = create_file_system("regional", region="eu-central-1")
+        create.assert_called_once_with("regional", region="eu-central-1")
+        self.assertEqual(fs.id, "regional")
 
     def test_list_file_systems(self):
         fake = _FakeFilesystemClient()

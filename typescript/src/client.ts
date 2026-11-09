@@ -1,5 +1,11 @@
 import * as defaults from "./defaults.js";
-import { SandboxError, formatErrorDetails } from "./errors.js";
+import { enumValue, withRaw } from "./enum.js";
+import {
+  RemoteAPIError,
+  SandboxError,
+  SandboxPending,
+  formatErrorDetails,
+} from "./errors.js";
 import type { Traced } from "./traced.js";
 import { releaseNativeHandle } from "./native-worker-client.js";
 import {
@@ -7,6 +13,7 @@ import {
   loadNativeSandboxBinding,
   type NativeErrorContext,
   type NativeSandboxClient,
+  type TracedJson,
 } from "./native-sandbox.js";
 import {
   type ArchivedSandboxInfo,
@@ -28,10 +35,13 @@ import {
   type SandboxClientOptions,
   type SandboxInfo,
   type SandboxLogsResponse,
+  type PendingSandboxRecord,
+  type ReadyOptions,
   type SandboxPortAccess,
   type SandboxPoolInfo,
   type SandboxProcessLogFiltersResponse,
   SandboxStatus,
+  isSandboxPending,
   type SnapshotAndWaitOptions,
   type SnapshotInfo,
   type SnapshotOptions,
@@ -40,12 +50,30 @@ import {
   type SuspendResumeOptions,
   type UpdatePoolOptions,
   type UpdateSandboxOptions,
+  type ResourceResizeWaitOptions,
   fromSnakeKeys,
   toSnakeKeys,
 } from "./models.js";
+import { PendingSandbox, type PendingSandboxBinding } from "./pending-sandbox.js";
 import { Sandbox } from "./sandbox.js";
 import { nowMs, logSdkTimingEvent, logSdkTiming } from "./sdk-timings.js";
 import { explicitProxyUrlOverride } from "./url.js";
+
+/** Seconds between `GET /sandboxes/{id}` polls while waiting for a sandbox to run (ADR 0086). */
+export const DEFAULT_WAIT_POLL_INTERVAL_SEC = 2;
+
+function parseSnapshot<T extends CreateSnapshotResponse>(raw: Record<string, unknown>): T {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new SandboxError("Invalid snapshot response: expected an object");
+  }
+  if (raw.status == null) {
+    throw new SandboxError("Invalid snapshot response: missing status");
+  }
+  return withRaw({
+    ...fromSnakeKeys(raw, "snapshotId") as Record<string, unknown>,
+    status: enumValue(SnapshotStatus, raw.status),
+  } as T, raw);
+}
 
 const GPU_MODELS = new Set<string>([
   "A100-40GB",
@@ -107,7 +135,10 @@ function gpuRequest(
     gpus = gpu.count;
     gpuModel = gpu.model;
   }
-  if (gpus == null) return undefined;
+  if (gpus == null) {
+    if (gpuModel == null) return undefined;
+    gpus = 1;
+  }
   if (!Number.isInteger(gpus) || gpus < 1) {
     throw new SandboxError("gpus must be a positive integer");
   }
@@ -251,10 +282,221 @@ export class SandboxClient {
 
   // --- Sandbox CRUD ---
 
-  /** Create a new sandbox. Returns immediately; the sandbox may still be starting. Use `createAndConnect()` for a blocking, ready-to-use handle. */
+  /**
+   * Create a new sandbox.
+   *
+   * With `wait` unset or `true` the server waits for readiness for at most
+   * the request timeout and answers the blocking create's record (`status`
+   * may already be `running`); this is the wire behaviour unchanged. With
+   * `wait: false` the server answers as soon as the sandbox is durable and
+   * this returns a {@link PendingSandbox} at once: `pending.ready()` waits
+   * for it, `pending.status()` looks at it, and `connect(sandboxId)`
+   * collects it from any other process. Give the sandbox a `name` when a
+   * retry of this call must not create a second one: a repeated name is an
+   * HTTP 409, and `Sandbox.getOrCreate` resolves it. Use
+   * `createAndConnect()` for a blocking, ready-to-use handle.
+   */
+  async create<O extends CreateSandboxOptions = CreateSandboxOptions>(
+    options?: O,
+  ): Promise<
+    O extends { wait: false } ? PendingSandbox : Traced<CreateSandboxResponse>
+  >;
   async create(
     options?: CreateSandboxOptions,
-  ): Promise<Traced<CreateSandboxResponse>> {
+  ): Promise<PendingSandbox | Traced<CreateSandboxResponse>> {
+    if (options?.wait === false) {
+      return this.requestPending(options, { ownsSandbox: false });
+    }
+    const body = SandboxClient.buildCreateRequestBody(options);
+    return this.tracedJson<CreateSandboxResponse>(
+      () => this.native.createSandbox(JSON.stringify(body)),
+      "sandboxId",
+    );
+  }
+
+  /**
+   * @internal Send the create with `wait: false` and return the pending
+   * handle, bound to this client so `ready()` / `status()` work.
+   */
+  async requestPending(
+    options: CreateSandboxOptions | undefined,
+    binding: {
+      proxyUrl?: string;
+      requestTimeout?: number;
+      ownsSandbox: boolean;
+    },
+  ): Promise<PendingSandbox> {
+    const body = SandboxClient.buildCreateRequestBody({
+      ...options,
+      wait: false,
+    });
+    const record = await this.tracedJson<PendingSandboxRecord>(() =>
+      this.native.createSandboxNoWait(JSON.stringify(body)),
+    );
+    return new PendingSandbox(record, {
+      client: this,
+      proxyUrl: binding.proxyUrl,
+      requestTimeout: binding.requestTimeout,
+      requestedName: options?.name ?? null,
+      ownsSandbox: binding.ownsSandbox,
+      traceId: record.traceId,
+    });
+  }
+
+  /** @internal Implementation of `PendingSandbox.ready`. */
+  async _ready(
+    sandboxId: string,
+    binding: PendingSandboxBinding,
+    options?: ReadyOptions,
+  ): Promise<Sandbox> {
+    const budget = options?.timeout ?? this.requestTimeoutMs / 1000;
+    const observed = await this.waitForSandbox(
+      sandboxId,
+      budget,
+      options?.pollInterval ?? DEFAULT_WAIT_POLL_INTERVAL_SEC,
+    );
+    return this.settleWait(observed, {
+      budget,
+      proxyUrl: binding.proxyUrl,
+      requestTimeout: binding.requestTimeout,
+      cancelOnTimeout: options?.cancelOnTimeout ?? false,
+      requestedName: binding.requestedName,
+      ownsSandbox: binding.ownsSandbox,
+      traceId: binding.traceId,
+    });
+  }
+
+  /**
+   * Poll `get` every `pollInterval` seconds until the sandbox leaves
+   * `pending` or `timeout` elapses, resolving with the last observation.
+   * Never rejects for a timeout and never deletes.
+   */
+  private async waitForSandbox(
+    sandboxId: string,
+    timeout: number,
+    pollInterval: number,
+  ): Promise<Traced<SandboxInfo>> {
+    if (!Number.isFinite(timeout) || timeout < 0) {
+      throw new SandboxError("timeout must be a non-negative number of seconds");
+    }
+    if (!Number.isFinite(pollInterval) || pollInterval <= 0) {
+      throw new SandboxError("pollInterval must be a positive number of seconds");
+    }
+    return this.tracedJson<SandboxInfo>(
+      () => this.native.waitForSandbox(sandboxId, timeout, pollInterval),
+      "sandboxId",
+      { sandboxId, notFoundKind: "sandbox" },
+    );
+  }
+
+  /** Turn the last observed sandbox state into a handle or an error. */
+  private async settleWait(
+    observed: Traced<SandboxInfo>,
+    options: {
+      budget: number;
+      proxyUrl?: string;
+      requestTimeout?: number;
+      cancelOnTimeout: boolean;
+      requestedName?: string | null;
+      ownsSandbox?: boolean;
+      traceId?: string;
+    },
+  ): Promise<Sandbox> {
+    const { status, sandboxId } = observed;
+    if (isSandboxPending(status)) {
+      if (options.cancelOnTimeout) {
+        try {
+          await this.delete(sandboxId);
+        } catch {
+          // ignore cleanup failures
+        }
+        throw new SandboxError(
+          `Sandbox ${sandboxId} did not start within ${options.budget}s`,
+          { reason: observed.pendingReason, sandboxId },
+        );
+      }
+      throw new SandboxPending(sandboxId, {
+        pendingReason: observed.pendingReason,
+        timeout: options.budget,
+      });
+    }
+    if (status === SandboxStatus.RUNNING) {
+      const explicitProxyUrl =
+        options.proxyUrl ?? explicitProxyUrlOverride() ?? undefined;
+      const selectedProxyUrl = await this.native.selectSandboxProxyUrl(
+        sandboxId,
+        observed.sandboxUrl ?? null,
+        observed.ingressEndpoint ?? null,
+        explicitProxyUrl ?? null,
+      );
+      const sandbox = this.connect(
+        sandboxId,
+        selectedProxyUrl,
+        observed.routingHint,
+        options.requestTimeout,
+        explicitProxyUrl,
+      );
+      if (options.ownsSandbox) sandbox._setOwner(this);
+      else sandbox._setLifecycleClient(this);
+      sandbox.traceId = options.traceId ?? observed.traceId;
+      sandbox._setLifecycleIdentifier(sandboxId);
+      sandbox._setName(observed.name ?? options.requestedName ?? null);
+      return sandbox;
+    }
+    if (status === SandboxStatus.TERMINATED || status === SandboxStatus.FAILED) {
+      throw startupFailure(sandboxId, status, {
+        errorDetails: observed.errorDetails,
+        terminationReason: observed.terminationReason,
+      });
+    }
+    throw new SandboxError(
+      `Sandbox ${sandboxId} is ${status}, not running; ` +
+        (status === SandboxStatus.SUSPENDED
+          ? "resume it to run it again"
+          : "wait for it to settle"),
+      { reason: String(status), sandboxId },
+    );
+  }
+
+  /**
+   * Routing for a lazy `connect` handle. A sandbox that is still pending is
+   * waited on here rather than failing: readiness is a property of the
+   * sandbox, not of the create call that requested it.
+   */
+  private async resolveRoutingInfo(
+    identifier: string,
+    requestTimeout?: number,
+  ): Promise<Traced<SandboxInfo>> {
+    const info = await this.get(identifier);
+    if (info.status !== SandboxStatus.PENDING) return info;
+    const budget = requestTimeout ?? this.requestTimeoutMs / 1000;
+    const observed = await this.waitForSandbox(
+      info.sandboxId,
+      budget,
+      DEFAULT_WAIT_POLL_INTERVAL_SEC,
+    );
+    if (isSandboxPending(observed.status)) {
+      throw new SandboxPending(observed.sandboxId, {
+        pendingReason: observed.pendingReason,
+        timeout: budget,
+      });
+    }
+    if (
+      observed.status === SandboxStatus.TERMINATED ||
+      observed.status === SandboxStatus.FAILED
+    ) {
+      throw startupFailure(observed.sandboxId, observed.status, {
+        errorDetails: observed.errorDetails,
+        terminationReason: observed.terminationReason,
+      });
+    }
+    return observed;
+  }
+
+  /** @internal Build the create wire body; shared by `create` and `createAndConnect`. */
+  static buildCreateRequestBody(
+    options?: CreateSandboxOptions,
+  ): Record<string, unknown> {
     const gpuResources = gpuRequest(
       options?.gpu,
       options?.gpus,
@@ -278,6 +520,12 @@ export class SandboxClient {
     if (options?.timeoutSecs != null) body.timeout_secs = options.timeoutSecs;
     if (options?.entrypoint != null) body.entrypoint = options.entrypoint;
     if (options?.snapshotId != null) body.snapshot_id = options.snapshotId;
+    if (options?.allowUnauthenticatedAccess != null) {
+      body.allow_unauthenticated_access = options.allowUnauthenticatedAccess;
+    }
+    if (options?.exposedPorts != null) {
+      body.exposed_ports = normalizeUserPorts(options.exposedPorts);
+    }
     if (options?.name != null) body.name = options.name;
     if (options?.fileSystems != null && options.fileSystems.length > 0) {
       body.file_systems = options.fileSystems.map(fileSystemMountToWire);
@@ -294,11 +542,19 @@ export class SandboxClient {
         deny_out: options?.denyOut ?? [],
       };
     }
-
-    return this.tracedJson<CreateSandboxResponse>(
-      () => this.native.createSandbox(JSON.stringify(body)),
-      "sandboxId",
-    );
+    if (options?.autoResume != null) body.auto_resume = options.autoResume;
+    if (options?.maxPendingSecs != null) {
+      if (
+        !Number.isInteger(options.maxPendingSecs) ||
+        options.maxPendingSecs < 0
+      ) {
+        throw new SandboxError("maxPendingSecs must be a non-negative integer");
+      }
+      body.max_pending_secs = options.maxPendingSecs;
+    }
+    // Sent only when false so older servers keep accepting the body.
+    if (options?.wait === false) body.wait = false;
+    return body;
   }
 
   /** Get current state and metadata for a sandbox by ID. */
@@ -399,12 +655,51 @@ export class SandboxClient {
     });
   }
 
-  /** Update sandbox properties such as name, exposed ports, and proxy auth settings. */
+  /**
+   * Update properties or resize a running sandbox. Which runtimes and
+   * dimensions support a live resize is decided by the server, whose policy
+   * error is thrown unchanged.
+   * Resource names match create. Resize waits by default; wait=false returns
+   * admission. Timeout leaves the resize running and reports its generation.
+   * Wait, timeout, and pollInterval are ignored on non-resource updates.
+   * A no-op returns current resources with absent or earlier resize metadata.
+   */
   async update(
     sandboxId: string,
     options: UpdateSandboxOptions,
   ): Promise<Traced<SandboxInfo>> {
     const body: Record<string, unknown> = {};
+    const resources: Record<string, number> = {};
+    for (const [field, wire, value] of [
+      ["cpus", "cpus", options.cpus],
+      ["memoryMb", "memory_mb", options.memoryMb],
+      ["diskMb", "disk_mb", options.diskMb],
+    ] as const) {
+      if (value === undefined) continue;
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+        throw new SandboxError(
+          `${field} ${String(value)} must be a finite positive ${field === "cpus" ? "whole-vCPU count" : "integer number of MiB"}`,
+        );
+      }
+      resources[wire] = value;
+    }
+    const resizing = Object.keys(resources).length > 0;
+    if (resizing) {
+      validateResizeWait(options);
+      if (
+        options.name != null ||
+        options.allowUnauthenticatedAccess != null ||
+        options.exposedPorts != null ||
+        options.autoResume != null ||
+        options.network !== undefined
+      ) {
+        throw new SandboxError(
+          "resources cannot be combined with other sandbox update fields",
+        );
+      }
+      body.resources = resources;
+    }
+    if (options.autoResume != null) body.auto_resume = options.autoResume;
     if (options.name != null) body.name = options.name;
     if (options.allowUnauthenticatedAccess != null) {
       body.allow_unauthenticated_access = options.allowUnauthenticatedAccess;
@@ -424,7 +719,31 @@ export class SandboxClient {
       );
     }
     return this.tracedJson<SandboxInfo>(
-      () => this.native.updateSandbox(sandboxId, JSON.stringify(body)),
+      () => resizing
+        ? this.native.updateSandbox(
+            sandboxId, JSON.stringify(body), options.wait ?? true,
+            options.timeout ?? 300, options.pollInterval ?? 1,
+          )
+        : this.native.updateSandbox(sandboxId, JSON.stringify(body)),
+      "sandboxId",
+      { sandboxId, notFoundKind: "sandbox" },
+    );
+  }
+
+  /** Wait for this exact generation. Timeout leaves the resize running. */
+  async waitForResourceResize(
+    sandboxId: string,
+    generation: number,
+    options: ResourceResizeWaitOptions = {},
+  ): Promise<Traced<SandboxInfo>> {
+    validateResizeWait(options);
+    if (!Number.isSafeInteger(generation) || generation < 1) {
+      throw new SandboxError("generation must be a positive safe integer");
+    }
+    return this.tracedJson<SandboxInfo>(
+      () => this.native.waitForResourceResize(
+        sandboxId, generation, options.timeout ?? 300, options.pollInterval ?? 1,
+      ),
       "sandboxId",
       { sandboxId, notFoundKind: "sandbox" },
     );
@@ -495,31 +814,22 @@ export class SandboxClient {
    * cannot. By default blocks until the sandbox is fully `Suspended`. Pass
    * `{ wait: false }` to return immediately after the request is sent
    * (fire-and-return); the server processes the suspend asynchronously.
+   *
+   * The server answers as soon as the suspend completes. When its wait runs
+   * out first, or the server does not support waiting, the rest of `timeout`
+   * is spent polling every `pollInterval` seconds.
    */
   async suspend(
     sandboxId: string,
     options?: SuspendResumeOptions,
   ): Promise<void> {
-    await callNative(() => this.native.suspendSandbox(sandboxId), {
+    await this.changeLifecycle(
       sandboxId,
-      notFoundKind: "sandbox",
-    });
-    if (options?.wait === false) return;
-    const timeout = options?.timeout ?? 300;
-    const pollInterval = options?.pollInterval ?? 1;
-    const deadline = Date.now() + timeout * 1000;
-    while (Date.now() < deadline) {
-      const info = await this.get(sandboxId);
-      if (info.status === SandboxStatus.SUSPENDED) return;
-      if (info.status === SandboxStatus.TERMINATED) {
-        throw new SandboxError(
-          `Sandbox ${sandboxId} terminated while waiting for suspend`,
-        );
-      }
-      await sleep(pollInterval * 1000);
-    }
-    throw new SandboxError(
-      `Sandbox ${sandboxId} did not suspend within ${timeout}s`,
+      "suspend",
+      SandboxStatus.SUSPENDED,
+      () => this.native.suspendSandbox(sandboxId),
+      (waitSec) => this.native.suspendSandboxAndWait(sandboxId, waitSec),
+      options,
     );
   }
 
@@ -529,31 +839,71 @@ export class SandboxClient {
    * By default blocks until the sandbox is `Running` and routable. Pass
    * `{ wait: false }` to return immediately after the request is sent
    * (fire-and-return); the server processes the resume asynchronously.
+   *
+   * The server answers as soon as the sandbox runs. When its wait runs out
+   * first, or the server does not support waiting, the rest of `timeout` is
+   * spent polling every `pollInterval` seconds.
    */
   async resume(
     sandboxId: string,
     options?: SuspendResumeOptions,
   ): Promise<void> {
-    await callNative(() => this.native.resumeSandbox(sandboxId), {
+    await this.changeLifecycle(
       sandboxId,
-      notFoundKind: "sandbox",
-    });
-    if (options?.wait === false) return;
+      "resume",
+      SandboxStatus.RUNNING,
+      () => this.native.resumeSandbox(sandboxId),
+      (waitSec) => this.native.resumeSandboxAndWait(sandboxId, waitSec),
+      options,
+    );
+  }
+
+  /**
+   * Send a suspend or resume. With `wait`, the server waits for `target` and
+   * answers whether it was reached; when its wait runs out first, the rest of
+   * the timeout is spent polling.
+   */
+  private async changeLifecycle(
+    sandboxId: string,
+    action: "suspend" | "resume",
+    target: SandboxStatus,
+    send: () => Promise<string>,
+    sendAndWait: (waitSec: number) => Promise<boolean>,
+    options?: SuspendResumeOptions,
+  ): Promise<void> {
+    const context = { sandboxId, notFoundKind: "sandbox" } as const;
+    if (options?.wait === false) {
+      await callNative(send, context);
+      return;
+    }
     const timeout = options?.timeout ?? 300;
     const pollInterval = options?.pollInterval ?? 1;
     const deadline = Date.now() + timeout * 1000;
+    let settled: boolean;
+    try {
+      settled = await callNative(() => sendAndWait(timeout), context);
+    } catch (error) {
+      if (!(error instanceof RemoteAPIError) || error.statusCode !== 409) {
+        throw error;
+      }
+      // The request failed or another one superseded it. A concurrent
+      // request may still have reached the target.
+      if ((await this.get(sandboxId)).status === target) return;
+      throw error;
+    }
+    if (settled) return;
     while (Date.now() < deadline) {
       const info = await this.get(sandboxId);
-      if (info.status === SandboxStatus.RUNNING) return;
+      if (info.status === target) return;
       if (info.status === SandboxStatus.TERMINATED) {
         throw new SandboxError(
-          `Sandbox ${sandboxId} terminated while waiting for resume`,
+          `Sandbox ${sandboxId} terminated while waiting for ${action}`,
         );
       }
       await sleep(pollInterval * 1000);
     }
     throw new SandboxError(
-      `Sandbox ${sandboxId} did not resume within ${timeout}s`,
+      `Sandbox ${sandboxId} did not ${action} within ${timeout}s`,
     );
   }
 
@@ -673,34 +1023,37 @@ export class SandboxClient {
     sandboxId: string,
     options?: SnapshotOptions,
   ): Promise<CreateSnapshotResponse> {
-    return this.plainJson<CreateSnapshotResponse>(
+    const { json } = await callNative(
       () =>
         this.native.createSnapshot(sandboxId, options?.snapshotType ?? null),
-      "snapshotId",
       { sandboxId, notFoundKind: "sandbox" },
     );
+    return parseSnapshot<CreateSnapshotResponse>(JSON.parse(json));
   }
 
   /** Get current status and metadata for a snapshot by ID. */
   async getSnapshot(snapshotId: string): Promise<Traced<SnapshotInfo>> {
-    return this.tracedJson<SnapshotInfo>(
+    const { traceId, json } = await callNative(
       () => this.native.getSnapshot(snapshotId),
-      "snapshotId",
     );
+    return Object.assign(parseSnapshot<SnapshotInfo>(JSON.parse(json)), { traceId });
   }
 
   /** List all snapshots in the namespace. */
   async listSnapshots(): Promise<Traced<SnapshotInfo[]>> {
-    const { traceId, json } = await callNative(() =>
-      this.native.listSnapshots(),
+    return parseSnapshotList(
+      await callNative(() => this.native.listSnapshots()),
     );
-    const parsed = JSON.parse(json) as {
-      snapshots?: Record<string, unknown>[];
-    };
-    const snapshots = (parsed.snapshots ?? []).map(
-      (s) => fromSnakeKeys(s, "snapshotId") as SnapshotInfo,
+  }
+
+  /**
+   * List snapshots taken from one sandbox (its ID or name), from the
+   * sandbox's own listing rather than the whole namespace's.
+   */
+  async listSandboxSnapshots(sandboxId: string): Promise<Traced<SnapshotInfo[]>> {
+    return parseSnapshotList(
+      await callNative(() => this.native.listSandboxSnapshots(sandboxId)),
     );
-    return Object.assign(snapshots, { traceId });
   }
 
   /** Delete a snapshot by ID. */
@@ -737,6 +1090,11 @@ export class SandboxClient {
           `Snapshot ${result.snapshotId} failed: ${info.error}`,
         );
       }
+      if (info.status === SnapshotStatus.DELETING) {
+        throw new SandboxError(
+          `Snapshot ${result.snapshotId} is being deleted`,
+        );
+      }
       await sleep(pollInterval * 1000);
     }
 
@@ -751,12 +1109,14 @@ export class SandboxClient {
   async createPool(
     options: CreatePoolOptions,
   ): Promise<CreateSandboxPoolResponse> {
+    const gpus = gpuRequest(options.gpu, options.gpus, options.gpuModel);
     const body: Record<string, unknown> = {
       image: options.image,
       resources: {
         cpus: options.cpus ?? 1.0,
         memory_mb: options.memoryMb ?? 1024,
         ...(options.diskMb != null ? { disk_mb: options.diskMb } : {}),
+        ...(gpus != null ? { gpus } : {}),
       },
       timeout_secs: options.timeoutSecs ?? 0,
     };
@@ -798,21 +1158,23 @@ export class SandboxClient {
    * network policy, set it to replace the policy, or pass `null` to remove the
    * policy entirely. On a change the service recycles the pool's unclaimed
    * warm containers onto the new policy, while containers already claimed by
-   * sandboxes keep the policy they booted with. CPU, memory, disk, image, and
-   * entrypoint changes likewise recycle unclaimed warm containers
-   * asynchronously. If suitable capacity is unavailable, stale warm
+   * sandboxes keep the policy they booted with. CPU, memory, disk, GPU
+   * allocation, image, and entrypoint changes likewise recycle unclaimed warm
+   * containers asynchronously. If suitable capacity is unavailable, stale warm
    * containers are not used as a fallback.
    */
   async updatePool(
     poolId: string,
     options: UpdatePoolOptions,
   ): Promise<SandboxPoolInfo> {
+    const gpus = gpuRequest(options.gpu, options.gpus, options.gpuModel);
     const body: Record<string, unknown> = {
       image: options.image,
       resources: {
         cpus: options.cpus ?? 1.0,
         memory_mb: options.memoryMb ?? 1024,
         ...(options.diskMb != null ? { disk_mb: options.diskMb } : {}),
+        ...(gpus != null ? { gpus } : {}),
       },
       timeout_secs: options.timeoutSecs ?? 0,
     };
@@ -867,7 +1229,7 @@ export class SandboxClient {
       projectId: this.projectId,
       routingHint,
       resolveProxyInfo: async (currentIdentifier) =>
-        this.get(currentIdentifier),
+        this.resolveRoutingInfo(currentIdentifier, requestTimeout),
       requestTimeout,
       nativeClient: this.native,
     });
@@ -876,16 +1238,36 @@ export class SandboxClient {
   /**
    * Create a sandbox, wait for it to reach `Running`, and return a connected handle.
    *
-   * Blocks until the sandbox is ready or `requestTimeout` elapses. The returned
-   * `Sandbox` auto-terminates when `terminate()` is called.
+   * The create waits on the server, which answers as soon as the sandbox
+   * runs, with `requestTimeout` as the wait budget. The returned `Sandbox`
+   * auto-terminates when `terminate()` is called.
+   *
+   * **When the wait runs out the sandbox is not deleted.** A `SandboxPending`
+   * is thrown with the sandbox id, and the sandbox keeps its place in the
+   * queue and starts whenever capacity arrives; `connect` with that id to
+   * collect it, or `delete` it to give up. Pass
+   * `cancelOnTimeout: true` for the previous behaviour (delete, then throw
+   * `SandboxError`), or set `maxPendingSecs` to let the server fail it after
+   * a bound. A pool claim (`poolId`) answers from the server-side wait; a
+   * claim that is still starting is then waited on the same way.
    */
   async createAndConnect(options?: CreateAndConnectOptions): Promise<Sandbox> {
+    if (
+      options?.poolId != null &&
+      (options.allowUnauthenticatedAccess != null || options.exposedPorts != null)
+    ) {
+      throw new SandboxError(
+        "allowUnauthenticatedAccess and exposedPorts cannot be combined with poolId: " +
+          "pool claims inherit access settings from the pool.",
+      );
+    }
     const opStart = nowMs();
     const requestTimeout =
       options?.requestTimeout ??
       options?.startupTimeout ??
       this.requestTimeoutMs / 1000;
     const requestClient = this.withRequestTimeout(requestTimeout);
+    const deadline = Date.now() + secondsToMillis(requestTimeout);
     logSdkTimingEvent("sandbox.create", "start", {
       request_timeout_s: requestTimeout,
       image: options?.image,
@@ -894,141 +1276,119 @@ export class SandboxClient {
 
     // claim() never sends options.name to the server, so only create() should fall
     // back to it locally when the server response omits a name.
+    const requestedName =
+      options?.poolId != null ? null : (options?.name ?? null);
     const createStart = nowMs();
-    const result =
-      options?.poolId != null
-        ? await requestClient.claim(options.poolId, {
-            fileSystems: options.fileSystems,
-          })
-        : await requestClient.create(options);
-    logSdkTiming(
-      "sandbox.create",
-      options?.poolId != null ? "claim_response" : "create_response",
-      createStart,
-      {
+    let result: Traced<CreateSandboxResponse>;
+    if (options?.poolId != null && options.autoResume != null) {
+      throw new SandboxError("autoResume cannot be set when claiming from a pool");
+    }
+    if (options?.poolId != null) {
+      result = await requestClient.claim(options.poolId, {
+        fileSystems: options.fileSystems,
+      });
+      logSdkTiming("sandbox.create", "claim_response", createStart, {
         sandbox_id: result.sandboxId,
         status: result.status,
         server_trace_id: result.traceId,
-      },
-    );
-    const requestedName =
-      options?.poolId != null ? null : (options?.name ?? null);
-
-    const finishConnect = async (
-      sandboxId: string,
-      routingHint: string | undefined,
-      name: string | null | undefined,
-      ingressEndpoint: string | undefined,
-      sandboxUrl: string | undefined,
-    ) => {
+      });
+    } else {
+      // The server waits on its own state changes and answers as soon as the
+      // sandbox runs, fails, or the request timeout (less a response grace)
+      // runs out. A timed-out sandbox stays queued.
+      const body = SandboxClient.buildCreateRequestBody({
+        ...options,
+        wait: undefined,
+      });
+      result = await requestClient.tracedJson<CreateSandboxResponse>(
+        () => requestClient.native.createSandboxAndWait(JSON.stringify(body)),
+        "sandboxId",
+      );
+      logSdkTiming("sandbox.create", "create_response", createStart, {
+        sandbox_id: result.sandboxId,
+        status: result.status,
+        server_trace_id: result.traceId,
+      });
+    }
+    if (result.status === SandboxStatus.RUNNING) {
       const explicitProxyUrl =
         options?.proxyUrl ?? explicitProxyUrlOverride() ?? undefined;
       const selectedProxyUrl = await this.native.selectSandboxProxyUrl(
-        sandboxId,
-        sandboxUrl ?? null,
-        ingressEndpoint ?? null,
+        result.sandboxId,
+        result.sandboxUrl ?? null,
+        result.ingressEndpoint ?? null,
         explicitProxyUrl ?? null,
       );
       const sandbox = requestClient.connect(
-        sandboxId,
+        result.sandboxId,
         selectedProxyUrl,
-        routingHint,
+        result.routingHint,
         requestTimeout,
         explicitProxyUrl,
       );
       sandbox._setOwner(requestClient);
       sandbox.traceId = result.traceId;
-      sandbox._setLifecycleIdentifier(sandboxId);
-      sandbox._setName(name ?? requestedName);
+      sandbox._setLifecycleIdentifier(result.sandboxId);
+      sandbox._setName(result.name ?? requestedName);
       logSdkTiming("sandbox.create", "complete", opStart, {
-        sandbox_id: sandboxId,
+        sandbox_id: result.sandboxId,
         status: SandboxStatus.RUNNING,
         server_trace_id: result.traceId,
-        routing_hint: routingHint,
-        ingress_endpoint: ingressEndpoint,
-        sandbox_url: sandboxUrl,
       });
       return sandbox;
-    };
-
-    // Fast path: the blocking create/claim response already carries Running status
-    // and a short-lived routing hint. Use it immediately to skip an extra poll RTT
-    // and let the proxy route the first request without a placement lookup.
-    if (result.status === SandboxStatus.RUNNING) {
-      return finishConnect(
-        result.sandboxId,
-        result.routingHint,
-        result.name,
-        result.ingressEndpoint,
-        result.sandboxUrl,
-      );
     }
     if (
       result.status === SandboxStatus.SUSPENDED ||
       result.status === SandboxStatus.TERMINATED ||
       result.status === SandboxStatus.FAILED
     ) {
-      throw new SandboxError(
-        formatStartupFailureMessage(result.sandboxId, result.status, {
-          errorDetails: result.errorDetails,
-          terminationReason: result.terminationReason ?? result.reason,
-        }),
-      );
-    }
-    if (result.status === SandboxStatus.TIMEOUT) {
-      try {
-        await requestClient.delete(result.sandboxId);
-      } catch {
-        // ignore cleanup failures
-      }
-      throw new SandboxError(
-        `Sandbox ${result.sandboxId} did not start within ${requestTimeout}s`,
-      );
-    }
-
-    const deadline = Date.now() + secondsToMillis(requestTimeout);
-
-    while (Date.now() < deadline) {
-      const pollStart = nowMs();
-      const info = await requestClient.get(result.sandboxId);
-      logSdkTiming("sandbox.create", "poll_response", pollStart, {
-        sandbox_id: result.sandboxId,
-        status: info.status,
-        server_trace_id: info.traceId,
+      throw startupFailure(result.sandboxId, result.status, {
+        errorDetails: result.errorDetails,
+        terminationReason: result.terminationReason ?? result.reason,
       });
-      if (info.status === SandboxStatus.RUNNING) {
-        return finishConnect(
-          info.sandboxId,
-          info.routingHint,
-          info.name,
-          info.ingressEndpoint,
-          info.sandboxUrl,
-        );
-      }
-      if (
-        info.status === SandboxStatus.SUSPENDED ||
-        info.status === SandboxStatus.TERMINATED
-      ) {
-        throw new SandboxError(
-          formatStartupFailureMessage(result.sandboxId, info.status, {
-            errorDetails: info.errorDetails,
-            terminationReason: info.terminationReason,
-          }),
-        );
-      }
-      await sleep(500);
     }
+    const sandboxId = result.sandboxId;
+    const traceId = result.traceId;
 
-    // Timed out — clean up
-    try {
-      await requestClient.delete(result.sandboxId);
-    } catch {
-      // ignore cleanup failures
-    }
-    throw new SandboxError(
-      `Sandbox ${result.sandboxId} did not start within ${requestTimeout}s`,
+    // A `timeout` answer: the sandbox exists and keeps its place in the
+    // queue. Poll it with whatever budget is left (a zero budget observes its
+    // state once without sleeping).
+    const remaining = Math.max(0, (deadline - Date.now()) / 1000);
+    const observed = await requestClient.waitForSandbox(
+      sandboxId,
+      remaining,
+      options?.pollInterval ?? DEFAULT_WAIT_POLL_INTERVAL_SEC,
     );
+    const sandbox = await requestClient.settleWait(observed, {
+      budget: requestTimeout,
+      proxyUrl: options?.proxyUrl,
+      requestTimeout,
+      cancelOnTimeout: options?.cancelOnTimeout ?? false,
+      requestedName,
+      ownsSandbox: true,
+      traceId,
+    });
+    logSdkTiming("sandbox.create", "complete", opStart, {
+      sandbox_id: sandboxId,
+      status: SandboxStatus.RUNNING,
+      server_trace_id: traceId,
+      routing_hint: observed.routingHint,
+      ingress_endpoint: observed.ingressEndpoint,
+      sandbox_url: observed.sandboxUrl,
+    });
+    return sandbox;
   }
+}
+
+function startupFailure(
+  sandboxId: string,
+  status: SandboxStatus | string,
+  options: { errorDetails?: unknown; terminationReason?: string },
+): SandboxError {
+  return new SandboxError(formatStartupFailureMessage(sandboxId, status, options), {
+    reason: options.terminationReason,
+    sandboxId,
+  });
 }
 
 function resolveRequestTimeoutMs(options?: {
@@ -1067,7 +1427,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 function snapshotStatusSatisfiesWaitCondition(
-  status: SnapshotStatus | string,
+  status: SnapshotStatus,
   waitUntil: SnapshotWaitCondition,
 ): boolean {
   if (waitUntil === "local_ready") {
@@ -1119,4 +1479,29 @@ function validateUserPort(port: number): number {
 
 function dedupeAndSortPorts(ports: number[]): number[] {
   return [...new Set(ports)].sort((a, b) => a - b);
+}
+
+function validateResizeWait(options: ResourceResizeWaitOptions): void {
+  const timeout = options.timeout ?? 300;
+  const poll = options.pollInterval ?? 1;
+  if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout < 0) {
+    throw new SandboxError("timeout must be finite and non-negative");
+  }
+  if (typeof poll !== "number" || !Number.isFinite(poll) || poll <= 0) {
+    throw new SandboxError("pollInterval must be finite and positive");
+  }
+}
+
+/** Parse a `{ snapshots: [...] }` listing into traced snapshot records. */
+function parseSnapshotList({ traceId, json }: TracedJson): Traced<SnapshotInfo[]> {
+  const parsed = JSON.parse(json) as { snapshots?: unknown } | null;
+  if (parsed !== null && (typeof parsed !== "object" || Array.isArray(parsed))) {
+    throw new SandboxError("Invalid snapshot list response: expected an object");
+  }
+  const records = parsed?.snapshots ?? [];
+  if (!Array.isArray(records)) {
+    throw new SandboxError("Invalid snapshot list response: snapshots must be an array");
+  }
+  const snapshots = records.map((s) => parseSnapshot<SnapshotInfo>(s));
+  return Object.assign(snapshots, { traceId });
 }

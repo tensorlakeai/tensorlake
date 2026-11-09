@@ -80,7 +80,7 @@ jobs:
           virtualenvs-in-project: true
 
       - name: Install TypeScript dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Install Python dependencies
         working-directory: ${{ github.workspace }}
@@ -109,8 +109,11 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Reject install lifecycle scripts
+        run: node ./scripts/check-no-install-scripts.mjs
+
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Check shared function-executor protocol source
         run: npm run check:proto
@@ -147,7 +150,7 @@ jobs:
           node-version: "24"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.98.1
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
@@ -164,8 +167,11 @@ jobs:
       - name: Install Rust target
         run: rustup target add x86_64-unknown-linux-gnu x86_64-unknown-linux-musl
 
+      - name: Reject install lifecycle scripts
+        run: node ./scripts/check-no-install-scripts.mjs
+
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Build SDK
         run: npm run build:sdk
@@ -213,6 +219,9 @@ jobs:
       - name: Verify native cloud transport and cancellation
         run: npm run test:native-cloud
 
+      - name: Verify shared Rust TCP tunnel through the TypeScript SDK
+        run: npm run test:native-tunnel
+
       - name: Verify cloud decoding preserves Function Agent blob transfers
         run: |
           cargo test -p tensorlake-rust-cloud-sdk-node --lib cloud::tests::
@@ -221,7 +230,7 @@ jobs:
         run: |
           package_contents="$(npm pack --dry-run --ignore-scripts --json)"
           if [[ "$package_contents" == *tensorlake-node.node* ]]; then
-            echo "The main tensorlake package unexpectedly contains a native binding."
+            echo "The main @tensorlakeai/tensorlake package unexpectedly contains a native binding."
             exit 1
           fi
 
@@ -245,11 +254,14 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Reject install lifecycle scripts
+        run: node ./scripts/check-no-install-scripts.mjs
+
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.98.1
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2

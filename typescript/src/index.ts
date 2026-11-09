@@ -1,12 +1,26 @@
 // Public API
 export { SandboxClient } from "./client.js";
 export { Sandbox } from "./sandbox.js";
+export { PendingSandbox } from "./pending-sandbox.js";
 export { Pty } from "./sandbox.js";
 export { Desktop } from "./desktop.js";
 export { TcpTunnel } from "./tunnel.js";
 export { CloudClient } from "./cloud-client.js";
 export { APIClient } from "./api-client.js";
 export { RepositoryClient } from "./repositories.js";
+export { UsageClient } from "./usage.js";
+export type {
+  AttributedUsageCharge,
+  IncludedUsage,
+  ResourceUsage,
+  SandboxUsage,
+  SandboxUsageExport,
+  UsageCharge,
+  UsageClientOptions,
+  UsageLookback,
+  UsageReadOptions,
+  UsageSummary,
+} from "./usage.js";
 export { RepositoryMount } from "./repository-mount.js";
 export type {
   RepositoryMountOptions,
@@ -20,6 +34,37 @@ export {
   findSandboxImageByName,
   listSandboxImages,
 } from "./sandbox-image.js";
+export {
+  ImageBuildCancellationOutcome,
+  ImageBuildErrorCode,
+  ImageBuildKind,
+  ImageBuildPhase,
+  ImageBuildStatus,
+  ImageBuildHandle,
+  ImageBuildError,
+  ImageBuildNotFoundError,
+  ImageBuildInProgressError,
+  ImageBuildFailedError,
+  ImageBuildCancelledError,
+  ImageBuildTimeoutError,
+  ImageBuildInterruptedError,
+  startImageBuild,
+  startImageImport,
+  getImageBuild,
+  waitImageBuild,
+  cancelImageBuild,
+} from "./image-builds.js";
+export type {
+  ImageBuildInfo,
+  ImageBuildResult,
+  ImageBuildEvent,
+  ImageBuildWaitOptions,
+  StartImageBuildOptions,
+  StartImageImportOptions,
+  CancelImageBuildSelector,
+  CancelImageBuildOutcome,
+  ImageBuildErrorDetails,
+} from "./image-builds.js";
 export {
   createFileSystem,
   listFileSystems,
@@ -102,6 +147,8 @@ export type {
 export {
   SandboxException,
   SandboxError,
+  SandboxResizeError,
+  SandboxPending,
   SandboxConnectionError,
   SandboxNotFoundError,
   PoolNotFoundError,
@@ -114,12 +161,19 @@ export {
 
 // Models & enums
 export {
+  ResizeStatus,
+  ResizeErrorReason,
   SandboxStatus,
+  SandboxPendingReason,
   SnapshotStatus,
   ProcessStatus,
+  CommandExitReason,
   StdinMode,
   OutputMode,
   ContainerState,
+  TERMINATION_REASON_NO_CAPACITY,
+  TERMINATION_REASON_CANCELLED,
+  isSandboxPending,
 } from "./models.js";
 
 export type {
@@ -165,10 +219,15 @@ export type {
   CopiedSandboxResponse,
   CopySandboxResponse,
   CreateSandboxOptions,
+  UpdateSandboxOptions,
+  ResourceResizeWaitOptions,
+  SandboxResourceResizeInfo,
   GpuModel,
   GpuRequest,
   GPUResources,
   CreateSandboxResponse,
+  PendingSandboxRecord,
+  ReadyOptions,
   SandboxInfo,
   SandboxPortAccess,
   ArchivedSandboxInfo,

@@ -1,9 +1,11 @@
+import { CommandExitReason, fromSnakeKeys } from "./models.js";
 import {
   PoolInUseError,
   PoolNotFoundError,
   RemoteAPIError,
   SandboxConnectionError,
   SandboxError,
+  SandboxResizeError,
   SandboxNotFoundError,
 } from "./errors.js";
 import { workerBinding } from "./native-worker-client.js";
@@ -83,6 +85,16 @@ export interface NativeSandboxProxyClient {
 
 export interface NativeSandboxClient {
   createSandbox(requestJson: string): Promise<TracedJson>;
+  /** Blocking create for createAndConnect: a `running`, `failed` or `timeout` record. */
+  createSandboxAndWait(requestJson: string): Promise<TracedJson>;
+  /** Wait-free create (`wait: false`, ADR 0086). */
+  createSandboxNoWait(requestJson: string): Promise<TracedJson>;
+  /** Poll the sandbox until it leaves `pending` or the budget runs out; resolves with the last `SandboxInfo`. */
+  waitForSandbox(
+    sandboxId: string,
+    timeoutSec: number,
+    pollIntervalSec?: number | null,
+  ): Promise<TracedJson>;
   claimSandbox(poolId: string, requestJson?: string): Promise<TracedJson>;
   copySandbox(sandboxId: string, times: number): Promise<TracedJson>;
   getSandbox(sandboxId: string): Promise<TracedJson>;
@@ -95,10 +107,19 @@ export interface NativeSandboxClient {
   getArchivedSandbox(sandboxId: string): Promise<TracedJson>;
   getSandboxLogs(requestJson: string): Promise<TracedJson>;
   listSandboxLogProcesses(sandboxId: string): Promise<TracedJson>;
-  updateSandbox(sandboxId: string, requestJson: string): Promise<TracedJson>;
+  updateSandbox(
+    sandboxId: string, requestJson: string, wait?: boolean,
+    timeoutSec?: number, pollIntervalSec?: number,
+  ): Promise<TracedJson>;
+  waitForResourceResize(
+    sandboxId: string, generation: number,
+    timeoutSec?: number, pollIntervalSec?: number,
+  ): Promise<TracedJson>;
   deleteSandbox(sandboxId: string): Promise<string>;
   suspendSandbox(sandboxId: string): Promise<string>;
   resumeSandbox(sandboxId: string): Promise<string>;
+  suspendSandboxAndWait(sandboxId: string, waitSec: number): Promise<boolean>;
+  resumeSandboxAndWait(sandboxId: string, waitSec: number): Promise<boolean>;
   attachFileSystem(
     sandboxId: string,
     fileSystemId: string,
@@ -118,6 +139,7 @@ export interface NativeSandboxClient {
   ): Promise<TracedJson>;
   getSnapshot(snapshotId: string): Promise<TracedJson>;
   listSnapshots(): Promise<TracedJson>;
+  listSandboxSnapshots(sandboxId: string): Promise<TracedJson>;
   deleteSnapshot(snapshotId: string): Promise<string>;
   createPool(requestJson: string): Promise<TracedJson>;
   getPool(poolId: string): Promise<TracedJson>;
@@ -172,7 +194,7 @@ export interface NativeRepositoryClient {
     base?: string | null,
   ): Promise<TracedJson>;
   commitConflicts(repo: string, commit: string): Promise<TracedJson>;
-  createFilesystem(name: string): Promise<string>;
+  createFilesystem(name: string, region?: string): Promise<string>;
   forkFilesystem(
     name: string,
     base: string,
@@ -243,6 +265,29 @@ interface NativeRepositoryClientCtor {
   ): NativeRepositoryClient;
 }
 
+export interface NativeUsageClient {
+  summary(
+    last: string | null,
+    fromDate: string | null,
+    toDate: string | null,
+  ): Promise<TracedJson>;
+  sandboxes(
+    last: string | null,
+    fromDate: string | null,
+    toDate: string | null,
+  ): Promise<TracedJson>;
+}
+
+interface NativeUsageClientCtor {
+  new (
+    apiUrl: string,
+    apiKey: string | null,
+    organizationId: string,
+    userAgent?: string | null,
+    requestTimeoutSec?: number | null,
+  ): NativeUsageClient;
+}
+
 interface NativeSandboxProxyClientCtor {
   new (
     proxyUrl: string,
@@ -257,12 +302,27 @@ interface NativeSandboxProxyClientCtor {
 }
 
 export interface NativeSandboxBinding {
+  NativeTcpTunnel: new () => NativeTcpTunnel;
   NativeCloudClient?: new (optionsJson: string) => NativeCloudClient;
   NativeSandboxClient: NativeSandboxClientCtor;
   NativeSandboxProxyClient: NativeSandboxProxyClientCtor;
   NativeRepositoryClient?: NativeRepositoryClientCtor;
+  NativeUsageClient?: NativeUsageClientCtor;
   /** Validate a managed-process name; throws on failure. Single source-of-truth rule in Rust. */
   validateManagedName: (name: string) => void | Promise<void>;
+}
+
+export interface NativeTcpTunnel {
+  listen(
+    baseUrl: string,
+    headers: Record<string, string>,
+    remotePort: number,
+    localHost: string,
+    localPort: number,
+    timeout: number,
+  ): Promise<number>;
+  close(): Promise<void>;
+  waitClosed(): Promise<void>;
 }
 
 // ---- Binding loader -------------------------------------------------------
@@ -340,6 +400,11 @@ export function translateNativeError(
 
   const { category, status, message } = payload;
 
+  if (category === "resize") {
+    return new SandboxResizeError(
+      fromSnakeKeys(JSON.parse(message), "sandboxId") as ConstructorParameters<typeof SandboxResizeError>[0],
+    );
+  }
   if (category === "connection") {
     return new SandboxConnectionError(message, { cause: error });
   }
@@ -436,10 +501,12 @@ export function assembleCommandResult(events: string[]): {
   exitCode: number;
   stdout: string;
   stderr: string;
+  reason?: CommandExitReason;
 } {
   const stdoutLines: string[] = [];
   const stderrLines: string[] = [];
   let exitCode = -1;
+  let reason: CommandExitReason | undefined;
 
   for (const eventJson of events) {
     const raw = JSON.parse(eventJson) as Record<string, unknown>;
@@ -454,9 +521,28 @@ export function assembleCommandResult(events: string[]): {
         exitCode = raw.exit_code;
       } else if (typeof raw.signal === "number") {
         exitCode = -raw.signal;
+      } else {
+        continue;
       }
+      reason = exitReason(raw);
     }
   }
 
-  return { exitCode, stdout: stdoutLines.join("\n"), stderr: stderrLines.join("\n") };
+  return { exitCode, stdout: stdoutLines.join("\n"), stderr: stderrLines.join("\n"), reason };
+}
+
+const KNOWN_EXIT_REASONS = new Set<string>(Object.values(CommandExitReason));
+
+/**
+ * The daemon's reported exit reason. Sandboxes that predate the field, or a
+ * reason this SDK does not know, fall back to one derived from how the process
+ * ended; a timeout is only ever reported by the sandbox, never inferred.
+ */
+function exitReason(raw: Record<string, unknown>): CommandExitReason {
+  if (typeof raw.reason === "string" && KNOWN_EXIT_REASONS.has(raw.reason)) {
+    return raw.reason as CommandExitReason;
+  }
+  if (raw.oom_killed === true) return CommandExitReason.OOM_KILLED;
+  if (typeof raw.exit_code === "number") return CommandExitReason.EXITED;
+  return CommandExitReason.SIGNALED;
 }

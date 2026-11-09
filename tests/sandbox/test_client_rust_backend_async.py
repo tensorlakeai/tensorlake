@@ -1,14 +1,18 @@
 import asyncio
 import json
 import unittest
+from functools import partial
 from unittest.mock import patch
 
 from tensorlake.sandbox import (
     CLEAR_NETWORK_POLICY,
+    AsyncPendingSandbox,
+    AsyncSandbox,
     NetworkConfig,
     PoolInUseError,
     SandboxNotFoundError,
     SandboxNotRoutableError,
+    SandboxPending,
     SandboxStatus,
     SnapshotStatus,
     SnapshotType,
@@ -19,12 +23,32 @@ from tensorlake.sandbox.async_client import AsyncSandboxClient
 from tensorlake.sandbox.exceptions import RemoteAPIError, SandboxError
 
 
+def _pending_from_create(create_json: str) -> str:
+    payload = json.loads(create_json)
+    payload["state"] = payload.pop("status", "pending")
+    return json.dumps(payload)
+
+
+async def _emulate_wait(fake, sandbox_id: str, *, max_polls: int = 5) -> str:
+    """Emulate the Rust polling loop in an async fake; see the sync module."""
+    last = None
+    for _ in range(max_polls):
+        _, info_json = await fake.get_sandbox_json_async(sandbox_id=sandbox_id)
+        last = info_json
+        if json.loads(info_json).get("status", "pending") != "pending":
+            return info_json
+    return last
+
+
 class _FakeAsyncRustProxyClient:
     def __init__(self, base_url: str):
         self._base_url = base_url
 
     def base_url(self):
         return self._base_url
+
+    def close(self):
+        pass
 
 
 class _FakeAsyncRustClient:
@@ -37,9 +61,38 @@ class _FakeAsyncRustClient:
         self.suspend_calls: list[str] = []
         self.resume_calls: list[str] = []
         self.connect_proxy_calls: list[dict] = []
+        self.wait_calls: list[dict] = []
+        self.delete_calls: list[str] = []
+        # Whether a waiting suspend or resume answers that it completed.
+        self.lifecycle_settled = True
 
     def close(self):
         return None
+
+    async def create_sandbox_and_wait_async(self, *, request_json):
+        return await self.create_sandbox_async(request_json=request_json)
+
+    async def create_sandbox_no_wait_async(self, *, request_json):
+        trace_id, response_json = await self.create_sandbox_async(
+            request_json=request_json
+        )
+        return trace_id, _pending_from_create(response_json)
+
+    async def wait_for_sandbox_async(
+        self, *, sandbox_id, timeout_sec, poll_interval_sec=None
+    ):
+        self.wait_calls.append(
+            {
+                "sandbox_id": sandbox_id,
+                "timeout_sec": timeout_sec,
+                "poll_interval_sec": poll_interval_sec,
+            }
+        )
+        return "trace-wait", await _emulate_wait(self, sandbox_id)
+
+    async def delete_sandbox_async(self, *, sandbox_id):
+        self.delete_calls.append(sandbox_id)
+        return "trace-delete"
 
     def connect_proxy(
         self, *, proxy_url, sandbox_id, routing_hint=None, request_timeout_sec=None
@@ -77,6 +130,14 @@ class _FakeAsyncRustClient:
     async def resume_sandbox_async(self, *, sandbox_id):
         self.resume_calls.append(sandbox_id)
         return "trace-resume"
+
+    async def suspend_sandbox_and_wait_async(self, *, sandbox_id, wait_sec):
+        self.suspend_calls.append(sandbox_id)
+        return "trace-suspend", self.lifecycle_settled
+
+    async def resume_sandbox_and_wait_async(self, *, sandbox_id, wait_sec):
+        self.resume_calls.append(sandbox_id)
+        return "trace-resume", self.lifecycle_settled
 
     async def create_snapshot_async(self, *, sandbox_id, snapshot_type=None):
         self.create_snapshot_calls.append((sandbox_id, snapshot_type))
@@ -203,6 +264,7 @@ class _RecordingCreateRustClient:
         self.kwargs = kwargs
         self.create_calls = 0
         self.delete_calls: list[str] = []
+        self.wait_calls: list[dict] = []
         type(self).instances.append(self)
 
     def close(self):
@@ -214,6 +276,24 @@ class _RecordingCreateRustClient:
             "trace-create-sandbox",
             '{"sandbox_id":"sbx-1","status":"running",'
             '"sandbox_url":"https://sbx-1.sandbox.tensorlake.ai"}',
+        )
+
+    async def create_sandbox_and_wait_async(self, *, request_json):
+        return await self.create_sandbox_async(request_json=request_json)
+
+    async def create_sandbox_no_wait_async(self, *, request_json):
+        trace_id, response_json = await self.create_sandbox_async(
+            request_json=request_json
+        )
+        return trace_id, _pending_from_create(response_json)
+
+    async def wait_for_sandbox_async(
+        self, *, sandbox_id, timeout_sec, poll_interval_sec=None
+    ):
+        self.wait_calls.append({"sandbox_id": sandbox_id, "timeout_sec": timeout_sec})
+        return "trace-wait", json.dumps(
+            _sandbox_info_payload(sandbox_id, status="pending")
+            | {"pending_reason": "no_resources_available"}
         )
 
     def select_sandbox_proxy_url(
@@ -610,7 +690,47 @@ class TestAsyncSandboxClientRustBackend(unittest.IsolatedAsyncioTestCase):
             _RecordingRustClient.connect_proxy_kwargs,
         )
 
-    async def test_create_and_connect_deletes_sandbox_from_timeout_response(self):
+    async def test_create_and_connect_leaves_a_pending_sandbox_queued_on_timeout(self):
+        # ADR 0086: a wait that runs out raises SandboxPending with the id and
+        # never deletes the sandbox, which keeps its place in the queue.
+        class _TimeoutCreateRustClient(_RecordingCreateRustClient):
+            async def create_sandbox_and_wait_async(self, *, request_json):
+                self.create_calls += 1
+                self.request_json = request_json
+                # The server's own wait ran out: a 504 `timeout` record.
+                return (
+                    "trace-create-sandbox",
+                    '{"sandbox_id":"sbx-timeout","status":"timeout"}',
+                )
+
+        with patch(
+            "tensorlake.sandbox.async_client.RustCloudSandboxClient",
+            _TimeoutCreateRustClient,
+        ):
+            client = AsyncSandboxClient(
+                api_url="http://localhost:8900",
+                api_key="k",
+                request_timeout=300.0,
+                _internal=True,
+            )
+            with self.assertRaises(SandboxPending) as caught:
+                await client.create_and_connect(
+                    image="python:3.11",
+                    request_timeout=10.0,
+                )
+
+        self.assertEqual(caught.exception.sandbox_id, "sbx-timeout")
+        self.assertEqual(caught.exception.pending_reason, "no_resources_available")
+        self.assertEqual(len(_TimeoutCreateRustClient.instances), 2)
+        self.assertEqual(_TimeoutCreateRustClient.instances[1].delete_calls, [])
+        # The server waited: the create never asks for `wait: false`.
+        self.assertNotIn(
+            "wait", json.loads(_TimeoutCreateRustClient.instances[1].request_json)
+        )
+
+    async def test_create_and_connect_cancel_on_timeout_restores_delete_then_raise(
+        self,
+    ):
         class _TimeoutCreateRustClient(_RecordingCreateRustClient):
             async def create_sandbox_async(self, *, request_json):
                 self.create_calls += 1
@@ -629,17 +749,207 @@ class TestAsyncSandboxClientRustBackend(unittest.IsolatedAsyncioTestCase):
                 request_timeout=300.0,
                 _internal=True,
             )
-            with self.assertRaisesRegex(SandboxError, "did not start"):
+            with self.assertRaisesRegex(SandboxError, "did not start within 10s"):
                 await client.create_and_connect(
                     image="python:3.11",
                     request_timeout=10.0,
+                    cancel_on_timeout=True,
                 )
 
-        self.assertEqual(len(_TimeoutCreateRustClient.instances), 2)
         self.assertEqual(
             _TimeoutCreateRustClient.instances[1].delete_calls,
             ["sbx-timeout"],
         )
+
+    async def test_create_sends_wait_false_only_for_a_pending_handle(self):
+        fake = _FakeAsyncRustClient()
+        client = _make_client(fake)
+
+        response = await client.create(image="python:3.11", max_pending_secs=2700)
+
+        body = json.loads(fake.create_request_json)
+        self.assertNotIn("wait", body)
+        self.assertEqual(body["max_pending_secs"], 2700)
+        self.assertEqual(response.status, SandboxStatus.PENDING)
+
+        pending = await client.create(image="python:3.11", wait=False)
+        self.assertIsInstance(pending, AsyncPendingSandbox)
+        self.assertIs(json.loads(fake.create_request_json)["wait"], False)
+
+    async def test_create_wait_false_returns_the_pending_handle(self):
+        class _AcceptedRustClient(_FakeAsyncRustClient):
+            async def create_sandbox_no_wait_async(self, *, request_json):
+                self.create_request_json = request_json
+                return "trace-accepted", json.dumps(
+                    {
+                        "sandbox_id": "sbx-queued",
+                        "name": "coreauto-run-17",
+                        "state": "pending",
+                        "pending_reason": "scheduling",
+                    }
+                )
+
+        fake = _AcceptedRustClient()
+        client = _make_client(fake)
+
+        # The Appendix call shape: name + max_pending_secs + spec.
+        pending = await client.create(
+            name="coreauto-run-17",
+            max_pending_secs=45 * 60,
+            image="python:3.11",
+            cpus=4,
+            wait=False,
+        )
+
+        self.assertIsInstance(pending, AsyncPendingSandbox)
+        self.assertEqual(pending.sandbox_id, "sbx-queued")
+        self.assertEqual(pending.name, "coreauto-run-17")
+        self.assertEqual(pending.state, SandboxStatus.PENDING)
+        self.assertEqual(pending.pending_reason, "scheduling")
+        body = json.loads(fake.create_request_json)
+        self.assertEqual(body["max_pending_secs"], 2700)
+        self.assertEqual(body["resources"]["cpus"], 4)
+        self.assertEqual(fake.wait_calls, [])
+        self.assertEqual((await pending.status()).status, SandboxStatus.RUNNING)
+
+    async def test_ready_returns_a_connected_sandbox(self):
+        class _ReadyRustClient(_FakeAsyncRustClient):
+            async def wait_for_sandbox_async(
+                self, *, sandbox_id, timeout_sec, poll_interval_sec=None
+            ):
+                self.wait_calls.append(
+                    {"timeout_sec": timeout_sec, "poll_interval_sec": poll_interval_sec}
+                )
+                return "trace-wait", json.dumps(
+                    _sandbox_info_payload(
+                        "sbx-ready",
+                        sandbox_url="https://sbx-ready.sandbox.tensorlake.ai",
+                        routing_hint="hint-ready",
+                    )
+                )
+
+        fake = _ReadyRustClient()
+        client = _make_client(fake)
+
+        pending = await client.create(image="python:3.11", wait=False)
+        pending.sandbox_id = "sbx-ready"
+        sandbox = await pending.ready(timeout=45.0)
+
+        self.assertEqual(
+            fake.wait_calls, [{"timeout_sec": 45.0, "poll_interval_sec": 2.0}]
+        )
+        self.assertEqual(sandbox.sandbox_id, "sbx-ready")
+        self.assertEqual(
+            fake.connect_proxy_calls,
+            [
+                {
+                    "proxy_url": "https://sbx-ready.sandbox.tensorlake.ai",
+                    "sandbox_id": "sbx-ready",
+                    "routing_hint": "hint-ready",
+                }
+            ],
+        )
+        self.assertFalse(sandbox._owns_sandbox)
+
+    async def test_ready_raises_pending_without_deleting(self):
+        class _StillPendingRustClient(_FakeAsyncRustClient):
+            async def wait_for_sandbox_async(
+                self, *, sandbox_id, timeout_sec, poll_interval_sec=None
+            ):
+                return "trace-wait", json.dumps(
+                    _sandbox_info_payload(sandbox_id, status="pending")
+                    | {"pending_reason": "pool_at_capacity"}
+                )
+
+        fake = _StillPendingRustClient()
+        client = _make_client(fake)
+
+        pending = await client.create(image="python:3.11", wait=False)
+        with self.assertRaises(SandboxPending) as caught:
+            await pending.ready(timeout=30.0)
+        self.assertEqual(caught.exception.sandbox_id, "sbx-1")
+        self.assertEqual(caught.exception.pending_reason, "pool_at_capacity")
+        self.assertEqual(fake.delete_calls, [])
+
+        with self.assertRaisesRegex(SandboxError, "did not start within 30s"):
+            await pending.ready(timeout=30.0, cancel_on_timeout=True)
+        self.assertEqual(fake.delete_calls, ["sbx-1"])
+
+    async def test_ready_surfaces_no_capacity_with_the_reason(self):
+        class _NoCapacityRustClient(_FakeAsyncRustClient):
+            async def wait_for_sandbox_async(
+                self, *, sandbox_id, timeout_sec, poll_interval_sec=None
+            ):
+                return "trace-wait", json.dumps(
+                    _sandbox_info_payload(sandbox_id, status="terminated")
+                    | {
+                        "termination_reason": "no_capacity",
+                        "pending_reason": "no_executors_available",
+                    }
+                )
+
+        client = _make_client(_NoCapacityRustClient())
+        with self.assertRaises(SandboxError) as caught:
+            await (await client.create(image="python:3.11", wait=False)).ready(
+                timeout=5.0
+            )
+        self.assertNotIsInstance(caught.exception, SandboxPending)
+        self.assertEqual(caught.exception.reason, "no_capacity")
+
+    async def test_async_sandbox_create_wait_false_then_ready(self):
+        from tensorlake.sandbox.async_sandbox import AsyncSandbox
+
+        class _QueuedRustClient(_RecordingCreateRustClient):
+            async def create_sandbox_no_wait_async(self, *, request_json):
+                self.create_calls += 1
+                return "trace-accepted", json.dumps(
+                    {"sandbox_id": "sbx-q", "state": "pending"}
+                )
+
+            async def wait_for_sandbox_async(
+                self, *, sandbox_id, timeout_sec, poll_interval_sec=None
+            ):
+                self.wait_calls.append(
+                    {"sandbox_id": sandbox_id, "timeout_sec": timeout_sec}
+                )
+                return "trace-wait", json.dumps(
+                    _sandbox_info_payload(
+                        sandbox_id, sandbox_url="https://sbx-q.sandbox.tensorlake.ai"
+                    )
+                )
+
+            def connect_proxy(self, **kwargs):
+                return _FakeProxyClient()
+
+        with patch(
+            "tensorlake.sandbox.async_client.RustCloudSandboxClient", _QueuedRustClient
+        ):
+            pending = await AsyncSandbox.create(
+                image="python:3.11",
+                api_url="http://localhost:8900",
+                api_key="k",
+                wait=False,
+            )
+            self.assertIsInstance(pending, AsyncPendingSandbox)
+            self.assertEqual(pending.sandbox_id, "sbx-q")
+            sandbox = await pending.ready(timeout=30)
+
+        self.assertEqual(sandbox.sandbox_id, "sbx-q")
+        self.assertTrue(sandbox._owns_sandbox)
+        self.assertEqual(
+            _QueuedRustClient.instances[0].wait_calls,
+            [{"sandbox_id": "sbx-q", "timeout_sec": 30.0}],
+        )
+
+    async def test_connect_waits_for_a_pending_sandbox(self):
+        fake = _StatusSequenceRustClient(["pending", "running"])
+        client = _make_client(fake)
+
+        sandbox = await client.connect("sbx-1")
+
+        self.assertEqual(sandbox.sandbox_id, "sbx-1")
+        self.assertEqual(len(fake.wait_calls), 1)
+        self.assertEqual(len(fake.connect_proxy_calls), 1)
 
     async def test_connect_accepts_sandbox_name(self):
         client = _make_client()
@@ -722,7 +1032,7 @@ class TestAsyncSandboxClientRustBackend(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_connect_raises_not_routable_when_sandbox_not_running(self):
+    async def test_connect_raises_pending_when_the_sandbox_stays_queued(self):
         # A sandbox that is not Running yet has no sandbox_url. Without an
         # explicit proxy override, connect must raise SandboxNotRoutableError
         # (which get_or_create handles) instead of a generic proxy error.
@@ -748,11 +1058,31 @@ class TestAsyncSandboxClientRustBackend(unittest.IsolatedAsyncioTestCase):
         fake = _PendingRustClient()
         client = _make_client(fake)
 
+        with self.assertRaises(SandboxPending) as ctx:
+            await client.connect("stable-name", request_timeout=3.0)
+
+        self.assertEqual(ctx.exception.sandbox_id, "sbx-1")
+        self.assertEqual(fake.wait_calls[-1]["timeout_sec"], 3.0)
+        self.assertEqual(fake.connect_proxy_calls, [])
+        self.assertEqual(fake.delete_calls, [])
+
+    async def test_connect_raises_not_routable_for_a_settled_sandbox_without_routing(
+        self,
+    ):
+        class _UnroutableRustClient(_FakeAsyncRustClient):
+            async def get_sandbox_json_async(self, *, sandbox_id):
+                return "trace-get-sandbox", _sandbox_info_json(
+                    "sbx-1", status="suspending"
+                )
+
+        fake = _UnroutableRustClient()
+        client = _make_client(fake)
+
         with self.assertRaises(SandboxNotRoutableError) as ctx:
             await client.connect("stable-name")
 
         self.assertEqual(ctx.exception.sandbox_id, "sbx-1")
-        self.assertEqual(ctx.exception.status, SandboxStatus.PENDING)
+        self.assertEqual(ctx.exception.status, SandboxStatus.SUSPENDING)
         self.assertEqual(fake.connect_proxy_calls, [])
 
     async def test_create_uses_rust_backend(self):
@@ -766,6 +1096,139 @@ class TestAsyncSandboxClientRustBackend(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request_json["image"], "python:3.11")
         self.assertEqual(request_json["resources"]["cpus"], 2.0)
         self.assertEqual(request_json["resources"]["memory_mb"], 1024)
+
+    async def test_creation_access_settings_reach_rust(self):
+        class RunningClient(_FakeAsyncRustClient):
+            async def create_sandbox_async(self, *, request_json):
+                self.create_request_json = request_json
+                return (
+                    "trace-create",
+                    '{"sandbox_id":"sbx-1","status":"running",'
+                    '"sandbox_url":"https://sbx-1.example.test"}',
+                )
+
+        fake = RunningClient()
+        with (
+            patch(
+                "tensorlake.sandbox.async_client._RUST_SANDBOX_CLIENT_AVAILABLE", True
+            ),
+            patch(
+                "tensorlake.sandbox.async_client.RustCloudSandboxClient",
+                return_value=fake,
+            ),
+        ):
+            client = AsyncSandboxClient(api_key="k", api_url="http://localhost:8900")
+            create_calls = (
+                client.create,
+                partial(client.create, wait=False),
+                client.create_and_connect,
+                partial(
+                    AsyncSandbox.create, api_key="k", api_url="http://localhost:8900"
+                ),
+                partial(
+                    AsyncSandbox.create,
+                    api_key="k",
+                    api_url="http://localhost:8900",
+                    wait=False,
+                ),
+            )
+            access_cases = (
+                (
+                    {
+                        "allow_unauthenticated_access": True,
+                        "exposed_ports": [8080, 1, 3000, 8080, 65535],
+                    },
+                    {
+                        "allow_unauthenticated_access": True,
+                        "exposed_ports": [1, 3000, 8080, 65535],
+                    },
+                ),
+                (
+                    {"allow_unauthenticated_access": False, "exposed_ports": []},
+                    {"allow_unauthenticated_access": False, "exposed_ports": []},
+                ),
+                (
+                    {"allow_unauthenticated_access": False},
+                    {"allow_unauthenticated_access": False},
+                ),
+                ({"exposed_ports": []}, {"exposed_ports": []}),
+                ({}, {}),
+                ({"allow_unauthenticated_access": None, "exposed_ports": None}, {}),
+            )
+            for create in create_calls:
+                for snapshot_id in (None, "snap-1"):
+                    for options, expected in access_cases:
+                        with self.subTest(
+                            create=create, snapshot_id=snapshot_id, options=options
+                        ):
+                            original = json.dumps(options)
+                            fake.create_request_json = None
+                            await create(snapshot_id=snapshot_id, **options)
+                            request = json.loads(fake.create_request_json)
+                            actual = {
+                                field: request[field]
+                                for field in (
+                                    "allow_unauthenticated_access",
+                                    "exposed_ports",
+                                )
+                                if field in request
+                            }
+                            self.assertEqual(actual, expected)
+                            self.assertEqual(json.dumps(options), original)
+
+    async def test_create_rejects_invalid_exposed_ports_before_sending(self):
+        fake = _FakeAsyncRustClient()
+        with (
+            patch(
+                "tensorlake.sandbox.async_client._RUST_SANDBOX_CLIENT_AVAILABLE", True
+            ),
+            patch(
+                "tensorlake.sandbox.async_client.RustCloudSandboxClient",
+                return_value=fake,
+            ),
+        ):
+            client = AsyncSandboxClient(api_key="k", api_url="http://localhost:8900")
+            for wait in (True, False):
+                for port in (0, -1, 65536, 9501, True, False, 8080.5, "8080"):
+                    with self.subTest(wait=wait, port=port):
+                        with self.assertRaises(SandboxError):
+                            await client.create(wait=wait, exposed_ports=[port])
+            self.assertFalse(fake.create_request_json)
+
+    async def test_pool_creation_rejects_access_overrides_before_claiming(self):
+        fake = _FakeAsyncRustClient()
+        with (
+            patch(
+                "tensorlake.sandbox.async_client._RUST_SANDBOX_CLIENT_AVAILABLE", True
+            ),
+            patch(
+                "tensorlake.sandbox.async_client.RustCloudSandboxClient",
+                return_value=fake,
+            ),
+            patch.object(AsyncSandboxClient, "claim") as claim,
+        ):
+            client = AsyncSandboxClient(api_key="k", api_url="http://localhost:8900")
+            for create in (
+                client.create_and_connect,
+                partial(
+                    AsyncSandbox.create, api_key="k", api_url="http://localhost:8900"
+                ),
+            ):
+                for options in (
+                    {"allow_unauthenticated_access": False},
+                    {"allow_unauthenticated_access": True},
+                    {"exposed_ports": []},
+                    {"exposed_ports": [3000]},
+                    {"allow_unauthenticated_access": False, "exposed_ports": []},
+                ):
+                    with self.subTest(create=create, options=options):
+                        with self.assertRaisesRegex(
+                            SandboxError, "cannot be combined with pool_id"
+                        ):
+                            await create(pool_id="pool-1", **options)
+            claim.assert_not_called()
+            self.assertFalse(fake.create_request_json)
+            self.assertEqual(fake.connect_proxy_calls, [])
 
     async def test_create_snapshot_restore_inherits_resources_when_omitted(self):
         fake = _FakeAsyncRustClient()
@@ -1274,8 +1737,29 @@ class TestAsyncSandboxClientRustBackend(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sandbox._proxy_url, "https://old.sandbox.tensorlake.ai")
         self.assertEqual(sandbox._base_url, "https://old.sandbox.tensorlake.ai")
 
+    async def test_suspend_waits_on_the_server(self):
+        fake = _StatusSequenceRustClient(["running"])
+        client = _make_client(fake)
+
+        result = await client.suspend("sbx-1", wait=True, timeout=2.0)
+
+        self.assertEqual(result.trace_id, "trace-suspend")
+        self.assertEqual(fake.suspend_calls, ["sbx-1"])
+        self.assertEqual(fake.get_calls, 0)
+
+    async def test_resume_waits_on_the_server(self):
+        fake = _StatusSequenceRustClient(["suspended"])
+        client = _make_client(fake)
+
+        result = await client.resume("sbx-1", wait=True, timeout=2.0)
+
+        self.assertEqual(result.trace_id, "trace-resume")
+        self.assertEqual(fake.resume_calls, ["sbx-1"])
+        self.assertEqual(fake.get_calls, 0)
+
     async def test_suspend_polls_until_suspended(self):
         fake = _StatusSequenceRustClient(["running", "suspended"])
+        fake.lifecycle_settled = False
         client = _make_client(fake)
 
         await client.suspend("sbx-1", wait=True, timeout=2.0, poll_interval=0.01)
@@ -1285,12 +1769,40 @@ class TestAsyncSandboxClientRustBackend(unittest.IsolatedAsyncioTestCase):
 
     async def test_resume_polls_until_running(self):
         fake = _StatusSequenceRustClient(["suspended", "running"])
+        fake.lifecycle_settled = False
         client = _make_client(fake)
 
         await client.resume("sbx-1", wait=True, timeout=2.0, poll_interval=0.01)
 
         self.assertEqual(fake.resume_calls, ["sbx-1"])
         self.assertGreaterEqual(fake.get_calls, 2)
+
+    async def test_resume_conflict_returns_when_already_running(self):
+        class FakeRustError(Exception):
+            pass
+
+        class _ConflictRustClient(_StatusSequenceRustClient):
+            async def resume_sandbox_and_wait_async(self, *, sandbox_id, wait_sec):
+                raise FakeRustError(("remote_api", 409, "superseded"))
+
+        import tensorlake.sandbox.client as sandbox_client_module
+
+        previous = sandbox_client_module.RustCloudSandboxClientError
+        try:
+            sandbox_client_module.RustCloudSandboxClientError = FakeRustError
+            # Another request resumed the sandbox: the resume succeeded.
+            fake = _ConflictRustClient(["running"])
+            await _make_client(fake).resume("sbx-1", timeout=2.0)
+            self.assertEqual(fake.get_calls, 1)
+
+            # The resume failed: the server's answer is raised.
+            fake = _ConflictRustClient(["suspended"])
+            with self.assertRaises(RemoteAPIError) as raised:
+                await _make_client(fake).resume("sbx-1", timeout=2.0)
+            self.assertEqual(raised.exception.status_code, 409)
+            self.assertEqual(fake.get_calls, 1)
+        finally:
+            sandbox_client_module.RustCloudSandboxClientError = previous
 
     async def test_suspend_maps_404_to_sandbox_not_found(self):
         class FakeRustError(Exception):
@@ -1300,7 +1812,7 @@ class TestAsyncSandboxClientRustBackend(unittest.IsolatedAsyncioTestCase):
             def close(self):
                 return None
 
-            async def suspend_sandbox_async(self, *, sandbox_id):
+            async def suspend_sandbox_and_wait_async(self, *, sandbox_id, wait_sec):
                 raise FakeRustError(
                     ("remote_api", 404, f"sandbox {sandbox_id} not found")
                 )
@@ -1325,7 +1837,7 @@ class TestAsyncSandboxClientRustBackend(unittest.IsolatedAsyncioTestCase):
             def close(self):
                 return None
 
-            async def resume_sandbox_async(self, *, sandbox_id):
+            async def resume_sandbox_and_wait_async(self, *, sandbox_id, wait_sec):
                 raise FakeRustError(
                     ("remote_api", 404, f"sandbox {sandbox_id} not found")
                 )
@@ -1536,7 +2048,7 @@ class TestAsyncSandboxClientRustBackend(unittest.IsolatedAsyncioTestCase):
 
         info = await client.snapshot_and_wait("sbx-1")
 
-        self.assertEqual(info.status, SnapshotStatus.LOCAL_READY)
+        self.assertIs(info.status, SnapshotStatus.LOCAL_READY)
         self.assertIsNone(info.snapshot_uri)
 
     async def test_snapshot_and_wait_can_wait_for_completed(self):
@@ -1564,7 +2076,7 @@ class TestAsyncSandboxClientRustBackend(unittest.IsolatedAsyncioTestCase):
             wait_until=SnapshotWaitCondition.COMPLETED,
         )
 
-        self.assertEqual(info.status, SnapshotStatus.COMPLETED)
+        self.assertIs(info.status, SnapshotStatus.COMPLETED)
         self.assertEqual(fake.get_calls, 2)
 
     async def test_snapshot_omits_snapshot_type_when_none(self):
@@ -1576,6 +2088,27 @@ class TestAsyncSandboxClientRustBackend(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fake.create_snapshot_calls), 1)
         _, snapshot_type = fake.create_snapshot_calls[0]
         self.assertIsNone(snapshot_type)
+
+    async def test_snapshot_wait_does_not_treat_future_status_as_ready(self):
+        class _FutureStatusClient(_FakeAsyncRustClient):
+            get_calls = 0
+
+            async def get_snapshot_json_async(self, *, snapshot_id):
+                self.get_calls += 1
+                status = "future_status" if self.get_calls == 1 else "local_ready"
+                return "trace-get", json.dumps(
+                    {
+                        "id": "snap-1",
+                        "namespace": "default",
+                        "sandbox_id": "sbx-1",
+                        "status": status,
+                    }
+                )
+
+        fake = _FutureStatusClient()
+        info = await _make_client(fake).snapshot_and_wait("sbx-1", poll_interval=0)
+        self.assertIs(info.status, SnapshotStatus.LOCAL_READY)
+        self.assertEqual(fake.get_calls, 2)
 
 
 if __name__ == "__main__":

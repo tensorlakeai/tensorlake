@@ -11,6 +11,7 @@ pub mod native_ssh;
 pub mod port;
 pub mod process;
 pub mod pty;
+mod resize;
 pub mod resume;
 pub mod run;
 pub mod snapshot;
@@ -21,14 +22,16 @@ pub mod suspend;
 pub mod terminate;
 pub mod tunnel;
 pub mod update;
+pub mod wait;
 
 use crate::auth::context::CliContext;
 use crate::error::{CliError, Result};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use serde::Deserialize;
 use tensorlake::sandboxes::{
-    models::NetworkConfig, resolve_default_sandbox_proxy_url,
-    resolve_sandbox_proxy_target as resolve_core_proxy_target, select_sandbox_proxy_url,
+    models::{GPUResources, NetworkConfig},
+    resolve_default_sandbox_proxy_url, resolve_sandbox_proxy_target as resolve_core_proxy_target,
+    select_sandbox_proxy_url,
 };
 use tokio::time::{Duration, Instant};
 
@@ -44,6 +47,8 @@ struct SandboxFailureDetails {
 #[derive(Deserialize)]
 struct SandboxStatusResponse {
     status: String,
+    #[serde(default)]
+    pending_reason: Option<String>,
     #[serde(flatten)]
     failure: SandboxFailureDetails,
 }
@@ -79,20 +84,34 @@ pub struct ResolvedSandboxProxyTarget {
 
 /// Build the lifecycle API base URL for sandbox CRUD operations.
 ///
+/// `TENSORLAKE_SANDBOX_API_URL`, when set, names a sandbox proxy and wins in
+/// every mode: `{override}/sandboxes`. A proxy scopes requests by the API
+/// key, so the flat path applies even when the API URL is a local server.
+/// Otherwise:
 /// Cloud mode: `{sandbox_url}/sandboxes` where sandbox_url = `sandbox.tensorlake.*`
 /// Localhost mode: `{api_url}/v1/namespaces/{namespace}/sandboxes`
 pub fn sandbox_endpoint(ctx: &CliContext, endpoint: &str) -> String {
-    if is_localhost(&ctx.api_url) {
-        format!(
-            "{}/v1/namespaces/{}/{}",
-            ctx.api_url, ctx.namespace, endpoint
-        )
+    sandbox_endpoint_with(
+        tensorlake::sandbox_api_url_override().as_deref(),
+        &ctx.api_url,
+        &ctx.namespace,
+        endpoint,
+    )
+}
+
+fn sandbox_endpoint_with(
+    override_url: Option<&str>,
+    api_url: &str,
+    namespace: &str,
+    endpoint: &str,
+) -> String {
+    if let Some(override_url) = override_url {
+        return format!("{override_url}/{endpoint}");
+    }
+    if is_localhost(api_url) {
+        format!("{api_url}/v1/namespaces/{namespace}/{endpoint}")
     } else {
-        format!(
-            "{}/{}",
-            resolve_sandbox_lifecycle_url(&ctx.api_url),
-            endpoint
-        )
+        format!("{}/{}", resolve_sandbox_lifecycle_url(api_url), endpoint)
     }
 }
 
@@ -145,6 +164,29 @@ pub const DEFAULT_SANDBOX_IMAGE_DISPLAY_NAME: &str = "tensorlake/ubuntu-minimal"
 pub const DEFAULT_SANDBOX_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SANDBOX_WAIT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Default interval between `GET /sandboxes/{id}` polls while waiting for a
+/// sandbox to run (ADR 0086).
+pub const DEFAULT_SANDBOX_WAIT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Message for a sandbox whose wait budget ran out while it was still queued.
+/// The sandbox keeps its place in the queue; nothing here deletes it.
+pub fn format_still_pending_message(
+    sandbox_id: &str,
+    target_status: &str,
+    timeout: Duration,
+    pending_reason: Option<&str>,
+) -> String {
+    let reason = pending_reason
+        .map(|reason| format!(" ({reason})"))
+        .unwrap_or_default();
+    format!(
+        "Sandbox {sandbox_id} did not reach '{target_status}' within {}s: still pending{reason}. \
+         It keeps its place in the queue and starts when capacity is available. \
+         Keep waiting with `tl sbx wait {sandbox_id}` or cancel with `tl sbx terminate {sandbox_id}`.",
+        timeout.as_secs(),
+    )
+}
+
 pub fn new_spinner(message: &str) -> indicatif::ProgressBar {
     let spinner = indicatif::ProgressBar::new_spinner();
     spinner.set_style(
@@ -158,12 +200,35 @@ pub fn new_spinner(message: &str) -> indicatif::ProgressBar {
     spinner
 }
 
+/// Poll `GET …/sandboxes/{id}` every [`SANDBOX_WAIT_POLL_INTERVAL`] until
+/// the sandbox reaches `target_status`, settles elsewhere, or `timeout`
+/// elapses. Never deletes the sandbox: a budget that runs out while the
+/// sandbox is still pending reports how to keep waiting (ADR 0086).
 pub async fn wait_for_sandbox_status(
     ctx: &CliContext,
     sandbox_id: &str,
     waiting_message: &str,
     target_status: &str,
     timeout: Duration,
+) -> Result<String> {
+    wait_for_sandbox_status_every(
+        ctx,
+        sandbox_id,
+        waiting_message,
+        target_status,
+        timeout,
+        SANDBOX_WAIT_POLL_INTERVAL,
+    )
+    .await
+}
+
+pub async fn wait_for_sandbox_status_every(
+    ctx: &CliContext,
+    sandbox_id: &str,
+    waiting_message: &str,
+    target_status: &str,
+    timeout: Duration,
+    poll_interval: Duration,
 ) -> Result<String> {
     let client = ctx.client()?;
     let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
@@ -175,19 +240,9 @@ pub async fn wait_for_sandbox_status(
     };
 
     let deadline = Instant::now() + timeout;
+    let mut last_pending_reason: Option<String> = None;
+    let mut observed_pending = false;
     loop {
-        if Instant::now() > deadline {
-            if let Some(ref s) = spinner {
-                s.finish_and_clear();
-            }
-            return Err(CliError::Other(anyhow::anyhow!(
-                "Sandbox {} did not reach '{}' within {}s",
-                sandbox_id,
-                target_status,
-                timeout.as_secs()
-            )));
-        }
-
         let info_resp = client
             .get(sandbox_endpoint(ctx, &format!("sandboxes/{sandbox_id}")))
             .send()
@@ -216,9 +271,39 @@ pub async fn wait_for_sandbox_status(
                 );
                 return Err(CliError::Other(anyhow::anyhow!(message)));
             }
+
+            observed_pending = current_status == "pending";
+            if observed_pending {
+                last_pending_reason = info.pending_reason;
+                if let (Some(s), Some(reason)) = (&spinner, last_pending_reason.as_deref()) {
+                    s.set_message(format!("{waiting_message} ({reason})..."));
+                }
+            }
         }
 
-        tokio::time::sleep(SANDBOX_WAIT_POLL_INTERVAL).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if let Some(ref s) = spinner {
+                s.finish_and_clear();
+            }
+            if observed_pending && target_status == "running" {
+                return Err(CliError::Other(anyhow::anyhow!(
+                    format_still_pending_message(
+                        sandbox_id,
+                        target_status,
+                        timeout,
+                        last_pending_reason.as_deref(),
+                    )
+                )));
+            }
+            return Err(CliError::Other(anyhow::anyhow!(
+                "Sandbox {} did not reach '{}' within {}s",
+                sandbox_id,
+                target_status,
+                timeout.as_secs()
+            )));
+        }
+        tokio::time::sleep(poll_interval.min(remaining)).await;
     }
 }
 
@@ -325,16 +410,9 @@ pub fn with_sandbox_headers(
 ///
 /// Converts `api.tensorlake.*` → `sandbox.tensorlake.*`. Localhost is unchanged.
 pub fn resolve_sandbox_lifecycle_url(api_url: &str) -> String {
-    if is_localhost(api_url) {
-        return api_url.to_string();
-    }
-    if let Ok(parsed) = url::Url::parse(api_url) {
-        let host = parsed.host_str().unwrap_or("");
-        if let Some(rest) = host.strip_prefix("api.") {
-            return format!("{}://sandbox.{}", parsed.scheme(), rest);
-        }
-    }
-    "https://sandbox.tensorlake.ai".to_string()
+    // Single source of truth, including the TENSORLAKE_SANDBOX_API_URL
+    // override, lives in the cloud SDK crate.
+    tensorlake::resolve_sandbox_lifecycle_url(api_url)
 }
 
 fn explicit_proxy_url_override() -> Option<String> {
@@ -465,6 +543,42 @@ pub fn parse_env_vars(env: &[String]) -> Result<Option<serde_json::Value>> {
 }
 
 #[cfg(test)]
+mod sandbox_endpoint_tests {
+    use super::sandbox_endpoint_with;
+
+    #[test]
+    fn cloud_api_url_derives_the_sandbox_host() {
+        assert_eq!(
+            sandbox_endpoint_with(None, "https://api.tensorlake.ai", "ns", "sandboxes"),
+            "https://sandbox.tensorlake.ai/sandboxes"
+        );
+    }
+
+    #[test]
+    fn localhost_api_url_uses_namespaced_paths() {
+        assert_eq!(
+            sandbox_endpoint_with(None, "http://localhost:8900", "ns", "sandboxes/sb_1"),
+            "http://localhost:8900/v1/namespaces/ns/sandboxes/sb_1"
+        );
+    }
+
+    #[test]
+    fn override_wins_in_every_mode_with_flat_paths() {
+        let proxy = Some("https://byoc-acme.tensorlake.ai");
+        assert_eq!(
+            sandbox_endpoint_with(proxy, "https://api.tensorlake.ai", "ns", "sandboxes"),
+            "https://byoc-acme.tensorlake.ai/sandboxes"
+        );
+        // The override is a proxy; the API URL being local does not change
+        // where sandbox requests go or how their paths look.
+        assert_eq!(
+            sandbox_endpoint_with(proxy, "http://localhost:8900", "ns", "sandboxes"),
+            "https://byoc-acme.tensorlake.ai/sandboxes"
+        );
+    }
+}
+
+#[cfg(test)]
 mod proxy_access_tests {
     use super::apply_proxy_access_settings;
 
@@ -550,6 +664,16 @@ mod network_config_tests {
         assert!(build_network_config(true, &rule, &[]).is_err());
         assert!(build_network_config(true, &[], &rule).is_err());
     }
+}
+
+fn format_gpu_allocation(gpus: &[GPUResources]) -> String {
+    if gpus.is_empty() {
+        return "-".to_string();
+    }
+    gpus.iter()
+        .map(|gpu| format!("{} x {}", gpu.count, gpu.model))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn format_created_at(value: Option<&serde_json::Value>) -> String {

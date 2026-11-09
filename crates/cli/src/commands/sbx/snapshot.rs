@@ -163,7 +163,7 @@ async fn create_snapshot_with_details_until(
                 )));
             }
             if current_status == "completed" {
-                spinner.finish_with_message(format!("Snapshot completed ({:.1} MB)", size_mb));
+                spinner.finish_with_message(format!("Snapshot completed ({:.1} MiB)", size_mb));
             } else {
                 spinner.finish_with_message("Snapshot locally ready");
             }
@@ -182,6 +182,13 @@ async fn create_snapshot_with_details_until(
             return Err(CliError::Other(anyhow::anyhow!(
                 "Snapshot failed: {}",
                 error
+            )));
+        }
+        if current_status == "deleting" {
+            spinner.finish_with_message("Snapshot is being deleted");
+            return Err(CliError::Other(anyhow::anyhow!(
+                "Snapshot {} is being deleted",
+                snapshot_id
             )));
         }
 

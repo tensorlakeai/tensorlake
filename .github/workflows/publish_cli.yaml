@@ -1,9 +1,14 @@
 name: Release - CLI Binaries
 
-run-name: "Release - CLI Binaries · ${{ github.ref_name }} · @${{ github.actor }}"
+run-name: "${{ inputs.fskit_only && 'Build FSKit test artifact' || 'Release - CLI Binaries' }} · ${{ github.ref_name }} · @${{ github.actor }}"
 
 on:
   workflow_dispatch:
+    inputs:
+      fskit_only:
+        description: Build a signed FSKit qualification artifact without publishing a release
+        type: boolean
+        default: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -12,6 +17,26 @@ permissions:
   contents: write
 
 jobs:
+  notify-start:
+    if: ${{ !inputs.fskit_only }}
+    name: Notify Slack that the release is starting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        run: echo "version=$(grep -m1 -E '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')" >> "$GITHUB_OUTPUT"
+
+      - name: Notify Slack
+        continue-on-error: true
+        uses: ./.github/actions/notify-release
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          package: CLI binaries
+          version: ${{ steps.version.outputs.version }}
+          package-url: ${{ github.server_url }}/${{ github.repository }}/releases/tag/cli-v${{ steps.version.outputs.version }}
+
   artifact-storage-source:
     name: Pin private artifact_storage source
     runs-on: ubuntu-latest
@@ -67,6 +92,7 @@ jobs:
           echo "Pinned artifact_storage@$sha for every release job"
 
   build:
+    if: ${{ !inputs.fskit_only }}
     name: Build (${{ matrix.target_id }})
     # The darwin build embeds the notarized TLFS.app.zip from tlfs-app into the binary, so
     # `tl fs setup` installs offline. tlfs-app is continue-on-error: when it produced nothing,
@@ -95,7 +121,7 @@ jobs:
             libc: musl
             build_tool: cargo-zigbuild
             features: mount,git-clone
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             rust_target_base: aarch64-apple-darwin
             target_id: darwin-aarch64
@@ -114,7 +140,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.98.1
         with:
           targets: ${{ matrix.rust_target_base }}
 
@@ -194,6 +220,43 @@ jobs:
           printf '  %s\n' "${candidates[@]}" >&2
           exit 1
 
+      # Sign with the same identifier and Developer ID on every release, so an upgraded CLI
+      # can read the tokens the old one saved in the keychain without a password prompt.
+      # Not notarized: our `curl | sh` install never triggers the check that notarization is for.
+      - name: Import Developer ID certificate
+        if: matrix.target_id == 'darwin-aarch64'
+        env:
+          CERT_P12: ${{ secrets.TLFS_SIGNING_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.TLFS_SIGNING_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/tl-signing.keychain-db"
+          keychain_password="$(uuidgen)"
+          echo "$CERT_P12" | base64 -d > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 1800 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain
+          rm -f "$RUNNER_TEMP/cert.p12"
+          identity="$(security find-identity -v -p codesigning "$keychain" | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"')"
+          if [ -z "$identity" ]; then
+            echo "The certificate has no Developer ID Application identity." >&2
+            exit 1
+          fi
+          echo "SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Sign the macOS CLI binary
+        if: matrix.target_id == 'darwin-aarch64'
+        run: |
+          set -euo pipefail
+          codesign --force --options runtime --timestamp \
+            --identifier ai.tensorlake.tl \
+            --sign "$SIGNING_IDENTITY" "$CLI_BINARY"
+          codesign --verify --strict --verbose=2 "$CLI_BINARY"
+          codesign --display --verbose=2 "$CLI_BINARY" 2>&1 | grep -E '^(Identifier=ai.tensorlake.tl|Authority=Developer ID Application)'
+
       - name: Verify Linux CLI libc compatibility
         if: startsWith(matrix.target_id, 'linux-')
         shell: bash
@@ -258,8 +321,13 @@ jobs:
           path: .tlfs-src
           sparse-checkout: |
             platform/macos/tlfs
+            scripts/test_macos_fskit_transport.py
+            Makefile
           sparse-checkout-cone-mode: false
           persist-credentials: false
+
+      - name: Validate FSKit transport
+        run: make -C .tlfs-src test-macos-fskit-transport test-macos-fskit-check
 
       - name: Extract version from Cargo.toml
         id: version
@@ -316,6 +384,7 @@ jobs:
           path: dist/*
 
   release:
+    if: ${{ !inputs.fskit_only }}
     name: Create GitHub Release
     needs: [build, tlfs-app]
     runs-on: ubuntu-latest

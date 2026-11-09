@@ -1,4 +1,3 @@
-use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use reqwest::{StatusCode, header::ACCEPT};
 use serde_json::Value;
@@ -140,7 +139,10 @@ pub async fn run(
                 .unwrap_or_default();
             if matches!(error, CliError::Cancelled) {
                 if !cleanup.is_empty() {
-                    eprintln!("Mount process {pid} cleanup failed:{cleanup}");
+                    eprintln!(
+                        "Mount process {pid} cleanup failed:{}",
+                        crate::output::terminal::message(&cleanup)
+                    );
                 }
                 return Err(CliError::Cancelled);
             }
@@ -288,7 +290,7 @@ fn top_level_subcommand_index(args: &[String]) -> Option<usize> {
         match args[index].as_str() {
             "--debug" => index += 1,
             "--api-url" | "--cloud-url" | "--api-key" | "--pat" | "--namespace"
-            | "--organization" | "--project" => {
+            | "--organization" | "--project" | "--context" => {
                 if index + 1 == args.len() {
                     return None;
                 }
@@ -302,7 +304,8 @@ fn top_level_subcommand_index(args: &[String]) -> Option<usize> {
                     || option.starts_with("--pat=")
                     || option.starts_with("--namespace=")
                     || option.starts_with("--organization=")
-                    || option.starts_with("--project=") =>
+                    || option.starts_with("--project=")
+                    || option.starts_with("--context=") =>
             {
                 index += 1;
             }
@@ -890,7 +893,7 @@ fn parse_http_health_spec(spec: &str) -> Result<(u16, Option<String>)> {
 /// Read a streaming `POST /api/v1/processes/run` SSE response, print output
 /// lines to stdout/stderr, and return the exit code from the final event.
 async fn stream_run_events(resp: reqwest::Response) -> Result<i32> {
-    let mut stream = Box::pin(resp.bytes_stream().eventsource());
+    let mut stream = tensorlake::sse::event_stream(resp, None);
     let mut exit_code: Option<i32> = None;
 
     while let Some(event) = stream.next().await {
@@ -902,7 +905,10 @@ async fn stream_run_events(resp: reqwest::Response) -> Result<i32> {
                             Some("stderr") => eprintln!("{}", line),
                             _ => println!("{}", line),
                         },
-                        RunEvent::Exited { code } => {
+                        RunEvent::Exited { code, timed_out } => {
+                            if timed_out {
+                                eprintln!("process timed out and was killed");
+                            }
                             exit_code = Some(code);
                         }
                         RunEvent::Other => {}
@@ -912,7 +918,7 @@ async fn stream_run_events(resp: reqwest::Response) -> Result<i32> {
             Err(error) => {
                 return Err(CliError::Other(anyhow::anyhow!(
                     "failed to stream process output: {}",
-                    error
+                    error.detail()
                 )));
             }
         }
@@ -928,6 +934,8 @@ enum RunEvent {
     },
     Exited {
         code: i32,
+        /// The run's `--timeout` expired and the sandbox killed the process.
+        timed_out: bool,
     },
     Other,
 }
@@ -956,12 +964,17 @@ fn parse_run_event(data: &str) -> Result<Option<RunEvent>> {
     }
 
     // Exit event
+    let timed_out = value.get("reason").and_then(|v| v.as_str()) == Some("timed_out");
     if let Some(code) = value.get("exit_code").and_then(|v| v.as_i64()) {
-        return Ok(Some(RunEvent::Exited { code: code as i32 }));
+        return Ok(Some(RunEvent::Exited {
+            code: code as i32,
+            timed_out,
+        }));
     }
     if let Some(signal) = value.get("signal").and_then(|v| v.as_i64()) {
         return Ok(Some(RunEvent::Exited {
             code: 128 + signal as i32,
+            timed_out,
         }));
     }
 
@@ -1124,7 +1137,10 @@ mod tests {
     fn parse_run_event_parses_exit_code() {
         let event = parse_run_event(r#"{"exit_code":0}"#).unwrap().unwrap();
         match event {
-            super::RunEvent::Exited { code } => assert_eq!(code, 0),
+            super::RunEvent::Exited { code, timed_out } => {
+                assert_eq!(code, 0);
+                assert!(!timed_out);
+            }
             _ => panic!("expected Exited"),
         }
     }
@@ -1133,7 +1149,24 @@ mod tests {
     fn parse_run_event_parses_signal_as_exit_code() {
         let event = parse_run_event(r#"{"signal":9}"#).unwrap().unwrap();
         match event {
-            super::RunEvent::Exited { code } => assert_eq!(code, 128 + 9),
+            super::RunEvent::Exited { code, timed_out } => {
+                assert_eq!(code, 128 + 9);
+                assert!(!timed_out);
+            }
+            _ => panic!("expected Exited"),
+        }
+    }
+
+    #[test]
+    fn parse_run_event_reports_timeout_reason() {
+        let event = parse_run_event(r#"{"signal":9,"reason":"timed_out"}"#)
+            .unwrap()
+            .unwrap();
+        match event {
+            super::RunEvent::Exited { code, timed_out } => {
+                assert_eq!(code, 128 + 9);
+                assert!(timed_out);
+            }
             _ => panic!("expected Exited"),
         }
     }
@@ -1236,6 +1269,38 @@ mod tests {
 
         assert_eq!(command.mountpoint, "/code");
         assert_eq!(command.args[5], "--foreground");
+    }
+
+    #[test]
+    fn direct_mount_skips_the_context_option() {
+        let command = rewrite_direct_mount(
+            "tl",
+            &[
+                "--context".to_string(),
+                "staging".to_string(),
+                "fs".to_string(),
+                "mount".to_string(),
+                "drive".to_string(),
+                "/code".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(command.mountpoint, "/code");
+        assert_eq!(command.args[4], "--foreground");
+
+        let command = rewrite_direct_mount(
+            "tl",
+            &[
+                "--context=staging".to_string(),
+                "git".to_string(),
+                "mount".to_string(),
+                "repo".to_string(),
+                "/src".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(command.mountpoint, "/src");
+        assert_eq!(command.args[3], "--foreground");
     }
 
     #[test]

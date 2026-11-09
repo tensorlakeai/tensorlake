@@ -12,11 +12,40 @@ export enum SandboxStatus {
   FAILED = "failed",
 }
 
+/**
+ * Why a pending sandbox is waiting (`pendingReason`). The wire value is a
+ * snake_case string; unknown future reasons arrive as plain strings.
+ */
+export enum SandboxPendingReason {
+  SCHEDULING = "scheduling",
+  WAITING_FOR_CONTAINER = "waiting_for_container",
+  NO_EXECUTORS_AVAILABLE = "no_executors_available",
+  NO_RESOURCES_AVAILABLE = "no_resources_available",
+  POOL_AT_CAPACITY = "pool_at_capacity",
+  MAX_CAPACITY_REACHED = "max_capacity_reached",
+  NO_EXECUTOR_FOR_SNAPSHOT_LOCATION = "no_executor_for_snapshot_location",
+  /** The autoscaler reported that no fleet can ever place this shape. */
+  UNPLACEABLE = "unplaceable",
+}
+
+/** `terminationReason` when a `maxPendingSecs` bound expired, or the shape is unplaceable. */
+export const TERMINATION_REASON_NO_CAPACITY = "no_capacity";
+/** `terminationReason` when a pending sandbox was deleted before it ran. */
+export const TERMINATION_REASON_CANCELLED = "cancelled";
+
+/** Whether a sandbox status is one a readiness wait keeps polling through. */
+export function isSandboxPending(status: SandboxStatus | string): boolean {
+  return String(status) === SandboxStatus.PENDING;
+}
+
 export enum SnapshotStatus {
   IN_PROGRESS = "in_progress",
   LOCAL_READY = "local_ready",
   COMPLETED = "completed",
   FAILED = "failed",
+  DELETING = "deleting",
+  REPLICATING = "replicating",
+  UNKNOWN = "unknown",
 }
 
 /**
@@ -27,7 +56,7 @@ export enum SnapshotStatus {
  * - `"filesystem"`: Capture filesystem state only. Sandboxes restored from
  *   this snapshot cold-boot from the snapshot tarball instead of warm-
  *   restoring VM state. Use this for sandbox image builds so that the
- *   restored sandbox bypasses Firecracker's overlay-path constraints.
+ *   restored sandbox bypasses the overlay-path constraints of non-CAS sandboxes.
  */
 export type SnapshotType = "memory" | "filesystem";
 
@@ -71,6 +100,8 @@ export interface ContainerResourcesInfo {
   cpus: number;
   memoryMb: number;
   diskMb: number;
+  /** Reported GPU allocation. Include it in a pool update to retain the allocation. */
+  gpuConfigs?: GPUResources[];
 }
 
 /** GPU models supported by the sandbox scheduler. */
@@ -165,17 +196,19 @@ export interface ClaimSandboxOptions {
 // --- Sandbox lifecycle ---
 
 export interface CreateSandboxOptions {
+  /** Allow proxy traffic to wake a suspended sandbox (default true). False requires a named sandbox. */
+  autoResume?: boolean;
   /** Optional sandbox image name. GPU sandboxes require a CAS image; when omitted with a GPU request, Tensorlake uses the server's configured GPU default. */
   image?: string;
   /** CPU count. Defaults to 1 for fresh creates; snapshot restores inherit it when omitted. */
   cpus?: number;
-  /** Memory in MB. Defaults to 1024 for fresh creates; snapshot restores inherit it when omitted. */
+  /** Memory in MiB. Defaults to 1024 for fresh creates; snapshot restores inherit it when omitted. */
   memoryMb?: number;
-  /** Root disk size in megabytes. When omitted, the server uses its default disk size. */
+  /** Root disk size in MiB. When omitted, the server uses its default disk size. */
   diskMb?: number;
   /** Number of GPUs to allocate. Defaults to A10 unless gpuModel is set. GPU sandboxes require a CAS image. */
   gpus?: number;
-  /** GPU model to allocate. The string arm preserves compatibility with existing callers; values are validated at runtime. */
+  /** GPU model to allocate. Defaults to one GPU when gpus is omitted. The string arm preserves compatibility with existing callers; values are validated at runtime. */
   gpuModel?: GpuModel | (string & {});
   /** Typed GPU model and count request. Cannot be combined with gpus or gpuModel. */
   gpu?: GpuRequest;
@@ -185,13 +218,74 @@ export interface CreateSandboxOptions {
   allowOut?: string[];
   denyOut?: string[];
   snapshotId?: string;
+  /** Whether exposed user ports are reachable without Tensorlake auth. Defaults to false for fresh creates; snapshot restores inherit it when omitted. */
+  allowUnauthenticatedAccess?: boolean;
+  /** User ports routable through the sandbox proxy. Port 9501 is reserved. Snapshot restores inherit ports when omitted; [] clears them. Does not enable unauthenticated access. */
+  exposedPorts?: number[];
   /** Optional name for the sandbox. Named sandboxes support suspend/resume. When absent the sandbox is ephemeral. */
   name?: string;
   /** File systems to mount on fresh creation or warm-pool claim, each at its own absolute, unique guest mount path. */
   fileSystems?: FileSystemMount[];
+  /**
+   * `false` returns a `PendingSandbox` handle as soon as the sandbox is
+   * durable, without waiting for it to run: `pending.ready()` waits,
+   * `pending.status()` looks, and `Sandbox.connect(pending.sandboxId)`
+   * collects it from any other process. `true` / unset waits as before.
+   */
+  wait?: boolean;
+  /**
+   * Longest the sandbox may wait for capacity before the server fails it with
+   * reason `no_capacity`. `0` fails at once when it cannot be placed; unset
+   * (the default) waits indefinitely. Applies to capacity waits only, not to
+   * image pull or boot. A bound shorter than the fleet's boot time (up to 20
+   * minutes on metal hosts) expires the very demand that made the autoscaler
+   * launch a host; 30 minutes or more is recommended for capacity waits.
+   */
+  maxPendingSecs?: number;
 }
 
-export interface UpdateSandboxOptions {
+/**
+ * Bounded generation wait. Timeout never cancels a resize. Times are seconds.
+ * A zero timeout checks once without polling again.
+ */
+export interface ResourceResizeWaitOptions {
+  timeout?: number;
+  pollInterval?: number;
+}
+
+export enum ResizeStatus {
+  PENDING = "pending",
+  SUCCEEDED = "succeeded",
+  FAILED = "failed",
+}
+
+export enum ResizeErrorReason {
+  FAILED = "failed",
+  TIMEOUT = "timeout",
+  SUPERSEDED = "superseded",
+  INTERRUPTED = "interrupted",
+  INCOMPATIBLE_RESPONSE = "incompatible_response",
+}
+
+export interface SandboxResourceResizeInfo {
+  generation: number;
+  requested: ContainerResourcesInfo;
+  status: ResizeStatus | (string & {});
+  errorMessage?: string | null;
+}
+
+/** Wait options apply only to resource updates and are ignored for other properties. */
+export interface UpdateSandboxOptions extends ResourceResizeWaitOptions {
+  /** Change wake-on-traffic policy without waking or suspending the sandbox. Omit to keep it unchanged; false requires a named sandbox. Cannot be combined with resource resizing. */
+  autoResume?: boolean;
+  /** Whole live vCPU target; omitted retains the current allocation. */
+  cpus?: number;
+  /** Memory target in MiB, with the same units as create; never rounded by the SDK. */
+  memoryMb?: number;
+  /** Root disk target in MiB; can only grow. */
+  diskMb?: number;
+  /** Wait for resize completion (default true). False returns admission. */
+  wait?: boolean;
   /** New name for the sandbox. Naming an ephemeral sandbox enables suspend/resume. */
   name?: string;
   /** Whether exposed user ports should be reachable without TensorLake auth. */
@@ -206,6 +300,14 @@ export interface UpdateSandboxOptions {
   network?: NetworkConfig | null;
 }
 
+/**
+ * Response from a blocking create or a pool claim.
+ *
+ * The server waits for readiness for at most the request timeout and can
+ * already report `running`; a `pending` answer carries a `pendingReason`.
+ * Use `connect(sandboxId)` to wait for a pending sandbox, or
+ * `create({ wait: false })` for a `PendingSandbox` handle.
+ */
 export interface CreateSandboxResponse {
   sandboxId: string;
   status: SandboxStatus;
@@ -216,6 +318,40 @@ export interface CreateSandboxResponse {
   name?: string | null;
   terminationReason?: string;
   errorDetails?: unknown;
+  pendingReason?: string;
+}
+
+/**
+ * The acknowledgement of a `create({ wait: false })`: the wire record of a
+ * sandbox that is durable and starts whenever capacity allows. The
+ * `PendingSandbox` class in `pending-sandbox.ts` wraps it with `ready()` /
+ * `status()`. A server that predates `wait: false` answers the blocking
+ * create's shape instead, so `state` may already be `running`.
+ */
+export interface PendingSandboxRecord {
+  sandboxId: string;
+  name?: string;
+  state: SandboxStatus;
+  pendingReason?: string;
+  routingHint?: string;
+  ingressEndpoint?: string;
+  sandboxUrl?: string;
+  reason?: string;
+  terminationReason?: string;
+  errorDetails?: unknown;
+}
+
+export interface ReadyOptions {
+  /** Seconds to wait; defaults to the client requestTimeout. `0` observes the current state once. */
+  timeout?: number;
+  /** Seconds between `GET /sandboxes/{id}` polls. Default: 2. */
+  pollInterval?: number;
+  /**
+   * Delete the sandbox when `timeout` runs out while it is still pending,
+   * then throw `SandboxError` (the pre-ADR-0086 behaviour). Default false:
+   * throw `SandboxPending` and leave the sandbox queued.
+   */
+  cancelOnTimeout?: boolean;
 }
 
 export interface CopySandboxOptions {
@@ -244,6 +380,15 @@ export interface CopySandboxResponse {
 }
 
 export interface SandboxInfo {
+  /** Whether proxy traffic may wake this sandbox; defaults to true on older servers. */
+  autoResume: boolean;
+  /**
+   * The runtime the server chose for this sandbox: `firecracker`,
+   * `cloud-hypervisor` or `gvisor`. Informational only; it is never sent and
+   * is `firecracker` when the server recorded none.
+   */
+  runtime?: string;
+  resourceResize?: SandboxResourceResizeInfo | null;
   sandboxId: string;
   namespace: string;
   status: SandboxStatus;
@@ -258,6 +403,8 @@ export interface SandboxInfo {
   outcome?: string;
   terminationReason?: string;
   errorDetails?: unknown;
+  /** Why a pending sandbox is waiting, in snake_case. */
+  pendingReason?: string;
   createdAt?: Date;
   terminatedAt?: Date;
   name?: string;
@@ -302,6 +449,8 @@ export interface ListArchivedSandboxesResponse {
 export interface CreateSnapshotResponse {
   snapshotId: string;
   status: SnapshotStatus;
+  /** Original response, populated when decoded by the SDK. */
+  raw?: Record<string, unknown>;
 }
 
 export interface SnapshotInfo {
@@ -310,6 +459,8 @@ export interface SnapshotInfo {
   sandboxId: string;
   baseImage: string;
   status: SnapshotStatus;
+  /** Original response, populated when decoded by the SDK. */
+  raw?: Record<string, unknown>;
   snapshotType?: SnapshotType;
   error?: string;
   snapshotUri?: string;
@@ -391,8 +542,14 @@ export interface CreatePoolOptions {
   image: string;
   cpus?: number;
   memoryMb?: number;
-  /** Root disk size in megabytes. Omit to use the registered image's size. */
+  /** Root disk size in MiB. Omit to use the registered image's size. */
   diskMb?: number;
+  /** GPUs per container. Defaults to A10 unless gpuModel is set. GPU CAS pools require a CAS image. */
+  gpus?: number;
+  /** GPU model to allocate for each container. Defaults to one GPU when gpus is omitted. Validated at runtime. */
+  gpuModel?: GpuModel | (string & {});
+  /** Typed GPU allocation. Cannot be combined with gpus or gpuModel. */
+  gpu?: GpuRequest;
   timeoutSecs?: number;
   entrypoint?: string[];
   maxContainers?: number;
@@ -412,8 +569,14 @@ export interface UpdatePoolOptions {
   image: string;
   cpus?: number;
   memoryMb?: number;
-  /** Root disk size in megabytes. Omit to use the registered image's size. */
+  /** Root disk size in MiB. Omit to use the registered image's size. */
   diskMb?: number;
+  /** GPUs per container. Include on each update to keep a GPU CAS pool; omission configures a CPU-only CAS pool. Defaults to A10 unless gpuModel is set. */
+  gpus?: number;
+  /** GPU model to allocate for each container. Defaults to one GPU when gpus is omitted. Validated at runtime. */
+  gpuModel?: GpuModel | (string & {});
+  /** Typed GPU allocation. Cannot be combined with gpus or gpuModel. */
+  gpu?: GpuRequest;
   timeoutSecs?: number;
   entrypoint?: string[];
   maxContainers?: number;
@@ -578,10 +741,30 @@ export interface RunOptions {
   user?: ProcessUser;
 }
 
+/** Why a command run with `Sandbox.run()` ended. */
+export enum CommandExitReason {
+  /** The process exited on its own; `exitCode` is its exit status. */
+  EXITED = "exited",
+  /** The process was killed by a signal; `exitCode` is `-signal`. */
+  SIGNALED = "signaled",
+  /** The kernel OOM killer terminated the process (`exitCode` is `-9`). */
+  OOM_KILLED = "oom_killed",
+  /** The run's `timeout` expired and the sandbox killed the process (`exitCode` is `-9`). */
+  TIMED_OUT = "timed_out",
+}
+
 export interface CommandResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  /**
+   * Why the command ended. `Sandbox.run()` always sets it; sandboxes that
+   * predate timeout reporting never report `TIMED_OUT`, so a timed-out run on
+   * them shows as `SIGNALED`.
+   */
+  reason?: CommandExitReason;
+  /** True when the run's `timeout` expired and the process was killed. */
+  timedOut?: boolean;
 }
 
 // --- File operations ---
@@ -637,9 +820,12 @@ export interface SandboxClientOptions {
   namespace?: string;
   maxRetries?: number;
   retryBackoffMs?: number;
-  /** Total HTTP request timeout in seconds. Default: 300. */
+  /**
+   * HTTP request timeout in seconds. For a streamed response it bounds the
+   * wait for the stream to start and each wait for more data. Default: 300.
+   */
   requestTimeout?: number;
-  /** @deprecated Use requestTimeout. Total HTTP request timeout in milliseconds. */
+  /** @deprecated Use requestTimeout. HTTP request timeout in milliseconds. */
   timeoutMs?: number;
 }
 
@@ -660,9 +846,14 @@ export interface SandboxOptions {
   resolveProxyInfo?: (
     identifier: string,
   ) => Promise<SandboxInfo & { readonly traceId: string }>;
-  /** Optional total HTTP request timeout in seconds for sandbox proxy operations. Omit for no total proxy timeout. */
+  /**
+   * Optional HTTP request timeout in seconds for sandbox proxy operations. For
+   * streamed responses, such as `run()` and output follows, it bounds the wait
+   * for the stream to start and each wait for more data. Omit for no proxy
+   * timeout.
+   */
   requestTimeout?: number;
-  /** @deprecated Use requestTimeout. Optional total HTTP request timeout in milliseconds for sandbox proxy operations. */
+  /** @deprecated Use requestTimeout. Optional HTTP request timeout in milliseconds for sandbox proxy operations. */
   timeoutMs?: number;
   /**
    * @internal Shared Rust-backed lifecycle client. When provided, the proxy
@@ -679,6 +870,17 @@ export interface CreateAndConnectOptions extends CreateSandboxOptions {
   requestTimeout?: number;
   /** @deprecated Use requestTimeout. */
   startupTimeout?: number;
+  /**
+   * Delete the sandbox when `requestTimeout` runs out while it is still
+   * pending, then throw `SandboxError` (the pre-ADR-0086 behaviour). Default
+   * false: throw `SandboxPending` and leave the sandbox queued.
+   */
+  cancelOnTimeout?: boolean;
+  /**
+   * Seconds between readiness polls once the server's own wait has run out.
+   * Default: 2.
+   */
+  pollInterval?: number;
 }
 
 /**

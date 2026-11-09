@@ -1,7 +1,7 @@
 use reqwest::header::{HeaderMap, HeaderValue};
 use tensorlake::{Client, ClientBuilder};
 
-use crate::config::resolver::ResolvedConfig;
+use crate::config::resolver::{ContextSource, ResolvedConfig};
 use crate::error::{CliError, Result};
 use crate::http;
 
@@ -19,7 +19,20 @@ pub struct CliContext {
     /// W3C trace ID for this CLI invocation (32 lowercase hex chars),
     /// injected as the `traceparent` header on every request.
     pub trace_id: String,
+    /// The context whose token and scope are in use, if any.
+    pub context_name: Option<String>,
+    pub context_source: Option<ContextSource>,
     introspect_cache: Option<IntrospectResult>,
+    docker_config: Option<DockerConfigSnapshot>,
+}
+
+#[derive(Clone)]
+struct DockerConfigSnapshot(String);
+
+impl std::fmt::Debug for DockerConfigSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DockerConfigSnapshot([redacted])")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -41,8 +54,21 @@ impl CliContext {
             project_id: config.project_id,
             debug: config.debug,
             trace_id: hex::encode(rand::random::<[u8; 16]>()),
+            context_name: config.context_name,
+            context_source: config.context_source,
             introspect_cache: None,
+            docker_config: None,
         }
+    }
+
+    pub fn set_docker_config_json(&mut self, contents: String) {
+        self.docker_config = Some(DockerConfigSnapshot(contents));
+    }
+
+    pub fn docker_config_json(&self) -> Option<String> {
+        self.docker_config
+            .as_ref()
+            .map(|snapshot| snapshot.0.clone())
     }
 
     /// Build an authenticated reqwest client with proper headers.

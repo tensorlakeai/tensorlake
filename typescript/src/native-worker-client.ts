@@ -32,7 +32,7 @@ export class NativeWorkerClient {
   constructor(
     private readonly workerPath: () => string | URL = () =>
       createRequire(import.meta.url).resolve(
-        "tensorlake/internal/native-worker",
+        "@tensorlakeai/tensorlake/internal/native-worker",
       ),
   ) {}
 
@@ -227,6 +227,16 @@ export function createWorkerBinding(
     NativeRepositoryClient: class {
       constructor(...args: unknown[]) {
         return runtime.handle("NativeRepositoryClient", args);
+      }
+    },
+    NativeUsageClient: class {
+      constructor(...args: unknown[]) {
+        return runtime.handle("NativeUsageClient", args);
+      }
+    },
+    NativeTcpTunnel: class {
+      constructor() {
+        return runtime.handle("NativeTcpTunnel", []);
       }
     },
     validateManagedName: (name: string) =>

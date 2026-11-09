@@ -1,24 +1,93 @@
 pub mod desktop;
 pub mod models;
+pub mod resize;
+pub mod tunnel;
 
-use eventsource_stream::Eventsource;
 use futures::{StreamExt, TryStreamExt};
 use reqwest::Method;
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT, CONTENT_LENGTH};
+use reqwest::header::{ACCEPT, CONTENT_LENGTH, HeaderValue};
 use serde_json::Value;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio_util::io::ReaderStream;
 
 use crate::{
     client::{
-        Client, Traced, build_bytes_post_request_from_builder,
+        Client, REQUEST_TIMEOUT_GRACE_HEADER, Traced, build_bytes_post_request_from_builder,
         build_empty_post_request_from_builder,
     },
-    error::SdkError,
+    error::{SdkError, TransportFailure},
+    retry::{RetryDecision, RetryPolicy, RetryState, is_transient},
+    sse::event_stream,
 };
 pub use desktop::SandboxDesktopClient;
+
+/// Default interval between `GET /sandboxes/{id}` polls while waiting for a
+/// sandbox to run (ADR 0086).
+pub const DEFAULT_WAIT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Terminal reason a pending sandbox is given when its `max_pending_secs`
+/// bound expires.
+pub const TERMINATION_REASON_NO_CAPACITY: &str = "no_capacity";
+
+/// Terminal reason of a pending sandbox that was deleted before it ran.
+pub const TERMINATION_REASON_CANCELLED: &str = "cancelled";
+
+/// Transient failures (502/503/504, a cut connection, a timed-out poll)
+/// tolerated per wait loop between two successful observations. Each
+/// observation resets the count, so a wait that spans a control-plane
+/// rollout keeps going. A pending sandbox is not routable yet, so the
+/// lifecycle gateway can answer a transient proxy error until it starts.
+const WAIT_TRANSIENT_RETRIES: usize = 10;
+
+/// Most of the request timeout a server-side wait
+/// ([`SandboxesClient::create_and_wait`], [`SandboxesClient::suspend_and_wait`],
+/// [`SandboxesClient::resume_and_wait`]) leaves for the server's answer, so
+/// it reaches the client before the client's own deadline. A quarter of
+/// shorter timeouts is used instead.
+const WAIT_RESPONSE_GRACE: Duration = Duration::from_secs(5);
+
+/// Longest wait the Sandbox Engine holds a suspend or resume request open.
+const LIFECYCLE_WAIT_CAP: Duration = Duration::from_secs(30);
+/// Most pages a listing follows. Each page after the first asks for
+/// `LIST_PAGE_LIMIT` items, so this bounds a listing at about 100,000.
+const MAX_LIST_PAGES: usize = 1000;
+/// Items each page after the first asks for: the Sandbox Engine's maximum.
+const LIST_PAGE_LIMIT: &str = "100";
+
+/// A listing the server may answer in pages: its items, and where the next
+/// page starts.
+trait ListingPage: serde::de::DeserializeOwned {
+    type Item;
+    fn into_page(self) -> (Vec<Self::Item>, Option<String>);
+}
+
+impl ListingPage for ListSandboxesResponse {
+    type Item = SandboxInfo;
+    fn into_page(self) -> (Vec<SandboxInfo>, Option<String>) {
+        (self.sandboxes, self.cursor)
+    }
+}
+
+impl ListingPage for ListSnapshotsResponse {
+    type Item = SnapshotInfo;
+    fn into_page(self) -> (Vec<SnapshotInfo>, Option<String>) {
+        (self.snapshots, self.cursor)
+    }
+}
+
+/// Whether a sandbox `status` is one a readiness wait keeps polling through.
+pub fn is_sandbox_pending(status: &str) -> bool {
+    status == "pending"
+}
+
+/// Smallest HTTP timeout given to the first readiness poll of a wait, so a
+/// wait with almost no budget can still observe the state once. Later polls
+/// are capped at the remaining budget exactly: when it runs out the last
+/// observation is returned instead of waiting for a slow answer.
+pub const WAIT_POLL_MIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
 use models::{
     ArchivedSandboxInfo, ArchivedSandboxesPaginationDirection, ClaimSandboxRequest,
@@ -27,10 +96,10 @@ use models::{
     DetachFileSystemRequest, FileSystemMount, GetSandboxLogsRequest, HealthResponse,
     ListArchivedSandboxesParams, ListArchivedSandboxesResponse, ListDirectoryResponse,
     ListProcessesResponse, ListSandboxPoolsResponse, ListSandboxesResponse, ListSnapshotsResponse,
-    NetworkPolicyUpdate, OutputEvent, OutputResponse, ProcessInfo, RunProcessEvent, SandboxInfo,
-    SandboxLogsResponse, SandboxPoolInfo, SandboxPoolRequest, SandboxProcessLogFiltersResponse,
-    SendSignalResponse, SignBlobRequest, SnapshotInfo, SnapshotType, UpdateSandboxPoolRequest,
-    UpdateSandboxRequest,
+    NetworkPolicyUpdate, OutputEvent, OutputResponse, ProcessInfo, RunProcessEvent,
+    SandboxAccepted, SandboxInfo, SandboxLogsResponse, SandboxPoolInfo, SandboxPoolRequest,
+    SandboxProcessLogFiltersResponse, SendSignalResponse, SignBlobRequest, SnapshotInfo,
+    SnapshotType, UpdateSandboxPoolRequest, UpdateSandboxRequest,
 };
 
 pub const DEFAULT_SANDBOX_PROXY_URL: &str = "https://sandbox.tensorlake.ai";
@@ -378,6 +447,10 @@ impl SandboxesClient {
         format!("/v1/namespaces/{}/{}", self.namespace, endpoint)
     }
 
+    /// Blocking create: the server waits for readiness for at most the
+    /// client's request timeout and answers `status: timeout` (HTTP 504)
+    /// when it runs out, leaving the sandbox pending. A startup failure is an
+    /// HTTP 422 error; [`Self::create_and_wait`] returns it as a record.
     pub async fn create(
         &self,
         request: &CreateSandboxRequest,
@@ -391,6 +464,156 @@ impl SandboxesClient {
         self.client
             .execute_json_allow_status(req, &[StatusCode::GATEWAY_TIMEOUT])
             .await
+    }
+
+    /// Blocking create for create-and-connect. The server waits on its own
+    /// state changes and answers as soon as the sandbox runs (`running`),
+    /// fails before running (`failed`, HTTP 422) or the wait runs out
+    /// (`timeout`, HTTP 504, the sandbox stays queued). Every answer is a
+    /// record carrying the sandbox id. The grace header makes the server
+    /// answer before this client's own request timeout.
+    pub async fn create_and_wait(
+        &self,
+        request: &CreateSandboxRequest,
+    ) -> Result<Traced<CreateSandboxResponse>, SdkError> {
+        validate_mount_snapshot_pins(&request.file_systems)?;
+        validate_mount_owners(&request.file_systems)?;
+        let uri = self.endpoint("sandboxes");
+        let mut req = self
+            .client
+            .build_post_json_request(Method::POST, &uri, request)?;
+        if let Some(timeout) = self.client.request_timeout() {
+            let grace = WAIT_RESPONSE_GRACE.min(timeout / 4);
+            req.headers_mut().insert(
+                REQUEST_TIMEOUT_GRACE_HEADER,
+                HeaderValue::from(grace.as_millis() as u64),
+            );
+        }
+        self.client
+            .execute_json_allow_status(
+                req,
+                &[
+                    StatusCode::GATEWAY_TIMEOUT,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ],
+            )
+            .await
+    }
+
+    /// Wait-free create (ADR 0086): sends `request` with `wait: false` and
+    /// returns the acknowledgement (HTTP 202) as soon as the sandbox is
+    /// durable. The sandbox starts whenever capacity allows; wait for it with
+    /// [`Self::wait_until_settled`] or poll [`Self::get`] / [`Self::list`].
+    ///
+    /// The call is not idempotent: a retry that the server did receive
+    /// creates a second sandbox. Callers that must not duplicate give the
+    /// sandbox a `name` (unique per namespace; a repeat is a 409) and resolve
+    /// it with get-or-create, and wrap this only in
+    /// [`crate::retry::RetryPolicy::non_idempotent`].
+    pub async fn create_no_wait(
+        &self,
+        request: &CreateSandboxRequest,
+    ) -> Result<Traced<SandboxAccepted>, SdkError> {
+        validate_mount_snapshot_pins(&request.file_systems)?;
+        validate_mount_owners(&request.file_systems)?;
+        let request = CreateSandboxRequest {
+            wait: Some(false),
+            ..request.clone()
+        };
+        let uri = self.endpoint("sandboxes");
+        let req = self
+            .client
+            .build_post_json_request(Method::POST, &uri, &request)?;
+        // A server that predates `wait: false` blocks and may answer its
+        // legacy `status: timeout` 504; the sandbox is pending either way.
+        self.client
+            .execute_json_allow_status(req, &[StatusCode::GATEWAY_TIMEOUT])
+            .await
+    }
+
+    /// Poll [`Self::get`] every `poll_interval` until the sandbox leaves
+    /// `pending` or `timeout` elapses, and return the last observation.
+    ///
+    /// Never deletes the sandbox and never treats a timeout as an error: a
+    /// `pending` status in the result means the caller's budget ran out
+    /// while the sandbox kept its place in the queue, and it is the caller's
+    /// decision to keep waiting, cancel, or raise. Any other status
+    /// (`running`, `suspended`, `terminated`, ...) ends the wait. A zero
+    /// `timeout` observes the state once without sleeping. Transient
+    /// failures (502/503/504, a cut connection, a timed-out poll) are
+    /// retried up to [`WAIT_TRANSIENT_RETRIES`] times between observations;
+    /// a missing sandbox surfaces as the poll's 404.
+    ///
+    /// The budget is honoured closely: it is checked before every poll and
+    /// every sleep, no sleep runs past the deadline, each poll's HTTP timeout
+    /// is capped at the remaining budget (only the very first attempt gets
+    /// [`WAIT_POLL_MIN_REQUEST_TIMEOUT`], so the state can be observed once),
+    /// and once the budget is spent the last observation is returned without
+    /// another request. When nothing was observed before the budget ran out
+    /// (the first attempts all failed), the last error is returned instead.
+    pub async fn wait_until_settled(
+        &self,
+        sandbox_id: &str,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Result<Traced<SandboxInfo>, SdkError> {
+        let started = Instant::now();
+        let deadline = started + timeout;
+        let mut last: Option<Traced<SandboxInfo>> = None;
+        let mut last_error: Option<SdkError> = None;
+        let mut last_progress = started;
+        let mut retry = RetryState::new(RetryPolicy::idempotent(WAIT_TRANSIENT_RETRIES));
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if let Some(last) = last {
+                    return Ok(last);
+                }
+                if let Some(error) = last_error {
+                    return Err(error);
+                }
+            }
+            // Only the very first attempt is allowed the floor; after a
+            // failed attempt every retry is capped at what is left.
+            let per_poll = if last.is_none() && last_error.is_none() {
+                remaining.max(WAIT_POLL_MIN_REQUEST_TIMEOUT)
+            } else {
+                remaining
+            };
+            match self.get_within(sandbox_id, per_poll).await {
+                Ok(info) => {
+                    if !is_sandbox_pending(&info.status) {
+                        return Ok(info);
+                    }
+                    last = Some(info);
+                    last_progress = Instant::now();
+                    retry = RetryState::new(RetryPolicy::idempotent(WAIT_TRANSIENT_RETRIES));
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(last.expect("observed"));
+                    }
+                    tokio::time::sleep(poll_interval.min(remaining)).await;
+                }
+                Err(error) => {
+                    let cut_short = is_transient(&error)
+                        || error.transport_failure() == Some(TransportFailure::Timeout);
+                    match retry.decide_with_transient(&error, last_progress.elapsed(), cut_short) {
+                        RetryDecision::Retry(wait) => {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                return match last {
+                                    Some(last) => Ok(last),
+                                    None => Err(error),
+                                };
+                            }
+                            tokio::time::sleep(wait.min(remaining)).await;
+                            last_error = Some(error);
+                        }
+                        RetryDecision::Stop => return Err(error),
+                    }
+                }
+            }
+        }
     }
 
     pub async fn claim(&self, pool_id: &str) -> Result<Traced<CreateSandboxResponse>, SdkError> {
@@ -468,17 +691,74 @@ impl SandboxesClient {
     pub async fn get(&self, sandbox_id: &str) -> Result<Traced<SandboxInfo>, SdkError> {
         let uri = self.endpoint(&format!("sandboxes/{sandbox_id}"));
         let req = self.client.request(Method::GET, &uri).build()?;
-        self.client.execute_json(req).await
+        self.client.execute_read_json(req).await
     }
 
+    /// [`Self::get`] with the HTTP timeout set to `timeout` (never above the
+    /// client's own timeout), so a readiness poll cannot outlive the wait it
+    /// serves.
+    async fn get_within(
+        &self,
+        sandbox_id: &str,
+        timeout: Duration,
+    ) -> Result<Traced<SandboxInfo>, SdkError> {
+        let timeout = match self.client.request_timeout() {
+            Some(client_timeout) => timeout.min(client_timeout),
+            None => timeout,
+        };
+        let uri = self.endpoint(&format!("sandboxes/{sandbox_id}"));
+        let req = self
+            .client
+            .request(Method::GET, &uri)
+            .timeout(timeout)
+            .build()?;
+        self.client.execute_read_json_once(req).await
+    }
+
+    /// Every sandbox in the namespace, following the listing's cursor to its
+    /// end.
     pub async fn list(&self) -> Result<Traced<Vec<SandboxInfo>>, SdkError> {
         let uri = self.endpoint("sandboxes");
-        let req = self.client.request(Method::GET, &uri).build()?;
-        Ok(self
-            .client
-            .execute_json::<ListSandboxesResponse>(req)
-            .await?
-            .map(|r| r.sandboxes))
+        self.list_all::<ListSandboxesResponse>(&uri, MAX_LIST_PAGES)
+            .await
+    }
+
+    /// Every item of a listing, following its cursor until a page has none.
+    /// The first request carries no query, so a server that answers in one
+    /// response (the Indexify Server) gets exactly one request; later pages
+    /// ask for `LIST_PAGE_LIMIT` items. The trace id is the first page's.
+    async fn list_all<P: ListingPage>(
+        &self,
+        uri: &str,
+        max_pages: usize,
+    ) -> Result<Traced<Vec<P::Item>>, SdkError> {
+        let mut trace_id = None;
+        let mut items = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..max_pages {
+            let mut request = self.client.request(Method::GET, uri);
+            if let Some(cursor) = cursor.as_deref() {
+                request = request.query(&[("cursor", cursor), ("limit", LIST_PAGE_LIMIT)]);
+            }
+            let page = self.client.execute_read_json::<P>(request.build()?).await?;
+            trace_id.get_or_insert_with(|| page.trace_id.clone());
+            let (page_items, next) = page.into_inner().into_page();
+            items.extend(page_items);
+            match next.filter(|next| !next.is_empty()) {
+                // A cursor seen before would revisit pages it already returned.
+                Some(next) if seen.insert(next.clone()) => cursor = Some(next),
+                Some(next) => {
+                    return Err(SdkError::ClientError(format!(
+                        "listing {uri} returned cursor {next} a second time"
+                    )));
+                }
+                None => return Ok(Traced::new(trace_id.unwrap_or_default(), items)),
+            }
+        }
+        Err(SdkError::ClientError(format!(
+            "listing {uri} did not end within {max_pages} pages"
+        )))
     }
 
     /// List archived (terminated) sandboxes in the namespace. Archived sandboxes
@@ -507,7 +787,7 @@ impl SandboxesClient {
             request_builder = request_builder.query(&query);
         }
         let req = request_builder.build()?;
-        self.client.execute_json(req).await
+        self.client.execute_read_json(req).await
     }
 
     pub async fn get_archived(
@@ -516,7 +796,7 @@ impl SandboxesClient {
     ) -> Result<Traced<ArchivedSandboxInfo>, SdkError> {
         let uri = self.endpoint(&format!("archived-sandboxes/{sandbox_id}"));
         let req = self.client.request(Method::GET, &uri).build()?;
-        self.client.execute_json(req).await
+        self.client.execute_read_json(req).await
     }
 
     pub async fn get_logs(
@@ -558,16 +838,16 @@ impl SandboxesClient {
         self.log_client.execute_json(req).await
     }
 
+    /// Update sandbox settings, or perform a standalone live resource resize.
+    /// Resource updates wait up to 300 seconds for the admitted generation.
+    /// Use `update_with_options` to return admission or change the wait budget.
     pub async fn update(
         &self,
         sandbox_id: &str,
         request: &UpdateSandboxRequest,
     ) -> Result<Traced<SandboxInfo>, SdkError> {
-        let uri = self.endpoint(&format!("sandboxes/{sandbox_id}"));
-        let req = self
-            .client
-            .build_post_json_request(Method::PATCH, &uri, request)?;
-        self.client.execute_json(req).await
+        self.update_with_options(sandbox_id, request, resize::ResizeOptions::default())
+            .await
     }
 
     pub async fn delete(&self, sandbox_id: &str) -> Result<Traced<()>, SdkError> {
@@ -586,6 +866,62 @@ impl SandboxesClient {
         let uri = self.endpoint(&format!("sandboxes/{sandbox_id}/resume"));
         let req = self.client.build_empty_post_request(&uri)?;
         Ok(self.client.execute_traced(req).await?.map(|_| ()))
+    }
+
+    /// Suspend that waits on the server for up to `wait`. Returns `true` when
+    /// the server answers that the sandbox is suspended (HTTP 200) and
+    /// `false` when the wait ran out first (HTTP 202, the suspend continues).
+    /// A failed or superseded suspend is an HTTP 409 error. A server without
+    /// the wait answers 202 at once.
+    pub async fn suspend_and_wait(
+        &self,
+        sandbox_id: &str,
+        wait: Duration,
+    ) -> Result<Traced<bool>, SdkError> {
+        self.lifecycle_and_wait(sandbox_id, "suspend", wait).await
+    }
+
+    /// Resume that waits on the server for up to `wait`. Returns `true` when
+    /// the server answers that the sandbox is running (HTTP 200) and `false`
+    /// when the wait ran out first (HTTP 202, the resume continues). A failed
+    /// or superseded resume is an HTTP 409 error. A server without the wait
+    /// answers 202 at once.
+    pub async fn resume_and_wait(
+        &self,
+        sandbox_id: &str,
+        wait: Duration,
+    ) -> Result<Traced<bool>, SdkError> {
+        self.lifecycle_and_wait(sandbox_id, "resume", wait).await
+    }
+
+    async fn lifecycle_and_wait(
+        &self,
+        sandbox_id: &str,
+        action: &str,
+        wait: Duration,
+    ) -> Result<Traced<bool>, SdkError> {
+        let uri = self.endpoint(&format!("sandboxes/{sandbox_id}/{action}"));
+        let wait_ms = self.lifecycle_wait(wait).as_millis().to_string();
+        let req = build_empty_post_request_from_builder(
+            self.client
+                .request(Method::POST, &uri)
+                .query(&[("wait_ms", wait_ms)]),
+        )?;
+        Ok(self
+            .client
+            .execute_traced(req)
+            .await?
+            .map(|response| response.status() == StatusCode::OK))
+    }
+
+    /// The server-side wait for a lifecycle request: at most `wait`, the
+    /// server's own cap, and the request timeout less a response grace.
+    fn lifecycle_wait(&self, wait: Duration) -> Duration {
+        let wait = wait.min(LIFECYCLE_WAIT_CAP);
+        match self.client.request_timeout() {
+            Some(timeout) => wait.min(timeout.saturating_sub(WAIT_RESPONSE_GRACE.min(timeout / 4))),
+            None => wait,
+        }
     }
 
     /// Attach a registered file system to a running sandbox at `mount_path`.
@@ -672,17 +1008,26 @@ impl SandboxesClient {
     pub async fn get_snapshot(&self, snapshot_id: &str) -> Result<Traced<SnapshotInfo>, SdkError> {
         let uri = self.endpoint(&format!("snapshots/{snapshot_id}"));
         let req = self.client.request(Method::GET, &uri).build()?;
-        self.client.execute_json(req).await
+        self.client.execute_read_json(req).await
     }
 
+    /// Every snapshot in the namespace, following the listing's cursor to its
+    /// end.
     pub async fn list_snapshots(&self) -> Result<Traced<Vec<SnapshotInfo>>, SdkError> {
         let uri = self.endpoint("snapshots");
-        let req = self.client.request(Method::GET, &uri).build()?;
-        Ok(self
-            .client
-            .execute_json::<ListSnapshotsResponse>(req)
-            .await?
-            .map(|r| r.snapshots))
+        self.list_all::<ListSnapshotsResponse>(&uri, MAX_LIST_PAGES)
+            .await
+    }
+
+    /// Every snapshot taken from `sandbox_id` (an id or a name), from the
+    /// sandbox's own listing rather than the whole namespace's.
+    pub async fn list_sandbox_snapshots(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<Traced<Vec<SnapshotInfo>>, SdkError> {
+        let uri = self.endpoint(&format!("sandboxes/{sandbox_id}/snapshots"));
+        self.list_all::<ListSnapshotsResponse>(&uri, MAX_LIST_PAGES)
+            .await
     }
 
     pub async fn delete_snapshot(&self, snapshot_id: &str) -> Result<Traced<()>, SdkError> {
@@ -717,7 +1062,7 @@ impl SandboxesClient {
     pub async fn get_pool(&self, pool_id: &str) -> Result<Traced<SandboxPoolInfo>, SdkError> {
         let uri = self.endpoint(&format!("sandbox-pools/{pool_id}"));
         let req = self.client.request(Method::GET, &uri).build()?;
-        self.client.execute_json(req).await
+        self.client.execute_read_json(req).await
     }
 
     pub async fn list_pools(&self) -> Result<Traced<Vec<SandboxPoolInfo>>, SdkError> {
@@ -725,7 +1070,7 @@ impl SandboxesClient {
         let req = self.client.request(Method::GET, &uri).build()?;
         Ok(self
             .client
-            .execute_json::<ListSandboxPoolsResponse>(req)
+            .execute_read_json::<ListSandboxPoolsResponse>(req)
             .await?
             .map(|r| r.pools))
     }
@@ -856,7 +1201,7 @@ impl SandboxProxyClient {
         let req = self.request(Method::GET, "/api/v1/processes").build()?;
         Ok(self
             .client
-            .execute_json::<ListProcessesResponse>(req)
+            .execute_read_json::<ListProcessesResponse>(req)
             .await?
             .map(|r| r.processes))
     }
@@ -869,7 +1214,7 @@ impl SandboxProxyClient {
         let req = self
             .request(Method::GET, &format!("/api/v1/processes/{seg}"))
             .build()?;
-        self.client.execute_json(req).await
+        self.client.execute_read_json(req).await
     }
 
     pub async fn kill_process(
@@ -1121,7 +1466,7 @@ impl SandboxProxyClient {
             .header(ACCEPT, "text/event-stream")
             .json(payload)
             .build()?;
-        let response = self.client.execute_traced(req).await?;
+        let (response, idle_timeout) = self.client.execute_stream_traced(req).await?;
         let trace_id = response.trace_id.clone();
         let content_type = response
             .headers()
@@ -1134,11 +1479,8 @@ impl SandboxProxyClient {
                 "expected text/event-stream response from {path}, got content-type: {content_type}"
             )));
         }
-        let stream = response
-            .into_inner()
-            .bytes_stream()
-            .eventsource()
-            .filter_map(move |event| async move {
+        let stream =
+            event_stream(response.into_inner(), idle_timeout).filter_map(move |event| async move {
                 match event {
                     Ok(msg) => {
                         // The Exited variant has all-optional fields so it acts as a
@@ -1154,7 +1496,7 @@ impl SandboxProxyClient {
                             Err(_) => None,
                         }
                     }
-                    Err(error) => Some(Err(SdkError::EventSourceError(error.to_string()))),
+                    Err(error) => Some(Err(error)),
                 }
             });
         futures::pin_mut!(stream);
@@ -1176,7 +1518,7 @@ impl SandboxProxyClient {
             .request(Method::GET, path)
             .header(ACCEPT, "text/event-stream")
             .build()?;
-        let response = self.client.execute_traced(req).await?;
+        let (response, idle_timeout) = self.client.execute_stream_traced(req).await?;
         let trace_id = response.trace_id.clone();
         let content_type = response
             .headers()
@@ -1189,17 +1531,14 @@ impl SandboxProxyClient {
                 "expected text/event-stream response from {path}, got content-type: {content_type}"
             )));
         }
-        let stream = response
-            .into_inner()
-            .bytes_stream()
-            .eventsource()
-            .filter_map(move |event| async move {
+        let stream =
+            event_stream(response.into_inner(), idle_timeout).filter_map(move |event| async move {
                 match event {
                     Ok(msg) => match serde_json::from_str::<OutputEvent>(&msg.data) {
                         Ok(evt) => Some(Ok(evt)),
                         Err(_) => None, // skip heartbeats / non-output events
                     },
-                    Err(error) => Some(Err(SdkError::EventSourceError(error.to_string()))),
+                    Err(error) => Some(Err(error)),
                 }
             });
         futures::pin_mut!(stream);
@@ -1285,7 +1624,7 @@ impl SandboxProxyClient {
             .request(Method::GET, "/api/v1/files/list")
             .query(&[("path", path)])
             .build()?;
-        self.client.execute_json(req).await
+        self.client.execute_read_json(req).await
     }
 
     pub async fn create_pty_session(&self, payload: &Value) -> Result<Traced<Value>, SdkError> {
@@ -1305,12 +1644,12 @@ impl SandboxProxyClient {
 
     pub async fn health(&self) -> Result<Traced<HealthResponse>, SdkError> {
         let req = self.request(Method::GET, "/api/v1/health").build()?;
-        self.client.execute_json(req).await
+        self.client.execute_read_json(req).await
     }
 
     pub async fn info(&self) -> Result<Traced<DaemonInfo>, SdkError> {
         let req = self.request(Method::GET, "/api/v1/info").build()?;
-        self.client.execute_json(req).await
+        self.client.execute_read_json(req).await
     }
 
     /// Ask the sandbox proxy to mint a builder-compatible blob signing spec.
@@ -1523,5 +1862,60 @@ mod process_ref_tests {
                 "unexpected error for {bad:?}: {error}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::{ListSnapshotsResponse, SandboxesClient};
+    use crate::{ClientBuilder, error::SdkError};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Answer one GET per connection with each of `bodies` in turn.
+    async fn serve(listener: TcpListener, bodies: Vec<String>) {
+        for body in bodies {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut buf = [0_u8; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buf).await.expect("read request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+        }
+    }
+
+    #[tokio::test]
+    async fn listing_stops_at_its_page_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let bodies = (0..3)
+            .map(|page| format!(r#"{{"snapshots":[],"cursor":"page-{page}"}}"#))
+            .collect();
+        let server = tokio::spawn(serve(listener, bodies));
+        let client = ClientBuilder::new(&format!("http://{address}"))
+            .build()
+            .expect("client");
+        let sandboxes = SandboxesClient::new(client, "default", false);
+        let error = sandboxes
+            .list_all::<ListSnapshotsResponse>("/snapshots", 3)
+            .await
+            .expect_err("a listing past its cap must fail");
+        assert!(
+            matches!(&error, SdkError::ClientError(message) if message.contains("did not end within 3 pages")),
+            "{error:?}"
+        );
+        server.await.expect("server");
     }
 }

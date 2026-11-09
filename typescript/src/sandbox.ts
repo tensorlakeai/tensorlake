@@ -8,6 +8,7 @@ import {
   RemoteAPIError,
   SandboxError,
   SandboxNotFoundError,
+  SandboxPending,
 } from "./errors.js";
 import { type Traced } from "./traced.js";
 import {
@@ -19,6 +20,7 @@ import {
 } from "./native-sandbox.js";
 import {
   type CheckpointOptions,
+  CommandExitReason,
   type CommandResult,
   type ConnectOptions,
   type CopySandboxOptions,
@@ -52,9 +54,11 @@ import {
   StdinMode,
   type SuspendResumeOptions,
   type UpdateSandboxOptions,
+  type ResourceResizeWaitOptions,
   fromSnakeKeys,
   toSnakeKeys,
 } from "./models.js";
+import type { PendingSandbox } from "./pending-sandbox.js";
 import {
   type CreateTunnelOptions,
   TcpTunnel,
@@ -236,7 +240,7 @@ class SandboxProxyConnection {
     wsHeaders: Record<string, string>;
   } {
     // `baseUrl`/`wsHeaders` are still computed here for the WebSocket consumers
-    // (PTY, tunnel, desktop), which do not flow through the native HTTP client.
+    // (PTY, tunnel, desktop), including the Rust TCP relay's handshake.
     const { baseUrl, hostHeader, sandboxIdHeader } = resolveProxyTarget(
       proxyUrl,
       sandboxId,
@@ -635,24 +639,62 @@ export class Sandbox {
     this.lifecycleClient = client;
   }
 
+  /** @internal Used by PendingSandbox.ready for a non-owning handle. */
+  _setLifecycleClient(client: SandboxClient): void {
+    this.lifecycleClient = client;
+  }
+
   // --- Static factory methods ---
 
   /**
    * Create a new sandbox and return a connected, running handle.
    *
    * Covers both fresh sandbox creation and restore-from-snapshot (set
-   * `snapshotId`). Blocks until the sandbox is `Running`.
+   * `snapshotId`). With `wait` unset or `true` it blocks until the sandbox
+   * is `Running`: the server waits and answers as soon as it runs, with
+   * `requestTimeout` as the wait budget.
+   *
+   * With `wait: false` it returns a {@link PendingSandbox} at once:
+   * `pending.ready()` waits for it, `pending.status()` looks at it, and
+   * `Sandbox.connect({ sandboxId: pending.sandboxId })` collects it from any
+   * other process. This is the call for requesting many sandboxes ahead of
+   * capacity. `wait: false` cannot be combined with `poolId`.
+   *
+   * **When the wait runs out the sandbox is not deleted.** A
+   * `SandboxPending` is thrown carrying the sandbox id; the sandbox keeps
+   * its place in the queue and starts whenever capacity arrives. Collect it
+   * later with `Sandbox.connect` or delete it to give up. Pass
+   * `cancelOnTimeout: true` for the previous delete-then-throw behaviour,
+   * or `maxPendingSecs` to let the server fail it after a bound.
    *
    * When `name` is already claimed, the server rejects the create with
    * HTTP 409 (`RemoteAPIError`). To attach to the existing sandbox
    * instead, use {@link Sandbox.getOrCreate}.
    */
+  static async create<
+    O extends CreateAndConnectOptions & Partial<SandboxClientOptions> =
+      CreateAndConnectOptions & Partial<SandboxClientOptions>,
+  >(options?: O): Promise<O extends { wait: false } ? PendingSandbox : Sandbox>;
   static async create(
     options?: CreateAndConnectOptions & Partial<SandboxClientOptions>,
-  ): Promise<Sandbox> {
+  ): Promise<PendingSandbox | Sandbox> {
     // Dynamic import to break the circular dependency (client.ts imports Sandbox).
     const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
+    if (options?.wait === false) {
+      if (options.poolId != null) {
+        throw new SandboxError(
+          "wait: false cannot be combined with poolId: a pool claim is answered synchronously",
+        );
+      }
+      const requestTimeout =
+        options.requestTimeout ?? options.startupTimeout ?? undefined;
+      return client.requestPending(options, {
+        proxyUrl: options.proxyUrl,
+        requestTimeout,
+        ownsSandbox: true,
+      });
+    }
     return client.createAndConnect(options);
   }
 
@@ -911,8 +953,14 @@ export class Sandbox {
   }
 
   /**
-   * Update this sandbox's properties (name, exposed ports, proxy auth, and
-   * egress network policy).
+   * Update this sandbox's properties or resize its resources.
+   *
+   * Resource targets use create's cpus, memoryMb, and diskMb names. Resize
+   * waits by default; wait=false returns admission. Timeout does not cancel it.
+   * Which runtimes and dimensions support a live resize is decided by the
+   * server, whose policy error is thrown unchanged.
+   * Wait, timeout, and pollInterval are ignored on non-resource updates.
+   * A no-op returns current resources with absent or earlier resize metadata.
    *
    * Naming an ephemeral sandbox makes it non-ephemeral and enables
    * suspend/resume. For `network`, omit to keep the current policy, pass an
@@ -921,6 +969,18 @@ export class Sandbox {
   async update(options: UpdateSandboxOptions): Promise<Traced<SandboxInfo>> {
     const client = this.requireLifecycleClient("update");
     const info = await client.update(this.lifecycleIdentifier, options);
+    this._setLifecycleIdentifier(info.sandboxId);
+    this._setName(info.name ?? null);
+    return info;
+  }
+
+  /** Wait for this exact resize generation without submitting another update. */
+  async waitForResourceResize(
+    generation: number,
+    options: ResourceResizeWaitOptions = {},
+  ): Promise<Traced<SandboxInfo>> {
+    const client = this.requireLifecycleClient("waitForResourceResize");
+    const info = await client.waitForResourceResize(this.lifecycleIdentifier, generation, options);
     this._setLifecycleIdentifier(info.sandboxId);
     this._setName(info.name ?? null);
     return info;
@@ -997,6 +1057,7 @@ export class Sandbox {
     timeout: number,
   ): Promise<void> {
     const client = this.requireLifecycleClient("refresh proxy routing");
+    let last: SandboxInfo | undefined;
     while (Date.now() < deadline) {
       const info = await client.get(this.lifecycleIdentifier);
       if (
@@ -1009,12 +1070,22 @@ export class Sandbox {
       if (info.status === SandboxStatus.TERMINATED) {
         throw new SandboxError(
           `Sandbox ${this.lifecycleIdentifier} terminated while refreshing proxy routing`,
+          { reason: info.terminationReason, sandboxId: info.sandboxId },
         );
       }
+      last = info;
       await sleep(Math.min(pollInterval * 1000, Math.max(0, deadline - Date.now())));
+    }
+    if (last?.status === SandboxStatus.PENDING) {
+      // Still queued for capacity: it keeps its place, the caller decides.
+      throw new SandboxPending(last.sandboxId, {
+        pendingReason: last.pendingReason,
+        timeout,
+      });
     }
     throw new SandboxError(
       `Sandbox ${this.lifecycleIdentifier} did not provide refreshed proxy routing within ${timeout}s`,
+      { sandboxId: this.lifecycleIdentifier },
     );
   }
 
@@ -1101,9 +1172,7 @@ export class Sandbox {
    */
   async listSnapshots(): Promise<Traced<SnapshotInfo[]>> {
     const client = this.requireLifecycleClient("listSnapshots");
-    const all = await client.listSnapshots();
-    const filtered = all.filter((s) => s.sandboxId === this.lifecycleIdentifier);
-    return Object.assign(filtered, { traceId: all.traceId });
+    return client.listSandboxSnapshots(this.lifecycleIdentifier);
   }
 
   /** Close the proxy connection. The sandbox keeps running. */
@@ -1151,16 +1220,18 @@ export class Sandbox {
       () => proxy.runProcess(JSON.stringify(body)),
       { sandboxId: this.sandboxId },
     );
-    const { exitCode, stdout, stderr } = assembleCommandResult(events);
+    const { exitCode, stdout, stderr, reason } = assembleCommandResult(events);
     logSdkTiming("sandbox.run", "complete", opStart, {
       sandbox_id: this.sandboxId,
       server_trace_id: traceId,
       command: sdkTimingPayloadsEnabled() ? command : undefined,
       command_length: command.length,
       exit_code: exitCode,
+      exit_reason: reason,
     });
 
-    return Object.assign({ exitCode, stdout, stderr }, { traceId });
+    const timedOut = reason === CommandExitReason.TIMED_OUT;
+    return Object.assign({ exitCode, stdout, stderr, reason, timedOut }, { traceId });
   }
 
   // --- Process management ---
@@ -1459,16 +1530,13 @@ export class Sandbox {
     options?: PtyConnectionOptions,
   ): Promise<Pty> {
     await this.proxy.ensureResolved();
-    const wsUrl = new URL(this.ptyWsUrl(sessionId, token));
-    const authToken = wsUrl.searchParams.get("token") ?? token;
-
     const pty = new Pty({
       sessionId,
-      token: authToken,
-      wsUrl: wsUrl.toString(),
+      token,
+      wsUrl: this.ptyWsUrl(sessionId),
       wsHeaders: {
         ...this.wsHeaders,
-        "X-PTY-Token": authToken,
+        "X-PTY-Token": token,
       },
       killSession: async () => {
         const proxy = await this.proxy.client();
@@ -1571,7 +1639,12 @@ export class Sandbox {
     );
   }
 
-  ptyWsUrl(sessionId: string, token: string): string {
+  /**
+   * WebSocket URL for a PTY session. The token is not part of the URL, so it
+   * doesn't leak into proxy or CDN access logs. Send it in the `X-PTY-Token`
+   * header instead.
+   */
+  ptyWsUrl(sessionId: string): string {
     let wsBase: string;
     if (this.baseUrl.startsWith("https://")) {
       wsBase = "wss://" + this.baseUrl.slice(8);
@@ -1580,7 +1653,7 @@ export class Sandbox {
     } else {
       wsBase = this.baseUrl;
     }
-    return `${wsBase}/api/v1/pty/${sessionId}/ws?token=${token}`;
+    return `${wsBase}/api/v1/pty/${sessionId}/ws`;
   }
 
   // --- Health ---

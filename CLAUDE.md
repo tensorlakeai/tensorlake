@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-TensorLake SDK — a Python SDK for document ingestion (DocumentAI) and serverless agentic applications. Users define applications using decorator-based APIs and deploy them to TensorLake Cloud or run locally.
+TensorLake SDK — a Python SDK for serverless agentic applications. Users define applications using decorator-based APIs and deploy them to TensorLake Cloud or run locally.
 
 ## Common Commands
 
@@ -24,7 +24,6 @@ make test
 # Run a specific test suite
 cd tests && ./run_tests.sh --applications
 cd tests && ./run_tests.sh --function-executor
-cd tests && ./run_tests.sh --document-ai
 cd tests && ./run_tests.sh --cli
 
 # Run a single test file
@@ -40,7 +39,7 @@ For validations that must run inside the real Tensorlake builder image, use a th
 
 Key points:
 - Install from PyPI in a fresh venv: `python3 -m venv /tmp/tl-validate-venv && /tmp/tl-validate-venv/bin/python -m pip install -q --upgrade pip tensorlake`.
-- Read the token from `~/.config/tensorlake/credentials.toml`, but never print it. The published SDK reads `TENSORLAKE_API_KEY`; `TENSORLAKE_PAT` is not enough for sandbox creation.
+- Read the token of the current `tl` context, but never print it. `~/.config/tensorlake/contexts.toml` says whether it is in the OS keychain or in `credentials.toml`. The published SDK reads `TENSORLAKE_API_KEY`; `TENSORLAKE_PAT` is not enough for sandbox creation.
 - Read `organization` and `project` from `.tensorlake/config.toml` and pass them explicitly to `SandboxClient.for_cloud(...)`. Relying only on environment variables can produce missing scope headers.
 - Create the throwaway sandbox from `tensorlake/rootfs-builder`, run validation commands, and always delete it with `client.delete(sandbox_id)` in a `finally` block.
 - Commands run as `tl-user` by default. Builder-image checks that start `dockerd` must run as root, e.g. `sudo -n <script>`.
@@ -49,19 +48,23 @@ Minimal pattern:
 
 ```python
 import os
+import subprocess
+import tomllib
 from pathlib import Path
 from tensorlake.sandbox import SandboxClient
 
 
-def token_for(endpoint: str) -> str:
-    current = None
-    for raw in (Path.home() / ".config/tensorlake/credentials.toml").read_text().splitlines():
-        line = raw.strip()
-        if line.startswith("["):
-            current = line.strip("[]").strip().strip('"')
-        elif current == endpoint and line.startswith("token"):
-            return line.split("=", 1)[1].strip().strip('"')
-    raise RuntimeError(f"no token for {endpoint}")
+def token_for(context: str = "default") -> str:
+    config = Path.home() / ".config/tensorlake"
+    entry = tomllib.loads((config / "contexts.toml").read_text())["contexts"][context]
+    if entry.get("storage") == "keychain":
+        # macOS. The item belongs to `tl`, so the keychain asks once to allow this.
+        return subprocess.run(
+            ["security", "find-generic-password", "-s", "tensorlake", "-a", context, "-w"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+    credentials = tomllib.loads((config / "credentials.toml").read_text())
+    return credentials["contexts"][context]["token"]
 
 
 def local_config() -> dict[str, str]:
@@ -75,7 +78,7 @@ def local_config() -> dict[str, str]:
 
 
 endpoint = "https://api.tensorlake.ai"
-token = token_for(endpoint)
+token = token_for()
 cfg = local_config()
 os.environ["TENSORLAKE_API_KEY"] = token
 
@@ -110,8 +113,6 @@ finally:
 
 2. **Sandbox SDK** (`src/tensorlake/sandbox`) - Client for creating Sandboxes where users can run arbitrary code, copy files, install packages and etc.
 
-3. **DocumentAI SDK** (`src/tensorlake/documentai/`) — Client for document parsing, extraction, and classification.
-
 ### Applications: Decorator → Function → Runner
 
 Users decorate functions with `@application` and `@function` (defined in `interface/decorators.py`). Decorators create `Function` objects registered in a global registry (`registry.py`). Functions support `.map()` and `.reduce()` operations and return `Future`/`Awaitable` objects for async execution.
@@ -126,7 +127,7 @@ Two execution modes:
 
 ### CLI
 
-`src/tensorlake/cli/` — Click-based CLI (`tensorlake` command). Entry points: `tensorlake deploy`, `tensorlake parse`, `tensorlake login`, `tensorlake secrets`, etc.
+`src/tensorlake/cli/` — Click-based CLI (`tensorlake` command). Entry points: `tensorlake deploy`, `tensorlake login`, `tensorlake secrets`, etc.
 
 ### Vendored Dependencies
 

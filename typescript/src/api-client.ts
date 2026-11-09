@@ -1,5 +1,6 @@
 import { CloudClient } from "./cloud-client.js";
 import { FilesystemClient } from "./filesystem.js";
+import { deleteSandboxImageWithCredentials } from "./sandbox-image.js";
 import {
   RequestExecutionError,
   RequestFailedError,
@@ -54,15 +55,17 @@ export class APIClient {
   }
 
   async deleteSandboxImage(imageName: string): Promise<void> {
-    await this.cloudClient.deleteSandboxImage(imageName);
+    await deleteSandboxImageWithCredentials(this.filesystemOptions, imageName);
   }
 
   async createFileSystem(
     name: string,
     description?: string,
-    _options?: { organizationId?: string; projectId?: string },
+    options?: { organizationId?: string; projectId?: string; region?: string },
   ): Promise<FileSystem> {
-    const filesystem = await new FilesystemClient(this.filesystemOptions).create(name);
+    const filesystem = await new FilesystemClient(this.filesystemOptions).create(
+      name, { region: options?.region },
+    );
     return {
       id: filesystem.name,
       name: filesystem.name,

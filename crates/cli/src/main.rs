@@ -30,12 +30,13 @@ mod output;
 mod project;
 mod python_ast;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::num::NonZeroUsize;
 
 use auth::context::CliContext;
 use auth::guard::{ensure_auth, ensure_auth_and_project, ensure_auth_for_api_key_scoped_project};
-use config::resolver;
+use config::resolver::{self, UnknownContext};
 use error::CliError;
 
 #[derive(Parser)]
@@ -48,7 +49,12 @@ use error::CliError;
 Authentication:
   Use --api-key or TENSORLAKE_API_KEY for API key authentication
   Use --pat or TENSORLAKE_PAT for Personal Access Token authentication
-  Use 'tl login' to obtain a PAT interactively"
+  Use 'tl login' to obtain a PAT interactively
+
+Contexts:
+  Use 'tl context' (alias: 'tl profile') to switch between saved projects without logging in again
+  Use --context or TENSORLAKE_CONTEXT to run one command in another context
+  Tokens go to the OS keychain; set TENSORLAKE_TOKEN_STORAGE=file to keep them in a file"
 )]
 struct Cli {
     /// Show detailed error information and stack traces
@@ -64,11 +70,11 @@ struct Cli {
     cloud_url: Option<String>,
 
     /// The Tensorlake API key
-    #[arg(long, env = "TENSORLAKE_API_KEY")]
+    #[arg(long, env = "TENSORLAKE_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
 
     /// The Tensorlake Personal Access Token
-    #[arg(long = "pat", env = "TENSORLAKE_PAT")]
+    #[arg(long = "pat", env = "TENSORLAKE_PAT", hide_env_values = true)]
     personal_access_token: Option<String>,
 
     /// The namespace to use
@@ -82,6 +88,10 @@ struct Cli {
     /// The project ID to use
     #[arg(long, env = "TENSORLAKE_PROJECT_ID")]
     project: Option<String>,
+
+    /// The saved context (organization, project, and token) to use for this command
+    #[arg(long, env = "TENSORLAKE_CONTEXT")]
+    context: Option<String>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -99,7 +109,23 @@ enum Commands {
     Version,
 
     /// Login to TensorLake
-    Login,
+    Login {
+        /// Name of the context to save the login as (default: the context named by
+        /// --context or TENSORLAKE_CONTEXT, else "default")
+        #[arg(long)]
+        context: Option<String>,
+    },
+
+    /// Forget the token of the current context
+    Logout {
+        /// Forget the tokens of all saved contexts
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Manage contexts: one saved organization, project, and token each
+    #[command(subcommand, alias = "profile")]
+    Context(ContextCommands),
 
     /// Print authentication status
     #[command(alias = "info")]
@@ -178,21 +204,6 @@ enum Commands {
         build_envs: Vec<String>,
     },
 
-    /// Parse a document and print markdown
-    #[command(hide = true)]
-    Parse {
-        /// Local file path or HTTP/HTTPS URL
-        path_or_url: String,
-
-        /// Pages to parse, e.g. '1', '1-5', or '1,2,10'. Default: all pages.
-        #[arg(short, long)]
-        pages: Option<String>,
-
-        /// Ignore local cache and re-parse the document
-        #[arg(short = 'I', long)]
-        ignore_cache: bool,
-    },
-
     /// Manage Orchestrate applications
     #[command(subcommand, name = "app", alias = "apps", alias = "orchestrate")]
     App(AppCommands),
@@ -226,9 +237,87 @@ enum Commands {
     /// Manage sandboxes
     #[command(subcommand)]
     Sbx(SbxCommands),
+
+    /// Show the organization's sandbox usage and cost
+    Usage(UsageArgs),
+}
+
+#[derive(Args)]
+struct UsageArgs {
+    #[command(subcommand)]
+    command: Option<UsageCommands>,
+
+    /// Read the last 1d, 7d or 30d instead of the current billing period
+    #[arg(long, global = true, value_enum, conflicts_with_all = ["from", "to"])]
+    last: Option<commands::usage::Lookback>,
+
+    /// Range start: a date (00:00 UTC) or an RFC 3339 date-time. The range
+    /// must start in the current billing period or the last 30 days
+    #[arg(long, global = true)]
+    from: Option<String>,
+
+    /// Range end, like --from. Defaults to now
+    #[arg(long, global = true, requires = "from")]
+    to: Option<String>,
+
+    /// Output format
+    #[arg(short, long, global = true, default_value = "text", value_enum)]
+    output: OutputFormat,
+}
+
+#[derive(Subcommand)]
+enum UsageCommands {
+    /// List usage and attributed cost per sandbox
+    Sandboxes,
 }
 
 use std::path::PathBuf;
+
+#[derive(Subcommand)]
+enum ContextCommands {
+    /// List the saved contexts. The current one is marked with *
+    #[command(alias = "ls")]
+    List {
+        /// Output format
+        #[arg(short, long, default_value = "text", value_enum)]
+        output: OutputFormat,
+    },
+
+    /// Print the name of the current context
+    Current,
+
+    /// Switch to a context. Local only, no network
+    Use {
+        /// Context name
+        name: String,
+    },
+
+    /// Print one context
+    Show {
+        /// Context name
+        name: String,
+
+        /// Output format
+        #[arg(short, long, default_value = "text", value_enum)]
+        output: OutputFormat,
+    },
+
+    /// Rename a context
+    Rename {
+        /// Current name
+        old: String,
+
+        /// New name
+        new: String,
+    },
+
+    /// Forget the token of a context and remove it
+    #[command(alias = "rm")]
+    Delete {
+        /// Context name
+        name: String,
+    },
+}
 
 #[derive(Subcommand)]
 enum FsCommands {
@@ -249,6 +338,10 @@ enum FsCommands {
     Create {
         /// Filesystem name
         name: String,
+
+        /// Storage region for the new filesystem (for example, eu-central-1)
+        #[arg(long)]
+        region: Option<String>,
 
         /// Output JSON
         #[arg(long)]
@@ -390,7 +483,7 @@ enum FsCommands {
         batch: u64,
     },
 
-    /// Create a permanent, billed snapshot of the drive (a clean tree is a quiet no-op)
+    /// Create a permanent, billed snapshot; runtime mounts return an exact retained version
     Snapshot {
         /// A mounted directory (default: the attachment containing the current directory)
         path: Option<PathBuf>,
@@ -398,6 +491,15 @@ enum FsCommands {
         /// Snapshot message
         #[arg(short, long)]
         message: Option<String>,
+        /// Retry a sandbox snapshot operation without capturing a new tree
+        #[arg(long, requires = "mount_id")]
+        request_id: Option<String>,
+        /// Mount identity printed when the original snapshot request was accepted
+        #[arg(long, requires = "request_id")]
+        mount_id: Option<String>,
+        /// Print the sandbox snapshot receipt as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Show local changes, last autosave, and permanent snapshot count
     Status {
@@ -796,7 +898,7 @@ enum GitCommands {
         #[arg(long, default_value = "t")]
         git_username: String,
         /// Git token/password for the admin-capable credential
-        #[arg(long, env = "TENSORLAKE_GIT_TOKEN")]
+        #[arg(long, env = "TENSORLAKE_GIT_TOKEN", hide_env_values = true)]
         git_token: String,
         /// Output JSON
         #[arg(long)]
@@ -894,7 +996,7 @@ enum GitOpCommands {
         #[arg(long, default_value = "t")]
         git_username: String,
         /// Git token/password for the admin-capable credential
-        #[arg(long, env = "TENSORLAKE_GIT_TOKEN")]
+        #[arg(long, env = "TENSORLAKE_GIT_TOKEN", hide_env_values = true)]
         git_token: String,
         /// Output JSON
         #[arg(long)]
@@ -1141,11 +1243,11 @@ enum SbxCommands {
         #[arg(short, long)]
         cpus: Option<f64>,
 
-        /// Memory in MB (default: 1024 for new sandboxes, inherited for snapshot restores)
+        /// Memory in MiB (default: 1024 for new sandboxes, inherited for snapshot restores)
         #[arg(short, long)]
         memory: Option<i64>,
 
-        /// Root disk size in MB (default: 10240 for new sandboxes)
+        /// Root disk size in MiB (default: 10240 for new sandboxes)
         #[arg(long = "disk_mb")]
         disk_mb: Option<u64>,
 
@@ -1178,9 +1280,17 @@ enum SbxCommands {
         #[arg(short, long, conflicts_with = "snapshot")]
         image: Option<String>,
 
-        /// Return immediately after creation instead of waiting for the sandbox to be running
-        #[arg(short, long)]
-        no_wait: bool,
+        /// Queue the sandbox and return at once with its ID instead of blocking until it runs.
+        /// It starts when capacity is available; collect it with `tl sbx wait <id>`
+        #[arg(short = 'n', long, alias = "no-wait")]
+        queue: bool,
+
+        /// Longest the sandbox may wait for capacity, in seconds, before the server fails it
+        /// with reason `no_capacity`. 0 fails at once when it cannot be placed. Unset waits
+        /// indefinitely. Metal hosts take up to 20 minutes to boot, so use 1800 or more for
+        /// capacity waits
+        #[arg(long = "max-pending-secs", value_name = "SECS")]
+        max_pending_secs: Option<u64>,
 
         /// Expose a port via the sandbox proxy (can be repeated)
         #[arg(short = 'x', long = "expose", value_parser = parse_user_port)]
@@ -1240,6 +1350,21 @@ enum SbxCommands {
         /// Return immediately after sending the resume request instead of waiting for the sandbox to be running
         #[arg(short, long)]
         no_wait: bool,
+    },
+
+    /// Wait for a sandbox to be running or a resize generation to complete.
+    /// Run again after a timeout to keep waiting; never cancels the operation
+    Wait {
+        /// Sandbox ID or name
+        sandbox_id: String,
+
+        /// Resize generation to wait for, instead of waiting for the running state
+        #[arg(long, value_name = "GENERATION", value_parser = clap::value_parser!(u64).range(1..))]
+        resize: Option<u64>,
+
+        /// Maximum seconds to wait; timeout does not cancel the operation
+        #[arg(short, long, default_value_t = 120)]
+        timeout: u64,
     },
 
     /// Execute a command in a sandbox
@@ -1402,11 +1527,11 @@ enum SbxCommands {
         #[arg(short, long, default_value = "1.0")]
         cpus: f64,
 
-        /// Memory in MB
+        /// Memory in MiB
         #[arg(short, long, default_value = "1024")]
         memory: i64,
 
-        /// Root disk size in MB (default: 10240 for new sandboxes)
+        /// Root disk size in MiB (default: 10240 for new sandboxes)
         #[arg(long = "disk_mb")]
         disk_mb: Option<u64>,
 
@@ -1467,16 +1592,45 @@ enum SbxCommands {
         new_name: String,
     },
 
-    /// Update the network configuration of a running sandbox
+    /// Update resources or the network configuration of a running sandbox
     #[command(group(
-        clap::ArgGroup::new("network_update")
+        clap::ArgGroup::new("sandbox_update")
             .required(true)
             .multiple(true)
-            .args(["no_internet", "network_allow", "network_deny", "clear_network"])
+            .args(["no_internet", "network_allow", "network_deny", "clear_network", "cpus", "memory", "disk_mb"])
+    ), group(
+        clap::ArgGroup::new("resize_resources")
+            .multiple(true)
+            .args(["cpus", "memory", "disk_mb"])
     ))]
     Update {
         /// Sandbox ID or name
         sandbox_id: String,
+
+        /// Whole CPU target (omitted leaves the allocation unchanged)
+        #[arg(short, long, conflicts_with_all = ["no_internet", "network_allow", "network_deny", "clear_network"])]
+        cpus: Option<f64>,
+
+        /// Memory target in MiB (omitted leaves the allocation unchanged)
+        #[arg(short, long, conflicts_with_all = ["no_internet", "network_allow", "network_deny", "clear_network"])]
+        memory: Option<i64>,
+
+        /// Root disk target in MiB; can only grow
+        #[arg(long = "disk_mb", conflicts_with_all = ["no_internet", "network_allow", "network_deny", "clear_network"])]
+        disk_mb: Option<u64>,
+
+        /// Return on resize admission instead of waiting for completion
+        #[arg(
+            short = 'n',
+            long,
+            requires = "resize_resources",
+            conflicts_with = "wait_timeout"
+        )]
+        no_wait: bool,
+
+        /// Maximum seconds to wait for resize completion (default: 300); does not change sandbox lifetime
+        #[arg(long, requires = "resize_resources", conflicts_with = "no_wait")]
+        wait_timeout: Option<u64>,
 
         /// Replace the network policy and block all outbound internet access, including DNS
         #[arg(
@@ -1539,6 +1693,30 @@ enum SbxCommands {
 
 #[derive(Subcommand)]
 enum SbxFsCommands {
+    /// Retain an exact snapshot of a runtime-managed writable mount
+    Snapshot {
+        sandbox_id: String,
+        #[arg(short, long)]
+        path: PathBuf,
+        #[arg(short, long)]
+        message: Option<String>,
+        #[arg(long, requires = "mount_id")]
+        request_id: Option<String>,
+        /// Mount identity printed when the original snapshot request was accepted
+        #[arg(long, requires = "request_id")]
+        mount_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect pending writes and the last saved version of a runtime mount
+    Status {
+        sandbox_id: String,
+        #[arg(short, long)]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Attach a registered file system to a running sandbox
     Attach {
         /// Sandbox ID or name
@@ -1605,7 +1783,8 @@ enum SbxFsCommands {
 
 #[derive(Subcommand)]
 enum ImageCommands {
-    /// Register a custom snapshot-backed sandbox image name
+    /// Register a completed snapshot as a sandbox image: a CAS snapshot
+    /// becomes a CAS image, a legacy snapshot a legacy image
     Register {
         /// Image name to register
         image_name: String,
@@ -1613,30 +1792,36 @@ enum ImageCommands {
         /// Completed snapshot ID backing this image
         snapshot_id: String,
 
-        /// Dockerfile to store in the platform sandbox template registry
+        /// Dockerfile to store with a legacy image for reference. Optional;
+        /// a CAS snapshot is registered as a CAS image, which stores no
+        /// Dockerfile.
         #[arg(long = "dockerfile", value_name = "PATH")]
-        dockerfile_path: String,
+        dockerfile_path: Option<String>,
 
         /// Whether the registered image should be public
         #[arg(long)]
         public: bool,
     },
 
-    /// Register a sandbox image from a Dockerfile
+    /// Build a CAS sandbox image from a Dockerfile. Pass --no-cas to build a
+    /// legacy image instead.
     Create {
         /// Path to the Dockerfile
         dockerfile_path: String,
 
         /// Registered image name (defaults to the Dockerfile stem, or the parent directory name
-        /// when the file is named Dockerfile)
+        /// when the file is named Dockerfile). A CAS image name is lowercased; a default CAS
+        /// image name is also made valid, with other characters replaced by '-'
         #[arg(short = 'n', long)]
         registered_name: Option<String>,
 
-        /// Root disk size in MB for the generated sandbox image (default: 10240)
+        /// Root disk size in MiB for the generated sandbox image (default: 10240)
         #[arg(long = "disk_mb")]
         disk_mb: Option<u64>,
 
-        /// Root disk size in MB for the temporary builder sandbox
+        /// Root disk size in MiB for the temporary builder sandbox. Legacy
+        /// images only (--no-cas): a CAS image build sizes its builder from
+        /// --disk_mb and ignores this option.
         #[arg(long = "builder_disk_mb")]
         builder_disk_mb: Option<u64>,
 
@@ -1648,7 +1833,7 @@ enum ImageCommands {
         #[arg(long)]
         cpus: Option<f64>,
 
-        /// Memory in MB for the temporary build sandbox
+        /// Memory in MiB for the temporary build sandbox
         #[arg(long)]
         memory: Option<i64>,
 
@@ -1656,43 +1841,61 @@ enum ImageCommands {
         #[arg(short, long)]
         public: bool,
 
-        /// Use Docker/BuildKit max compatibility mode (build is slower and uses more memory and disk space on builder sandbox)
+        /// Use Docker/BuildKit max compatibility mode (build is slower and uses more memory and disk
+        /// space on builder sandbox). Legacy images only (--no-cas): a CAS image build always runs
+        /// BuildKit and ignores this option.
         #[arg(long = "docker_compat")]
         docker_compat: bool,
 
-        /// Build a CAS (content-addressed streaming) image through the Image
-        /// Service build plane (non-default). CAS images cold-boot by
-        /// faulting content on demand instead of localizing a monolithic
-        /// snapshot. Routed through the API host's /images/v4 path.
-        #[arg(long)]
+        /// Build a CAS (content-addressed streaming) image. This is the
+        /// default; the flag is accepted for compatibility.
+        #[arg(long, hide = true, overrides_with = "no_cas")]
         cas: bool,
 
-        /// Dockerfile build arg, KEY=VALUE. Repeatable. CAS builds only.
-        #[arg(long = "build-arg")]
+        /// Build a legacy image instead of a CAS image. CAS images cold-boot
+        /// by faulting content on demand instead of localizing a monolithic
+        /// snapshot; legacy images have no build operation, so --no-wait and
+        /// --build-arg are not supported with this flag.
+        #[arg(long = "no-cas", overrides_with = "cas")]
+        no_cas: bool,
+
+        /// Dockerfile build arg, KEY=VALUE. Repeatable. CAS images only.
+        #[arg(long = "build-arg", conflicts_with = "no_cas")]
         build_arg: Vec<String>,
+
+        /// Return as soon as the build is admitted and its context is
+        /// uploaded, printing the build ID instead of waiting for
+        /// publication. Follow it with `tl sbx image build wait BUILD_ID`.
+        /// CAS images only.
+        #[arg(long = "no-wait", conflicts_with = "no_cas")]
+        no_wait: bool,
 
         /// Print the sandbox image result JSON to stdout
         #[arg(long = "json", hide = true)]
         json: bool,
     },
 
-    /// Import a registry image directly into a sandbox image (no Dockerfile,
-    /// no Docker daemon — the image's layers are written straight into the
-    /// rootfs)
+    /// Import a registry image directly into a CAS sandbox image (no
+    /// Dockerfile, no Docker daemon — the image's layers are written straight
+    /// into the rootfs). Pass --no-cas to import a legacy image instead.
     Import {
         /// Registry image reference to import (e.g. ubuntu:24.04,
         /// pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime, ghcr.io/org/app:v1)
         image_reference: String,
 
-        /// Registered image name (defaults to the image's last path segment)
+        /// Registered image name (defaults to the image's last path segment). A CAS image name
+        /// is lowercased; a default CAS image name is also made valid, with other characters
+        /// replaced by '-'
         #[arg(short = 'n', long)]
         registered_name: Option<String>,
 
-        /// Root disk size in MB for the generated sandbox image (default: 10240)
+        /// Root disk size in MiB for the generated sandbox image (default: 10240)
         #[arg(long = "disk_mb")]
         disk_mb: Option<u64>,
 
-        /// Root disk size in MB for the temporary builder sandbox
+        /// Root disk size in MiB for the temporary builder sandbox. Legacy
+        /// images only (--no-cas): a CAS image import sizes its builder from
+        /// --disk_mb and ignores this option.
         #[arg(long = "builder_disk_mb")]
         builder_disk_mb: Option<u64>,
 
@@ -1700,7 +1903,7 @@ enum ImageCommands {
         #[arg(long)]
         cpus: Option<f64>,
 
-        /// Memory in MB for the temporary build sandbox
+        /// Memory in MiB for the temporary build sandbox
         #[arg(long)]
         memory: Option<i64>,
 
@@ -1708,25 +1911,48 @@ enum ImageCommands {
         #[arg(short, long)]
         public: bool,
 
-        /// Use Docker/BuildKit max compatibility mode (import is slower and uses more memory and disk space on builder sandbox)
+        /// Use Docker/BuildKit max compatibility mode (import is slower and uses more memory and
+        /// disk space on builder sandbox). Legacy images only (--no-cas): a CAS image import
+        /// ignores this option.
         #[arg(long = "docker_compat")]
         docker_compat: bool,
 
-        /// Import as a CAS (content-addressed streaming) image through the
-        /// Image Service build plane (non-default). CAS images cold-boot by
-        /// faulting content on demand instead of localizing a monolithic
-        /// snapshot. Routed through the API host's /images/v4 path.
-        #[arg(long)]
+        /// Import as a CAS (content-addressed streaming) image. This is the
+        /// default; the flag is accepted for compatibility.
+        #[arg(long, hide = true, overrides_with = "no_cas")]
         cas: bool,
+
+        /// Import as a legacy image instead of a CAS image. CAS images
+        /// cold-boot by faulting content on demand instead of localizing a
+        /// monolithic snapshot; legacy images have no build operation, so
+        /// --no-wait is not supported with this flag.
+        #[arg(long = "no-cas", overrides_with = "cas")]
+        no_cas: bool,
+
+        /// Return as soon as the import is admitted, printing the build ID
+        /// instead of waiting for publication. Follow it with
+        /// `tl sbx image build wait BUILD_ID`. CAS images only.
+        #[arg(long = "no-wait", conflicts_with = "no_cas")]
+        no_wait: bool,
 
         /// Print the sandbox image result JSON to stdout
         #[arg(long = "json")]
         json: bool,
     },
 
-    /// List all sandbox images
+    /// Inspect, wait for or cancel a CAS image build or import (a build
+    /// operation). `tl sbx image create` and `import` print the build ID of
+    /// a CAS image at admission; `--no-wait` leaves the build running.
+    /// Legacy images have no build operation.
+    Build {
+        #[command(subcommand)]
+        command: ImageBuildCommands,
+    },
+
+    /// List all CAS and legacy sandbox images
     Ls {
-        /// Show only CAS (content-addressed streaming) images
+        /// Accepted for compatibility and ignored: the list always includes
+        /// CAS and legacy images, told apart by the Format column.
         #[arg(long)]
         cas: bool,
 
@@ -1735,17 +1961,80 @@ enum ImageCommands {
         json: bool,
     },
 
-    /// Show details for a sandbox image
+    /// Show details for a CAS or legacy sandbox image. CAS image names ignore
+    /// case; legacy image names match exactly.
     Describe {
         /// Image name or ID
         name_or_id: String,
     },
 
-    /// Delete a sandbox image
+    /// Delete a published CAS or legacy sandbox image. A name is deleted
+    /// from both the CAS and the legacy image registries: once its CAS image
+    /// is deleted, a legacy image of the same name can no longer be used, so
+    /// it is deleted too. CAS image names ignore case; legacy image names
+    /// match exactly. An `image_` ID deletes only that CAS image and a
+    /// `sandbox_template_` ID only that legacy image. A build in progress is
+    /// cancelled with
+    /// `tl sbx image build cancel BUILD_ID`, not by deleting its name: a
+    /// name whose only state is an unfinished first build has no published
+    /// image, so rm reports it as not found and leaves the build running.
     #[command(alias = "delete")]
     Rm {
         /// Image name or ID
         name_or_id: String,
+    },
+}
+
+/// `tl sbx image build get|wait|cancel`. CAS images only: every subcommand
+/// addresses a CAS image build operation by its service-generated build ID,
+/// which admission returns and the CLI prints.
+#[derive(Subcommand)]
+enum ImageBuildCommands {
+    /// Show a build: status, phase, image name, attempt, builder sandbox,
+    /// timestamps and deadline, result or error
+    Get {
+        /// Build ID printed at admission (e.g. by `tl sbx image create`)
+        build_id: String,
+
+        /// Print the build record as JSON to stdout
+        #[arg(long = "json")]
+        json: bool,
+    },
+
+    /// Wait for a build to publish and print its result. Works after the
+    /// original command disconnected and returns that build's own result
+    /// while the record exists: a later build of the image or deleting the
+    /// image retires it, after which the build is not found. Ctrl+C cancels
+    /// the build; a timeout only stops waiting.
+    Wait {
+        /// Build ID
+        build_id: String,
+
+        /// Give up waiting after this many seconds (the build keeps running)
+        #[arg(long)]
+        timeout: Option<f64>,
+
+        /// Print the published image record as JSON to stdout
+        #[arg(long = "json")]
+        json: bool,
+    },
+
+    /// Cancel a build by its build ID. Use --request-id only to cancel a
+    /// build whose admission response was lost (the CLI prints that ID in
+    /// that case); its `not_admitted` answer is an observation, not a
+    /// confirmed cancellation, and does not prevent a delayed admission.
+    Cancel {
+        /// Build ID (sufficient; the documented way to cancel)
+        #[arg(required_unless_present = "request_id", conflicts_with = "request_id")]
+        build_id: Option<String>,
+
+        /// Client request ID of an admission whose response was lost
+        #[arg(long = "request-id", value_name = "REQUEST_ID")]
+        request_id: Option<String>,
+
+        /// Print the cancel outcome as JSON to stdout
+        #[arg(long = "json")]
+        json: bool,
     },
 }
 
@@ -1975,21 +2264,11 @@ fn parse_tcp_port(value: &str) -> std::result::Result<u16, String> {
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
-
-    let resolved = resolver::resolve(
-        cli.api_url.as_deref(),
-        cli.cloud_url.as_deref(),
-        cli.api_key.as_deref(),
-        cli.personal_access_token.as_deref(),
-        cli.namespace.as_deref(),
-        cli.organization.as_deref(),
-        cli.project.as_deref(),
-        cli.debug,
-    );
-
-    let mut ctx = CliContext::from_resolved(resolved);
-
+    let matches = Cli::command().get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
+    };
     let command = match cli.command {
         Some(command) => command,
         None => {
@@ -1998,14 +2277,102 @@ async fn main() {
         }
     };
 
-    let result = run_command(&mut ctx, command).await;
+    // Capture before auth, application loading, or any other asynchronous work.
+    let docker_config_json = if matches!(
+        &command,
+        Commands::Deploy { .. }
+            | Commands::App(AppCommands::Deploy { .. })
+            | Commands::Sbx(SbxCommands::Image(
+                ImageCommands::Create { .. } | ImageCommands::Import { .. }
+            ))
+    ) {
+        match tensorlake::docker_config::load_docker_config_json() {
+            Ok(contents) => Some(contents),
+            Err(error) => {
+                eprintln!("Error: {}", output::terminal::message(&error.to_string()));
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    // `--context` on the command line beats TENSORLAKE_CONTEXT; the resolver reads the
+    // env var itself so that `tl whoami` can say where the context came from.
+    //
+    // `tl login --context <name>` saves into `<name>`, so it also runs in `<name>`: a saved
+    // context keeps its own API URL through a login that refreshes it. An explicit
+    // `--api-url` still wins in the resolver.
+    let context_flag = match (&command, matches.value_source("context")) {
+        (
+            Commands::Login {
+                context: Some(name),
+            },
+            _,
+        ) => Some(name.as_str()),
+        (_, Some(ValueSource::CommandLine)) => cli.context.as_deref(),
+        _ => None,
+    };
+
+    let unknown_context = if runs_in_context(&command) {
+        UnknownContext::Error
+    } else {
+        UnknownContext::Ignore
+    };
+
+    let resolved = match resolver::resolve(
+        cli.api_url.as_deref(),
+        cli.cloud_url.as_deref(),
+        cli.api_key.as_deref(),
+        cli.personal_access_token.as_deref(),
+        cli.namespace.as_deref(),
+        cli.organization.as_deref(),
+        cli.project.as_deref(),
+        context_flag,
+        unknown_context,
+        cli.debug,
+    ) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            // Git runs the helper on every fetch and push. A context deleted since
+            // `tl git setup`, or a config that no longer resolves, must fail softly: say why
+            // on stderr and exit 0, so git falls through to its other helpers or a prompt.
+            if matches!(command, Commands::Git(GitCommands::CredentialHelper { .. })) {
+                eprintln!(
+                    "tl: {}. run `tl git setup` in the repo again",
+                    output::terminal::message(&e.to_string())
+                );
+                drain_stdin();
+                std::process::exit(0);
+            }
+            eprintln!("Error: {}", output::terminal::message(&e.to_string()));
+            std::process::exit(1);
+        }
+    };
+
+    let mut ctx = CliContext::from_resolved(resolved);
+    if let Some(contents) = docker_config_json {
+        ctx.set_docker_config_json(contents);
+    }
+
+    // The context named by `--context` or `TENSORLAKE_CONTEXT`, saved or not. `tl login`
+    // saves into it, so a login made to repair a missing context lands under its name. An
+    // empty `TENSORLAKE_CONTEXT` names nothing, as in the resolver.
+    let named_context = cli
+        .context
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let result = run_command(&mut ctx, command, named_context).await;
 
     if let Err(e) = result {
         match &e {
             CliError::ExitCode(code) => std::process::exit(*code),
             CliError::Cancelled => std::process::exit(1),
             _ => {
-                eprintln!("Error: {}", e);
+                // Error text can hold response bodies from the sandbox, which
+                // the code running in it controls.
+                eprintln!("Error: {}", output::terminal::message(&e.to_string()));
                 // Walk the source chain: wrapped errors like reqwest's hide the
                 // root cause (DNS failure, connection refused, TLS, timeout)
                 // behind Display and only expose it via source().
@@ -2014,14 +2381,14 @@ async fn main() {
                 while let Some(cause) = source {
                     let msg = cause.to_string();
                     if !prev.contains(&msg) {
-                        eprintln!("  Caused by: {}", msg);
+                        eprintln!("  Caused by: {}", output::terminal::message(&msg));
                         prev = msg;
                     }
                     source = cause.source();
                 }
                 if ctx.debug {
                     eprintln!("\nDebug info:");
-                    eprintln!("  {:?}", e);
+                    eprintln!("  {}", output::terminal::message(&format!("{:?}", e)));
                 }
                 std::process::exit(1);
             }
@@ -2029,17 +2396,78 @@ async fn main() {
     }
 }
 
+/// Whether `command` runs in the selected context, so that a `--context` or
+/// `TENSORLAKE_CONTEXT` that is not saved, or a `--project` for another project, stops it.
+///
+/// Two kinds of command do not. The recovery commands (`tl login`, `tl logout --all`,
+/// `tl context`) put the saved contexts right, so a stale name must not block them. The local
+/// commands (`tl new`, `tl build-images`, `tl fs setup`, `tl fs doctor`, ...) use no token and
+/// no project, so a stale `TENSORLAKE_CONTEXT` or an exported `TENSORLAKE_PROJECT_ID` left in
+/// the shell must not stop them either.
+fn runs_in_context(command: &Commands) -> bool {
+    !matches!(
+        command,
+        Commands::Version
+            | Commands::Login { .. }
+            | Commands::Logout { all: true }
+            | Commands::Context(_)
+            | Commands::New { .. }
+            | Commands::BuildImages { .. }
+            | Commands::Fs(
+                FsCommands::Setup { .. }
+                    | FsCommands::KernelRefresh { .. }
+                    | FsCommands::Prefetch { .. }
+                    | FsCommands::Doctor { .. }
+            )
+            | Commands::Git(GitCommands::Prefetch { .. })
+    )
+}
+
+/// Read and drop what git wrote on stdin, so git never sees a broken pipe. A terminal is
+/// not read: a human who runs the helper by hand would wait on it.
+fn drain_stdin() {
+    use std::io::IsTerminal;
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return;
+    }
+    let _ = std::io::copy(&mut stdin.lock(), &mut std::io::sink());
+}
+
+fn run_context_command(command: ContextCommands) -> error::Result<()> {
+    match command {
+        ContextCommands::List { output } => {
+            commands::context::list(matches!(output, OutputFormat::Json))
+        }
+        ContextCommands::Current => commands::context::current(),
+        ContextCommands::Use { name } => commands::context::use_context(&name),
+        ContextCommands::Show { name, output } => {
+            commands::context::show(&name, matches!(output, OutputFormat::Json))
+        }
+        ContextCommands::Rename { old, new } => commands::context::rename(&old, &new),
+        ContextCommands::Delete { name } => commands::context::delete(&name),
+    }
+}
+
 fn missing_subcommand_error() -> &'static str {
     "error: 'tl' requires a subcommand but one was not provided\n\nUsage: tl [OPTIONS] <COMMAND>\n\nFor more information, try '--help'."
 }
 
-async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<()> {
+async fn run_command(
+    ctx: &mut CliContext,
+    command: Commands,
+    named_context: Option<&str>,
+) -> error::Result<()> {
     match command {
         Commands::Version => {
             println!("tl {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Commands::Login => commands::login::run(ctx).await,
+        Commands::Login { context } => {
+            commands::login::run(ctx, context.as_deref(), named_context).await
+        }
+        Commands::Logout { all } => commands::login::logout(ctx, all),
+        Commands::Context(subcmd) => run_context_command(subcmd),
         Commands::Whoami { output } => {
             commands::whoami::run(ctx, matches!(output, OutputFormat::Json)).await
         }
@@ -2075,11 +2503,6 @@ async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<(
             })
             .await
         }
-        Commands::Parse {
-            path_or_url,
-            pages,
-            ignore_cache,
-        } => commands::parse::run(ctx, &path_or_url, pages.as_deref(), ignore_cache).await,
         Commands::App(subcmd) => run_app_command(ctx, subcmd).await,
         Commands::Cron(subcmd) => run_cron_command(ctx, subcmd).await,
         Commands::Secrets(subcmd) => {
@@ -2126,6 +2549,23 @@ async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<(
             run_git_command(ctx, subcmd).await
         }
         Commands::Applications(app_args) => run_applications_command(ctx, app_args).await,
+        Commands::Usage(args) => {
+            // Usage is organization-scoped: no project is needed. An API key
+            // names its organization through introspection.
+            let window =
+                commands::usage::window(args.last, args.from.as_deref(), args.to.as_deref())?;
+            ensure_auth(ctx).await?;
+            if ctx.api_key.is_some() {
+                ctx.introspect().await?;
+            }
+            let json = matches!(args.output, OutputFormat::Json);
+            match args.command {
+                None => commands::usage::summary(ctx, window, json).await,
+                Some(UsageCommands::Sandboxes) => {
+                    commands::usage::sandboxes(ctx, window, json).await
+                }
+            }
+        }
         Commands::Sbx(subcmd) => match subcmd {
             SbxCommands::Ssh(ssh_args)
                 if matches!(ssh_args.command, Some(SshCommands::Keys(_))) =>
@@ -2170,7 +2610,8 @@ async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<(
                         entrypoint,
                         snapshot,
                         image,
-                        no_wait,
+                        queue,
+                        max_pending_secs,
                         ports,
                         allow_unauthenticated_access,
                         no_internet,
@@ -2202,13 +2643,14 @@ async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<(
                                 entrypoint: &entrypoint,
                                 snapshot_id: snapshot.as_deref(),
                                 image_name: image.as_deref(),
-                                wait: !no_wait,
+                                queue,
                                 ports: &ports,
                                 allow_unauthenticated_access,
                                 no_internet,
                                 network_allow: &network_allow,
                                 network_deny: &network_deny,
                                 file_systems: &file_systems,
+                                max_pending_secs,
                             },
                         )
                         .await
@@ -2219,6 +2661,11 @@ async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<(
                     } => commands::sbx::name::run(ctx, &sandbox_id, &new_name).await,
                     SbxCommands::Update {
                         sandbox_id,
+                        cpus,
+                        memory,
+                        disk_mb,
+                        no_wait,
+                        wait_timeout,
                         no_internet,
                         network_allow,
                         network_deny,
@@ -2233,6 +2680,13 @@ async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<(
                                 network_allow: &network_allow,
                                 network_deny: &network_deny,
                             },
+                            commands::sbx::update::UpdateResourceArgs {
+                                cpus,
+                                memory,
+                                disk_mb,
+                                no_wait,
+                                wait_timeout: wait_timeout.unwrap_or(300),
+                            },
                         )
                         .await
                     }
@@ -2244,6 +2698,19 @@ async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<(
                         sandbox_id,
                         no_wait,
                     } => commands::sbx::resume::run(ctx, &sandbox_id, !no_wait).await,
+                    SbxCommands::Wait {
+                        sandbox_id,
+                        timeout,
+                        resize,
+                    } => {
+                        commands::sbx::wait::run(
+                            ctx,
+                            &sandbox_id,
+                            std::time::Duration::from_secs(timeout),
+                            resize,
+                        )
+                        .await
+                    }
                     SbxCommands::Exec {
                         sandbox_id,
                         command,
@@ -2459,7 +2926,7 @@ async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<(
                                 ctx,
                                 &image_name,
                                 &snapshot_id,
-                                &dockerfile_path,
+                                dockerfile_path.as_deref(),
                                 public,
                             )
                             .await
@@ -2474,8 +2941,10 @@ async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<(
                             memory,
                             public,
                             docker_compat,
-                            cas,
+                            cas: _,
+                            no_cas,
                             build_arg,
+                            no_wait,
                             json,
                         } => {
                             let disk_mb = if let Some(value) = disk_mb {
@@ -2499,8 +2968,9 @@ async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<(
                                 memory,
                                 public,
                                 docker_compat,
-                                cas,
+                                !no_cas,
                                 &build_arg,
+                                no_wait,
                                 json,
                             )
                             .await
@@ -2514,7 +2984,9 @@ async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<(
                             memory,
                             public,
                             docker_compat,
-                            cas,
+                            cas: _,
+                            no_cas,
+                            no_wait,
                             json,
                         } => {
                             commands::sbx::image::import::run(
@@ -2527,11 +2999,38 @@ async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<(
                                 memory,
                                 public,
                                 docker_compat,
-                                cas,
+                                !no_cas,
+                                no_wait,
                                 json,
                             )
                             .await
                         }
+                        ImageCommands::Build { command } => match command {
+                            ImageBuildCommands::Get { build_id, json } => {
+                                commands::sbx::image::build::get(ctx, &build_id, json).await
+                            }
+                            ImageBuildCommands::Wait {
+                                build_id,
+                                timeout,
+                                json,
+                            } => {
+                                commands::sbx::image::build::wait(ctx, &build_id, timeout, json)
+                                    .await
+                            }
+                            ImageBuildCommands::Cancel {
+                                build_id,
+                                request_id,
+                                json,
+                            } => {
+                                commands::sbx::image::build::cancel(
+                                    ctx,
+                                    build_id.as_deref(),
+                                    request_id.as_deref(),
+                                    json,
+                                )
+                                .await
+                            }
+                        },
                         ImageCommands::Ls { cas, json } => {
                             commands::sbx::image::ls::run(ctx, json, cas).await
                         }
@@ -2543,6 +3042,36 @@ async fn run_command(ctx: &mut CliContext, command: Commands) -> error::Result<(
                         }
                     },
                     SbxCommands::Fs(fs_cmd) => match fs_cmd {
+                        SbxFsCommands::Snapshot {
+                            sandbox_id,
+                            path,
+                            message,
+                            request_id,
+                            mount_id,
+                            json,
+                        } => {
+                            commands::fs_runtime::Connection::remote(ctx, &sandbox_id)
+                                .await?
+                                .snapshot(
+                                    &path,
+                                    message.as_deref(),
+                                    request_id.as_deref(),
+                                    mount_id.as_deref(),
+                                    json,
+                                )
+                                .await
+                        }
+                        SbxFsCommands::Status {
+                            sandbox_id,
+                            path,
+                            json,
+                        } => {
+                            commands::fs_runtime::Connection::remote(ctx, &sandbox_id)
+                                .await?
+                                .status(&path, json)
+                                .await
+                        }
+
                         SbxFsCommands::Attach {
                             sandbox_id,
                             file_system_id,
@@ -2687,6 +3216,60 @@ fn purge_credentials_on_auth_failure(result: &error::Result<()>) {
 // with a clear "not available" error.
 #[cfg(feature = "mount")]
 async fn run_fs_command(ctx: &mut CliContext, subcmd: FsCommands) -> error::Result<()> {
+    if matches!(
+        &subcmd,
+        FsCommands::Snapshot { .. } | FsCommands::Status { .. } | FsCommands::Doctor { .. }
+    ) && commands::fs_runtime::guest_available().await?
+    {
+        let path = match &subcmd {
+            FsCommands::Snapshot { path, .. }
+            | FsCommands::Status { path, .. }
+            | FsCommands::Doctor { path, .. } => path.clone().unwrap_or(std::env::current_dir()?),
+            _ => unreachable!(),
+        };
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let runtime = commands::fs_runtime::Connection::Guest;
+        // Root's local registry also contains headless runtime mounts. Ask their owner
+        // first; only an explicit unmanaged-path response permits local fallback.
+        if runtime.probe_status(&path).await?.is_some() {
+            return match &subcmd {
+                FsCommands::Snapshot {
+                    message,
+                    request_id,
+                    mount_id,
+                    json,
+                    ..
+                } => {
+                    runtime
+                        .snapshot(
+                            &path,
+                            message.as_deref(),
+                            request_id.as_deref(),
+                            mount_id.as_deref(),
+                            *json,
+                        )
+                        .await
+                }
+                FsCommands::Status { json, .. } | FsCommands::Doctor { json, .. } => {
+                    runtime.status(&path, *json).await
+                }
+                _ => unreachable!(),
+            };
+        }
+    }
+    if let FsCommands::Snapshot {
+        request_id, json, ..
+    } = &subcmd
+        && (request_id.is_some() || *json)
+    {
+        return Err(CliError::usage(
+            "--request-id, --mount-id and --json require a runtime-managed sandbox mount",
+        ));
+    }
     // Setup and the daemon-owned FSKit refresh helper are local operations and do not require
     // project authentication. The latter receives only a state path plus immutable head token;
     // it fetches exact path facts from the already-authenticated local daemon.
@@ -2770,8 +3353,8 @@ async fn run_fs_command(ctx: &mut CliContext, subcmd: FsCommands) -> error::Resu
             unreachable!("handled before the auth guard")
         }
         FsCommands::Prefetch { .. } => unreachable!("handled before the auth guard"),
-        FsCommands::Create { name, json } => {
-            commands::fs::create_filesystem(ctx, &name, json).await
+        FsCommands::Create { name, region, json } => {
+            commands::fs::create_filesystem(ctx, &name, region.as_deref(), json).await
         }
         FsCommands::Token { name, json } => commands::fs::token(ctx, &name, json).await,
         FsCommands::Ls { file_system, json } => match file_system {
@@ -3195,6 +3778,88 @@ async fn run_git_command(ctx: &CliContext, subcmd: GitCommands) -> error::Result
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mount_snapshot_commands_accept_replay_identity() {
+        use clap::Parser;
+        let id = "3c82cb31-4afc-4d51-bb61-e546c55566d3";
+        for args in [
+            vec![
+                "tl",
+                "fs",
+                "snapshot",
+                "/work",
+                "--request-id",
+                id,
+                "--mount-id",
+                "original-mount",
+                "--json",
+            ],
+            vec![
+                "tl",
+                "sbx",
+                "fs",
+                "snapshot",
+                "sandbox",
+                "--path",
+                "/work",
+                "--request-id",
+                id,
+                "--mount-id",
+                "original-mount",
+                "--json",
+            ],
+        ] {
+            match super::Cli::try_parse_from(args).unwrap().command.unwrap() {
+                super::Commands::Fs(super::FsCommands::Snapshot {
+                    request_id, json, ..
+                })
+                | super::Commands::Sbx(super::SbxCommands::Fs(super::SbxFsCommands::Snapshot {
+                    request_id,
+                    json,
+                    ..
+                })) => {
+                    assert_eq!(request_id.as_deref(), Some(id));
+                    assert!(json);
+                }
+                _ => panic!("expected snapshot command"),
+            }
+        }
+        for args in [
+            vec!["tl", "fs", "snapshot", "/work", "--request-id", id],
+            vec!["tl", "fs", "snapshot", "/work", "--mount-id", "original"],
+            vec![
+                "tl",
+                "sbx",
+                "fs",
+                "snapshot",
+                "sandbox",
+                "--path",
+                "/work",
+                "--request-id",
+                id,
+            ],
+            vec![
+                "tl",
+                "sbx",
+                "fs",
+                "snapshot",
+                "sandbox",
+                "--path",
+                "/work",
+                "--mount-id",
+                "original",
+            ],
+        ] {
+            assert!(super::Cli::try_parse_from(args).is_err());
+        }
+        assert!(
+            super::Cli::try_parse_from([
+                "tl", "sbx", "fs", "status", "sandbox", "--path", "/work", "--json"
+            ])
+            .is_ok()
+        );
+    }
+
     use super::*;
     use clap::CommandFactory;
 
@@ -3701,10 +4366,34 @@ mod tests {
         }
 
         match parse_command(["tl", "fs", "create", "scratch"]) {
-            Commands::Fs(FsCommands::Create { name, json: false }) => {
+            Commands::Fs(FsCommands::Create {
+                name,
+                region: None,
+                json: false,
+            }) => {
                 assert_eq!(name, "scratch");
             }
             _ => panic!("expected fs create command"),
+        }
+
+        match parse_command([
+            "tl",
+            "fs",
+            "create",
+            "scratch",
+            "--region",
+            "eu-central-1",
+            "--json",
+        ]) {
+            Commands::Fs(FsCommands::Create {
+                name,
+                region: Some(region),
+                json: true,
+            }) => {
+                assert_eq!(name, "scratch");
+                assert_eq!(region, "eu-central-1");
+            }
+            _ => panic!("expected regional fs create command"),
         }
 
         match parse_command(["tl", "fs", "token", "scratch", "--json"]) {
@@ -3824,6 +4513,7 @@ mod tests {
             Commands::Fs(FsCommands::Snapshot {
                 path: None,
                 message: None,
+                ..
             }) => {}
             _ => panic!("expected fs snapshot command"),
         }
@@ -3839,7 +4529,7 @@ mod tests {
         }
 
         match parse_command(["tl", "fs", "snapshot", "./w", "-m", "wip"]) {
-            Commands::Fs(FsCommands::Snapshot { path, message }) => {
+            Commands::Fs(FsCommands::Snapshot { path, message, .. }) => {
                 assert_eq!(path, Some(PathBuf::from("./w")));
                 assert_eq!(message.as_deref(), Some("wip"));
             }
@@ -4056,7 +4746,7 @@ mod tests {
         assert!(Cli::try_parse_from(["tl", "new", "hello_world"]).is_ok());
         assert!(Cli::try_parse_from(["tl", "deploy", "hello_world.py"]).is_ok());
         assert!(Cli::try_parse_from(["tl", "cron", "ls", "hello_world"]).is_ok());
-        assert!(Cli::try_parse_from(["tl", "parse", "document.pdf"]).is_ok());
+        assert!(Cli::try_parse_from(["tl", "parse", "document.pdf"]).is_err());
         assert!(Cli::try_parse_from(["tl", "ls"]).is_ok());
     }
 
@@ -4352,6 +5042,20 @@ mod tests {
     }
 
     #[test]
+    fn sbx_create_parses_queue_and_legacy_aliases() {
+        for flag in ["--queue", "--no-wait", "-n"] {
+            match parse_command(["tl", "sbx", "create", flag]) {
+                Commands::Sbx(SbxCommands::Create { queue, .. }) => assert!(queue),
+                _ => panic!("expected sbx create command"),
+            }
+        }
+        match parse_command(["tl", "sbx", "create"]) {
+            Commands::Sbx(SbxCommands::Create { queue, .. }) => assert!(!queue),
+            _ => panic!("expected sbx create command"),
+        }
+    }
+
+    #[test]
     fn sbx_create_parses_disk_mb_override() {
         match parse_command([
             "tl",
@@ -4472,6 +5176,7 @@ mod tests {
                 network_allow,
                 network_deny,
                 clear_network,
+                ..
             }) => {
                 assert_eq!(sandbox_id, "sbx-123");
                 assert!(!no_internet);
@@ -4480,6 +5185,131 @@ mod tests {
                 assert!(!clear_network);
             }
             _ => panic!("expected sbx update command"),
+        }
+    }
+
+    #[test]
+    fn sbx_update_resource_flags_match_create_and_wait_by_default() {
+        for flags in [["-c", "-m"], ["--cpus", "--memory"]] {
+            match parse_command([
+                "tl",
+                "sbx",
+                "update",
+                "named",
+                flags[0],
+                "2.0",
+                flags[1],
+                "2048",
+                "--disk_mb",
+                "30720",
+            ]) {
+                Commands::Sbx(SbxCommands::Update {
+                    cpus,
+                    memory,
+                    disk_mb,
+                    no_wait,
+                    wait_timeout,
+                    ..
+                }) => {
+                    assert_eq!(cpus, Some(2.0));
+                    assert_eq!(memory, Some(2048));
+                    assert_eq!(disk_mb, Some(30720));
+                    assert!(!no_wait);
+                    assert_eq!(wait_timeout, None);
+                }
+                _ => panic!("expected update"),
+            }
+        }
+    }
+
+    #[test]
+    fn sbx_update_resource_flags_conflict_with_all_network_changes() {
+        for resource in ["--cpus", "--memory", "--disk_mb"] {
+            for network in [
+                vec!["--no-internet"],
+                vec!["--clear-network"],
+                vec!["--network-allow", "example.com"],
+                vec!["--network-deny", "example.com"],
+            ] {
+                let mut args = vec!["tl", "sbx", "update", "named", resource, "2048"];
+                args.extend(network);
+                assert!(Cli::try_parse_from(args).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn sbx_update_wait_options_require_resources_and_cannot_conflict() {
+        for flag in ["--no-wait", "-n"] {
+            match parse_command(["tl", "sbx", "update", "named", "--memory", "2048", flag]) {
+                Commands::Sbx(SbxCommands::Update {
+                    no_wait,
+                    wait_timeout,
+                    ..
+                }) => {
+                    assert!(no_wait);
+                    assert_eq!(wait_timeout, None);
+                }
+                _ => panic!("expected update"),
+            }
+        }
+        match parse_command([
+            "tl",
+            "sbx",
+            "update",
+            "named",
+            "--memory",
+            "2048",
+            "--wait-timeout",
+            "15",
+        ]) {
+            Commands::Sbx(SbxCommands::Update {
+                no_wait,
+                wait_timeout,
+                ..
+            }) => {
+                assert!(!no_wait);
+                assert_eq!(wait_timeout, Some(15));
+            }
+            _ => panic!("expected update"),
+        }
+        for args in [
+            vec!["--clear-network", "--no-wait"],
+            vec!["--clear-network", "--wait-timeout", "15"],
+            vec!["--memory", "2048", "--no-wait", "--wait-timeout", "15"],
+            vec!["--memory", "2048", "--timeout", "3600"],
+        ] {
+            let mut command = vec!["tl", "sbx", "update", "named"];
+            command.extend(args);
+            assert!(Cli::try_parse_from(command).is_err());
+        }
+    }
+
+    #[test]
+    fn sbx_wait_accepts_only_positive_resize_generations() {
+        match parse_command([
+            "tl",
+            "sbx",
+            "wait",
+            "named",
+            "--resize",
+            "7",
+            "--timeout",
+            "15",
+        ]) {
+            Commands::Sbx(SbxCommands::Wait {
+                resize, timeout, ..
+            }) => {
+                assert_eq!(resize, Some(7));
+                assert_eq!(timeout, 15);
+            }
+            _ => panic!("expected wait"),
+        }
+        for generation in ["0", "-1", "1.5"] {
+            assert!(
+                Cli::try_parse_from(["tl", "sbx", "wait", "named", "--resize", generation])
+                    .is_err()
+            );
         }
     }
 
@@ -4705,23 +5535,80 @@ mod tests {
         }
     }
 
+    /// `create` and `import` build CAS images unless `--no-cas` is the last
+    /// of `--cas`/`--no-cas` given; `--cas` stays accepted for compatibility.
     #[test]
-    fn image_create_parses_cas() {
-        match parse_command(["tl", "sbx", "image", "create", "./Dockerfile", "--cas"]) {
-            Commands::Sbx(SbxCommands::Image(ImageCommands::Create { cas, .. })) => {
-                assert!(cas)
+    fn image_create_and_import_default_to_cas() {
+        fn no_cas(args: &[&str]) -> bool {
+            match Cli::try_parse_from(args).unwrap().command.unwrap() {
+                Commands::Sbx(SbxCommands::Image(
+                    ImageCommands::Create { no_cas, .. } | ImageCommands::Import { no_cas, .. },
+                )) => no_cas,
+                _ => panic!("expected sbx image create or import command"),
             }
-            _ => panic!("expected sbx image create command"),
+        }
+        for base in [
+            ["tl", "sbx", "image", "create", "./Dockerfile"],
+            ["tl", "sbx", "image", "import", "ubuntu:24.04"],
+        ] {
+            assert!(!no_cas(&base));
+            assert!(!no_cas(&[&base[..], &["--cas"]].concat()));
+            assert!(no_cas(&[&base[..], &["--no-cas"]].concat()));
+            assert!(no_cas(&[&base[..], &["--cas", "--no-cas"]].concat()));
+            assert!(!no_cas(&[&base[..], &["--no-cas", "--cas"]].concat()));
         }
     }
 
+    /// `--no-wait` and `--build-arg` need a CAS image build operation.
     #[test]
-    fn image_import_parses_cas() {
-        match parse_command(["tl", "sbx", "image", "import", "ubuntu:24.04", "--cas"]) {
-            Commands::Sbx(SbxCommands::Image(ImageCommands::Import { cas, .. })) => {
-                assert!(cas)
-            }
-            _ => panic!("expected sbx image import command"),
+    fn image_cas_only_options_conflict_with_no_cas() {
+        for args in [
+            &[
+                "tl",
+                "sbx",
+                "image",
+                "create",
+                "./Dockerfile",
+                "--no-cas",
+                "--no-wait",
+            ][..],
+            &[
+                "tl",
+                "sbx",
+                "image",
+                "create",
+                "./Dockerfile",
+                "--no-cas",
+                "--build-arg",
+                "A=1",
+            ],
+            &[
+                "tl",
+                "sbx",
+                "image",
+                "import",
+                "ubuntu:24.04",
+                "--no-cas",
+                "--no-wait",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+        for args in [
+            &["tl", "sbx", "image", "create", "./Dockerfile", "--no-wait"][..],
+            &[
+                "tl",
+                "sbx",
+                "image",
+                "create",
+                "./Dockerfile",
+                "--no-cas",
+                "--cas",
+                "--no-wait",
+            ],
+            &["tl", "sbx", "image", "import", "ubuntu:24.04", "--no-wait"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
         }
     }
 
@@ -4778,8 +5665,26 @@ mod tests {
             })) => {
                 assert_eq!(image_name, "mighty-agent-0.0.69");
                 assert_eq!(snapshot_id, "snap_123");
-                assert_eq!(dockerfile_path, "./Dockerfile");
+                assert_eq!(dockerfile_path.as_deref(), Some("./Dockerfile"));
                 assert!(public);
+            }
+            _ => panic!("expected sbx image register command"),
+        }
+    }
+
+    #[test]
+    fn image_register_parses_without_a_dockerfile() {
+        match parse_command(["tl", "sbx", "image", "register", "cas-agent", "snap_123"]) {
+            Commands::Sbx(SbxCommands::Image(ImageCommands::Register {
+                image_name,
+                snapshot_id,
+                dockerfile_path,
+                public,
+            })) => {
+                assert_eq!(image_name, "cas-agent");
+                assert_eq!(snapshot_id, "snap_123");
+                assert_eq!(dockerfile_path, None);
+                assert!(!public);
             }
             _ => panic!("expected sbx image register command"),
         }

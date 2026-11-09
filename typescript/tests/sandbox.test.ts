@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Sandbox } from "../src/sandbox.js";
 import { SandboxClient } from "../src/client.js";
-import { ProcessStatus, SandboxStatus } from "../src/models.js";
+import { CommandExitReason, ProcessStatus, SandboxStatus } from "../src/models.js";
 import { SandboxError } from "../src/errors.js";
 import { clearNativeStub, installNativeStub } from "./native-stub.js";
 
@@ -441,6 +441,28 @@ describe("Sandbox", () => {
       expect(result.exitCode).toBe(0);
       expect(result.stdout).toBe("hello");
       expect(result.stderr).toBe("");
+      expect(result.reason).toBe(CommandExitReason.EXITED);
+      expect(result.timedOut).toBe(false);
+      sbx.close();
+    });
+
+    it("reports a run killed by its timeout", async () => {
+      installNativeStub({
+        proxy: {
+          runProcess: vi.fn(async () =>
+            runEvents([
+              { pid: 42, started_at: 1700000000 },
+              { exit_code: null, signal: 9, oom_killed: false, reason: "timed_out" },
+            ]),
+          ),
+        },
+      });
+
+      const sbx = makeSandbox();
+      const result = await sbx.run("sleep", { args: ["100"], timeout: 1 });
+      expect(result.exitCode).toBe(-9);
+      expect(result.reason).toBe(CommandExitReason.TIMED_OUT);
+      expect(result.timedOut).toBe(true);
       sbx.close();
     });
 
@@ -1048,7 +1070,7 @@ describe("Sandbox", () => {
       client.close();
     });
 
-    it("listSnapshots() filters by canonical sandbox ID after renaming a SandboxClient.connect(name) handle", async () => {
+    it("listSnapshots() reads the canonical sandbox ID's listing after renaming a SandboxClient.connect(name) handle", async () => {
       const updateSandbox = vi.fn(async (id: string) => {
         expect(id).toBe("my-original-name");
         return {
@@ -1056,16 +1078,16 @@ describe("Sandbox", () => {
           json: sandboxInfoBody({ id: "sbx-1", name: "renamed-by-handle" }),
         };
       });
-      const listSnapshots = vi.fn(async () => ({
-        traceId: "t",
-        json: JSON.stringify({
-          snapshots: [
-            { snapshot_id: "snap-1", sandbox_id: "sbx-1", status: "completed" },
-            { snapshot_id: "snap-2", sandbox_id: "other-sbx", status: "completed" },
-          ],
-        }),
-      }));
-      installNativeStub({ client: { updateSandbox, listSnapshots } });
+      const listSandboxSnapshots = vi.fn(async (id: string) => {
+        expect(id).toBe("sbx-1");
+        return {
+          traceId: "t",
+          json: JSON.stringify({
+            snapshots: [{ snapshot_id: "snap-1", sandbox_id: "sbx-1", status: "completed" }],
+          }),
+        };
+      });
+      installNativeStub({ client: { updateSandbox, listSandboxSnapshots } });
 
       const client = new SandboxClient({ apiUrl: "http://localhost:8900" }, true);
       const sbx = client.connect("my-original-name");
@@ -1074,6 +1096,7 @@ describe("Sandbox", () => {
       await sbx.update({ name: "renamed-by-handle" });
       const snaps = await sbx.listSnapshots();
 
+      expect(listSandboxSnapshots).toHaveBeenCalledTimes(1);
       expect(snaps).toHaveLength(1);
       expect(snaps[0].snapshotId).toBe("snap-1");
       sbx.close();
@@ -1496,9 +1519,9 @@ describe("Sandbox", () => {
         sandboxId: "sbx-1",
         proxyUrl: "https://sandbox.tensorlake.ai",
       });
-      const url = sbx.ptyWsUrl("sess-1", "tok-1");
+      const url = sbx.ptyWsUrl("sess-1");
       expect(url).toBe(
-        "wss://sandbox.tensorlake.ai/api/v1/pty/sess-1/ws?token=tok-1",
+        "wss://sandbox.tensorlake.ai/api/v1/pty/sess-1/ws",
       );
       sbx.close();
     });
@@ -1506,9 +1529,9 @@ describe("Sandbox", () => {
     it("constructs correct WS URL for http localhost", () => {
       installNativeStub();
       const sbx = makeSandbox("sbx-1");
-      const url = sbx.ptyWsUrl("sess-1", "tok-1");
+      const url = sbx.ptyWsUrl("sess-1");
       expect(url).toBe(
-        "ws://localhost:9443/api/v1/pty/sess-1/ws?token=tok-1",
+        "ws://localhost:9443/api/v1/pty/sess-1/ws",
       );
       sbx.close();
     });
