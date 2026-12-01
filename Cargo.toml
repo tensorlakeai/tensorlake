@@ -74,6 +74,7 @@ sha1 = "0.11"
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
+ring = "0.17"
 p256 = { version = "0.14.0", features = ["pem", "getrandom"] }
 postcard = { version = "1", features = ["alloc"] }
 shlex = "1.3"

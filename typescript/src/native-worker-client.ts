@@ -246,8 +246,29 @@ export function createWorkerBinding(
         return runtime.handle("NativeTcpTunnel", []);
       }
     },
+    NativeObservabilityClient: class {
+      constructor(...args: unknown[]) {
+        return runtime.handle("NativeObservabilityClient", args);
+      }
+    },
     validateManagedName: (name: string) =>
       runtime.call(undefined, "validateManagedName", [name]),
+    mintBootstrapToken: (options?: unknown) =>
+      runtime.call(
+        undefined,
+        "mintBootstrapToken",
+        options === undefined || options === null ? [] : [options],
+      ),
+    mintProxyToken: (options?: unknown) =>
+      runtime.call(
+        undefined,
+        "mintProxyToken",
+        options === undefined || options === null ? [] : [options],
+      ),
+    buildHostedProxyEnv: (options: unknown) =>
+      runtime.call(undefined, "buildHostedProxyEnv", [options]),
+    buildAttachShellCommand: (options: unknown) =>
+      runtime.call(undefined, "buildAttachShellCommand", [options]),
   } as unknown as NativeSandboxBinding;
 }
 

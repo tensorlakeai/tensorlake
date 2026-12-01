@@ -39,6 +39,7 @@ pub mod error;
 pub mod http_transport;
 pub mod image_builds;
 mod image_service_builds;
+pub mod observability;
 pub mod retry;
 pub mod sandbox_image_catalog;
 pub mod sandbox_images;
@@ -47,6 +48,7 @@ pub mod sandboxes;
 pub mod sse;
 pub mod usage;
 use artifact_storage::*;
+use observability::*;
 use sandbox_templates::*;
 use sandboxes::*;
 use usage::UsageClient;
@@ -365,5 +367,13 @@ impl Sdk {
             use_namespaced_endpoints,
         )
         .with_log_client(self.client.clone())
+    }
+    /// Get a client for sandbox observability, runtime security, and Flow A credential exchange.
+    ///
+    /// Pass a non-empty `namespace` (such as `"default"` or a project ID) for Tensorlake Cloud
+    /// namespaced endpoints (`/v1/namespaces/{namespace}/observability/...`), or `""` for standalone
+    /// `obsd-server` deployments (`/v1/...`).
+    pub fn observability(&self, namespace: &str) -> ObservabilityClient {
+        ObservabilityClient::new(self.client.clone(), namespace)
     }
 }

@@ -4,6 +4,7 @@
 #![allow(clippy::useless_conversion)]
 #![allow(clippy::too_many_arguments)]
 
+mod observability;
 mod tunnel;
 
 use std::future::Future;
@@ -4996,6 +4997,7 @@ fn _cloud_sdk(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<CloudSandboxClient>()?;
     module.add_class::<CloudSandboxProxyClient>()?;
     module.add_class::<CloudSandboxDesktopClient>()?;
+    module.add_class::<observability::CloudObservabilityClient>()?;
     module.add_class::<tunnel::CloudTcpTunnel>()?;
     module.add_function(wrap_pyfunction!(load_docker_config_json, module)?)?;
     module.add_function(wrap_pyfunction!(build_sandbox_image, module)?)?;
@@ -5006,5 +5008,18 @@ fn _cloud_sdk(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(wait_image_build, module)?)?;
     module.add_function(wrap_pyfunction!(cancel_image_build, module)?)?;
     module.add_function(wrap_pyfunction!(validate_managed_name, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        observability::mint_bootstrap_token,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(observability::mint_proxy_token, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        observability::build_hosted_proxy_env,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        observability::build_attach_shell_command,
+        module
+    )?)?;
     Ok(())
 }

@@ -7,6 +7,7 @@
 
 #![deny(clippy::all)]
 
+pub mod observability;
 mod repositories;
 mod sandbox;
 mod tunnel;
