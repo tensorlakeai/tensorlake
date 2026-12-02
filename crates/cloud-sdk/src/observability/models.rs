@@ -11,7 +11,7 @@ pub const DEFAULT_OBSD_VERSION: &str = "latest";
 /// Default provider label when attaching to a generic/external VM or container.
 pub const DEFAULT_PROVIDER: &str = "generic_vm";
 
-/// Request payload for `POST /v1/namespaces/{ns}/security/bootstrap-tokens`
+/// Request payload for `POST /v1/namespaces/{ns}/observability/bootstrap-tokens`
 /// (or `POST /v1/bootstrap-tokens` when no namespace is configured).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateBootstrapTokenRequest {

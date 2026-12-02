@@ -87,21 +87,18 @@ impl ObservabilityClient {
         self.namespace.as_deref()
     }
 
-    fn security_path(&self, suffix: &str) -> String {
+    fn observability_path(&self, suffix: &str) -> String {
         match &self.namespace {
-            Some(ns) => format!("/v1/namespaces/{}/security{suffix}", urlencoding::encode(ns)),
+            Some(ns) => format!(
+                "/v1/namespaces/{}/observability{suffix}",
+                urlencoding::encode(ns)
+            ),
             None => format!("/v1{suffix}"),
         }
     }
 
     fn sandboxes_path(&self, suffix: &str) -> String {
-        match &self.namespace {
-            Some(ns) => format!(
-                "/v1/namespaces/{}/sandboxes{suffix}",
-                urlencoding::encode(ns)
-            ),
-            None => format!("/v1/sandboxes{suffix}"),
-        }
+        self.observability_path(&format!("/sandboxes{suffix}"))
     }
 
     fn scope_query_pairs(&self) -> Vec<(String, String)> {
@@ -159,7 +156,7 @@ impl ObservabilityClient {
         if payload.project_id.is_none() {
             payload.project_id = self.project_id.clone();
         }
-        let path = self.security_path("/bootstrap-tokens");
+        let path = self.observability_path("/bootstrap-tokens");
         let req = self
             .client
             .build_post_json_request(Method::POST, &path, &payload)?;
@@ -210,19 +207,19 @@ impl ObservabilityClient {
 
     /// List captured forensic snapshots.
     pub async fn list_forensics(&self) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/forensics");
+        let path = self.observability_path("/forensics");
         self.get_json(&path, Vec::new()).await
     }
 
     /// Fetch details for a specific forensic snapshot.
     pub async fn get_forensic_detail(&self, snapshot_id: &str) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path(&format!("/forensics/{}", urlencoding::encode(snapshot_id)));
+        let path = self.observability_path(&format!("/forensics/{}", urlencoding::encode(snapshot_id)));
         self.get_json(&path, Vec::new()).await
     }
 
     /// List security alerts, optionally filtered by sandbox, severity, format (`"ocsf"`), or limit.
     pub async fn list_alerts(&self, params: &ListAlertsParams) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/alerts");
+        let path = self.observability_path("/alerts");
         let mut query = Vec::new();
         if let Some(sbx) = &params.sandbox_id {
             query.push(("sandbox_id".to_string(), sbx.clone()));
@@ -244,7 +241,7 @@ impl ObservabilityClient {
         &self,
         params: &ListResponsesParams,
     ) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/responses");
+        let path = self.observability_path("/responses");
         let mut query = Vec::new();
         if let Some(sbx) = &params.sandbox_id {
             query.push(("sandbox_id".to_string(), sbx.clone()));
@@ -257,19 +254,19 @@ impl ObservabilityClient {
 
     /// List all active built-in and custom detection rules in the rule registry.
     pub async fn list_rules(&self) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/rules");
+        let path = self.observability_path("/rules");
         self.get_json(&path, Vec::new()).await
     }
 
     /// Fetch the effective tenant security policy.
     pub async fn get_policy(&self) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/policy");
+        let path = self.observability_path("/policy");
         self.get_json(&path, Vec::new()).await
     }
 
     /// Replace the tenant security policy.
     pub async fn put_policy(&self, policy: &Value) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/policy");
+        let path = self.observability_path("/policy");
         let pairs = self.scope_query_pairs();
         let mut builder = self.client.request(Method::PUT, &path);
         if !pairs.is_empty() {
@@ -281,13 +278,13 @@ impl ObservabilityClient {
 
     /// Delete the custom tenant security policy, reverting to defaults.
     pub async fn delete_policy(&self) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/policy");
+        let path = self.observability_path("/policy");
         self.delete_json(&path).await
     }
 
     /// Search observed network flows by domain, IP, or JA4 fingerprint.
     pub async fn search_flows(&self, params: &SearchFlowsParams) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/search/flows");
+        let path = self.observability_path("/search/flows");
         let mut query = Vec::new();
         if let Some(domain) = &params.domain {
             query.push(("domain".to_string(), domain.clone()));
@@ -303,14 +300,14 @@ impl ObservabilityClient {
 
     /// Search observed SBOM packages across sandboxes by package name.
     pub async fn search_packages(&self, name: &str) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/search/packages");
+        let path = self.observability_path("/search/packages");
         self.get_json(&path, vec![("name".to_string(), name.to_string())])
             .await
     }
 
     /// List registered Flow A Ed25519 signing keys.
     pub async fn list_signing_keys(&self) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/signing-keys");
+        let path = self.observability_path("/signing-keys");
         self.get_json(&path, Vec::new()).await
     }
 
@@ -326,7 +323,7 @@ impl ObservabilityClient {
         if payload.project_id.is_none() {
             payload.project_id = self.project_id.clone();
         }
-        let path = self.security_path("/signing-keys");
+        let path = self.observability_path("/signing-keys");
         let req = self
             .client
             .build_post_json_request(Method::POST, &path, &payload)?;
@@ -335,13 +332,13 @@ impl ObservabilityClient {
 
     /// Revoke a Flow A signing key by `kid`.
     pub async fn revoke_signing_key(&self, kid: &str) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path(&format!("/signing-keys/{}", urlencoding::encode(kid)));
+        let path = self.observability_path(&format!("/signing-keys/{}", urlencoding::encode(kid)));
         self.delete_json(&path).await
     }
 
     /// List hosted proxy API keys (`obsd_pxyk_...`).
     pub async fn list_proxy_keys(&self) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/proxy-keys");
+        let path = self.observability_path("/proxy-keys");
         self.get_json(&path, Vec::new()).await
     }
 
@@ -357,7 +354,7 @@ impl ObservabilityClient {
         if payload.project_id.is_none() {
             payload.project_id = self.project_id.clone();
         }
-        let path = self.security_path("/proxy-keys");
+        let path = self.observability_path("/proxy-keys");
         let req = self
             .client
             .build_post_json_request(Method::POST, &path, &payload)?;
@@ -366,7 +363,7 @@ impl ObservabilityClient {
 
     /// Revoke a hosted proxy API key by `key_id`.
     pub async fn revoke_proxy_key(&self, key_id: &str) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path(&format!("/proxy-keys/{}", urlencoding::encode(key_id)));
+        let path = self.observability_path(&format!("/proxy-keys/{}", urlencoding::encode(key_id)));
         self.delete_json(&path).await
     }
 
@@ -375,7 +372,7 @@ impl ObservabilityClient {
         &self,
         params: &BandwidthUsageParams,
     ) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/usage/bandwidth");
+        let path = self.observability_path("/usage/bandwidth");
         let mut query = Vec::new();
         if let Some(sbx) = &params.sandbox_id {
             query.push(("sandbox_id".to_string(), sbx.clone()));
@@ -397,7 +394,7 @@ impl ObservabilityClient {
         &self,
         params: &ListAuditLogsParams,
     ) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/audit-logs");
+        let path = self.observability_path("/audit-logs");
         let mut query = Vec::new();
         if let Some(action) = &params.action {
             query.push(("action".to_string(), action.clone()));
@@ -413,19 +410,19 @@ impl ObservabilityClient {
 
     /// Verify the cryptographic hash chain of administrative audit logs.
     pub async fn verify_audit_logs(&self) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/audit-logs/verify");
+        let path = self.observability_path("/audit-logs/verify");
         self.get_json(&path, Vec::new()).await
     }
 
     /// List behavioral template baselines.
     pub async fn list_baselines(&self) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path("/baselines");
+        let path = self.observability_path("/baselines");
         self.get_json(&path, Vec::new()).await
     }
 
     /// Fetch a behavioral template baseline by `template_id`.
     pub async fn get_baseline(&self, template_id: &str) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path(&format!("/baselines/{}", urlencoding::encode(template_id)));
+        let path = self.observability_path(&format!("/baselines/{}", urlencoding::encode(template_id)));
         self.get_json(&path, Vec::new()).await
     }
 
@@ -435,7 +432,7 @@ impl ObservabilityClient {
         template_id: &str,
         mode: Option<&str>,
     ) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path(&format!(
+        let path = self.observability_path(&format!(
             "/baselines/{}/lock",
             urlencoding::encode(template_id)
         ));
@@ -453,7 +450,7 @@ impl ObservabilityClient {
 
     /// Delete a behavioral template baseline.
     pub async fn delete_baseline(&self, template_id: &str) -> Result<Traced<Value>, SdkError> {
-        let path = self.security_path(&format!("/baselines/{}", urlencoding::encode(template_id)));
+        let path = self.observability_path(&format!("/baselines/{}", urlencoding::encode(template_id)));
         self.delete_json(&path).await
     }
 }
@@ -470,12 +467,12 @@ mod tests {
             .unwrap();
         let namespaced = ObservabilityClient::new(client.clone(), "prj_demo");
         assert_eq!(
-            namespaced.security_path("/bootstrap-tokens"),
-            "/v1/namespaces/prj_demo/security/bootstrap-tokens"
+            namespaced.observability_path("/bootstrap-tokens"),
+            "/v1/namespaces/prj_demo/observability/bootstrap-tokens"
         );
         assert_eq!(
             namespaced.sandboxes_path("/sbx%1/timeline"),
-            "/v1/namespaces/prj_demo/sandboxes/sbx%1/timeline"
+            "/v1/namespaces/prj_demo/observability/sandboxes/sbx%1/timeline"
         );
         assert!(namespaced.scope_query_pairs().is_empty());
 
@@ -484,7 +481,7 @@ mod tests {
             Some("prj_prod".to_string()),
         );
         assert_eq!(
-            standalone.security_path("/bootstrap-tokens"),
+            standalone.observability_path("/bootstrap-tokens"),
             "/v1/bootstrap-tokens"
         );
         assert_eq!(standalone.sandboxes_path(""), "/v1/sandboxes");

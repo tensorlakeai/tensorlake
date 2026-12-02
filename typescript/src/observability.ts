@@ -1,6 +1,6 @@
 import * as defaults from "./defaults.js";
 import { SandboxError } from "./errors.js";
-import type { Traced } from "./http.js";
+import type { Traced } from "./traced.js";
 import {
   callNative,
   loadNativeSandboxBinding,

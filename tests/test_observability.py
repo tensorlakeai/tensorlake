@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from tensorlake import ObservabilityClient
-from tensorlake.applications.interface.exceptions import RemoteAPIError, SDKUsageError
+from tensorlake.cloud_client import RemoteAPIError, SDKUsageError
 from tensorlake.observability import (
     ObservabilityError,
     attach_with_seed_key,
@@ -246,10 +246,10 @@ class TestObservabilityClient(unittest.TestCase):
             self.assertEqual(pol["policy"]["egress_allowlist"], ["api.openai.com"])
 
         paths = [(m, p) for m, p, *_ in self.state.requests]
-        self.assertIn(("POST", "/v1/namespaces/prj_demo/security/bootstrap-tokens"), paths)
-        self.assertIn(("GET", "/v1/namespaces/prj_demo/sandboxes"), paths)
-        self.assertIn(("GET", "/v1/namespaces/prj_demo/security/alerts"), paths)
-        self.assertIn(("PUT", "/v1/namespaces/prj_demo/security/policy"), paths)
+        self.assertIn(("POST", "/v1/namespaces/prj_demo/observability/bootstrap-tokens"), paths)
+        self.assertIn(("GET", "/v1/namespaces/prj_demo/observability/sandboxes"), paths)
+        self.assertIn(("GET", "/v1/namespaces/prj_demo/observability/alerts"), paths)
+        self.assertIn(("PUT", "/v1/namespaces/prj_demo/observability/policy"), paths)
 
     def test_standalone_mode_routes_and_errors(self) -> None:
         client = ObservabilityClient(
