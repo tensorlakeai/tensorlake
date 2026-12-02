@@ -30,7 +30,9 @@ def _b64url_decode(s: str) -> bytes:
     return base64.urlsafe_b64decode((s + pad).encode("ascii"))
 
 
-def _make_test_seed_key(org: str = "org_acme", prj: str = "prj_demo", kid: str = "kid_test") -> str:
+def _make_test_seed_key(
+    org: str = "org_acme", prj: str = "prj_demo", kid: str = "kid_test"
+) -> str:
     payload = {
         "v": 1,
         "org": org,
@@ -43,7 +45,9 @@ def _make_test_seed_key(org: str = "org_acme", prj: str = "prj_demo", kid: str =
 
 class _StubState:
     def __init__(self) -> None:
-        self.requests: list[tuple[str, str, dict[str, list[str]], dict | None, dict[str, str]]] = []
+        self.requests: list[
+            tuple[str, str, dict[str, list[str]], dict | None, dict[str, str]]
+        ] = []
         self.policy: dict = {"default_mode": "alert"}
 
 
@@ -55,9 +59,15 @@ def _start_stub_server(state: _StubState) -> tuple[HTTPServer, str]:
         def _handle(self, method: str) -> None:
             parsed = urlparse(self.path)
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else None
+            body = (
+                json.loads(self.rfile.read(length).decode("utf-8"))
+                if length > 0
+                else None
+            )
             headers = {k.lower(): v for k, v in self.headers.items()}
-            state.requests.append((method, parsed.path, parse_qs(parsed.query), body, headers))
+            state.requests.append(
+                (method, parsed.path, parse_qs(parsed.query), body, headers)
+            )
 
             if headers.get("authorization") == "Bearer bad-key":
                 self._send(401, {"error": "invalid api key"})
@@ -89,11 +99,20 @@ def _start_stub_server(state: _StubState) -> tuple[HTTPServer, str]:
                 return
 
             if method == "GET" and parsed.path.endswith("/sandboxes"):
-                self._send(200, {"sandboxes": [{"sandbox_id": "sbx_1", "provider": "e2b"}]})
+                self._send(
+                    200, {"sandboxes": [{"sandbox_id": "sbx_1", "provider": "e2b"}]}
+                )
                 return
 
             if method == "GET" and parsed.path.endswith("/alerts"):
-                self._send(200, {"alerts": [{"rule_id": "PUBLIC_PORT_SCAN", "severity": "critical"}]})
+                self._send(
+                    200,
+                    {
+                        "alerts": [
+                            {"rule_id": "PUBLIC_PORT_SCAN", "severity": "critical"}
+                        ]
+                    },
+                )
                 return
 
             if method == "GET" and parsed.path.endswith("/rules"):
@@ -224,8 +243,12 @@ class TestObservabilityClient(unittest.TestCase):
                 template_id="agent-v1",
                 tags={"team": "ml"},
             )
-            self.assertEqual(res.credentials.bootstrap_token, "obsd_boot.stubclaims.stubsig")
-            self.assertEqual(res.credentials.ingest_endpoint, "https://ingest.tensorlake.ai")
+            self.assertEqual(
+                res.credentials.bootstrap_token, "obsd_boot.stubclaims.stubsig"
+            )
+            self.assertEqual(
+                res.credentials.ingest_endpoint, "https://ingest.tensorlake.ai"
+            )
             self.assertIsNotNone(res.credentials.proxy_env)
             self.assertEqual(res.exec_result, {"exit_code": 0})
             self.assertEqual(len(executed), 1)
@@ -235,7 +258,9 @@ class TestObservabilityClient(unittest.TestCase):
             sandboxes = client.list_sandboxes()
             self.assertEqual(sandboxes["sandboxes"][0]["sandbox_id"], "sbx_1")
 
-            alerts = client.list_alerts(sandbox_id="sbx_1", severity="critical", limit=10)
+            alerts = client.list_alerts(
+                sandbox_id="sbx_1", severity="critical", limit=10
+            )
             self.assertEqual(alerts["alerts"][0]["rule_id"], "PUBLIC_PORT_SCAN")
 
             rules = client.list_rules()
@@ -246,7 +271,9 @@ class TestObservabilityClient(unittest.TestCase):
             self.assertEqual(pol["policy"]["egress_allowlist"], ["api.openai.com"])
 
         paths = [(m, p) for m, p, *_ in self.state.requests]
-        self.assertIn(("POST", "/v1/namespaces/prj_demo/observability/bootstrap-tokens"), paths)
+        self.assertIn(
+            ("POST", "/v1/namespaces/prj_demo/observability/bootstrap-tokens"), paths
+        )
         self.assertIn(("GET", "/v1/namespaces/prj_demo/observability/sandboxes"), paths)
         self.assertIn(("GET", "/v1/namespaces/prj_demo/observability/alerts"), paths)
         self.assertIn(("PUT", "/v1/namespaces/prj_demo/observability/policy"), paths)
@@ -259,7 +286,9 @@ class TestObservabilityClient(unittest.TestCase):
             organization_id="org_acme",
             project_id="prj_prod",
         )
-        creds = client.create_bootstrap_token(sandbox_id="sbx_docker_1", provider="docker")
+        creds = client.create_bootstrap_token(
+            sandbox_id="sbx_docker_1", provider="docker"
+        )
         self.assertEqual(creds.org_id, "org_acme")
         self.assertEqual(self.state.requests[-1][1], "/v1/bootstrap-tokens")
 

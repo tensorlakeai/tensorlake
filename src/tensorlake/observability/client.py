@@ -208,7 +208,9 @@ class ObservabilityClient:
             or _non_empty_env("TENSORLAKE_API_URL")
             or "https://api.tensorlake.ai"
         )
-        resolved_key = api_key if api_key is not None else _non_empty_env("TENSORLAKE_API_KEY")
+        resolved_key = (
+            api_key if api_key is not None else _non_empty_env("TENSORLAKE_API_KEY")
+        )
         if namespace is None:
             resolved_ns: str | None = (
                 _non_empty_env("TENSORLAKE_NAMESPACE")
@@ -396,9 +398,7 @@ class ObservabilityClient:
         limit: int | None = None,
     ) -> dict[str, Any]:
         return _parse_json(
-            self._call(
-                self._client.list_responses, sandbox_id=sandbox_id, limit=limit
-            )
+            self._call(self._client.list_responses, sandbox_id=sandbox_id, limit=limit)
         )
 
     def list_rules(self) -> dict[str, Any]:
@@ -408,9 +408,7 @@ class ObservabilityClient:
         return _parse_json(self._call(self._client.get_policy))
 
     def put_policy(self, policy: dict[str, Any]) -> dict[str, Any]:
-        return _parse_json(
-            self._call(self._client.put_policy, json.dumps(policy))
-        )
+        return _parse_json(self._call(self._client.put_policy, json.dumps(policy)))
 
     def delete_policy(self) -> dict[str, Any]:
         return _parse_json(self._call(self._client.delete_policy))
