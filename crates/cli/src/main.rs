@@ -145,9 +145,9 @@ enum Commands {
         no_confirm: bool,
     },
 
-    /// Manage sandbox observability, runtime security alerts, rules, and policies
-    #[command(subcommand, alias = "obs")]
-    Security(commands::security::SecurityCommands),
+    /// Manage sandbox observability, alerts, rules, and egress policies
+    #[command(subcommand, name = "obs", alias = "observability", alias = "security")]
+    Obs(commands::obs::ObsCommands),
     /// Manage shared drives with continuous autosave and permanent snapshots
     #[command(subcommand, name = "fs")]
     Fs(FsCommands),
@@ -2272,9 +2272,9 @@ async fn run_command(
             directory,
             no_confirm,
         } => commands::init::run(ctx, directory.as_deref(), no_confirm).await,
-        Commands::Security(subcmd) => {
+        Commands::Obs(subcmd) => {
             ensure_auth_for_api_key_scoped_project(ctx).await?;
-            commands::security::run(ctx, subcmd).await
+            commands::obs::run(ctx, subcmd).await
         }
         Commands::Fs(subcmd) => run_fs_command(ctx, subcmd).await,
         Commands::SshKeys(subcmd) => {

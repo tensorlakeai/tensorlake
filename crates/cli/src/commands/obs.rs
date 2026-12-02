@@ -1,4 +1,4 @@
-//! CLI commands for Tensorlake Sandbox Observability & Runtime Security (`tl security`).
+//! CLI commands for Tensorlake Sandbox Observability & Runtime Security (`tl obs`).
 
 use std::path::PathBuf;
 
@@ -17,7 +17,7 @@ use crate::error::{CliError, Result};
 use crate::output::table::new_table;
 
 #[derive(Subcommand)]
-pub enum SecurityCommands {
+pub enum ObsCommands {
     /// List monitored sandboxes
     Sandboxes {
         /// Output raw JSON
@@ -384,10 +384,10 @@ fn prop_val<'a>(comp: &'a Value, prop_name: &str) -> &'a str {
         .unwrap_or("-")
 }
 
-pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
+pub async fn run(ctx: &CliContext, cmd: ObsCommands) -> Result<()> {
     let client = observability_client(ctx)?;
     match cmd {
-        SecurityCommands::Sandboxes { json } => {
+        ObsCommands::Sandboxes { json } => {
             let res = client.list_sandboxes().await?;
             if json {
                 return print_pretty_json(&res);
@@ -432,7 +432,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
             println!("{table}");
             Ok(())
         }
-        SecurityCommands::Timeline { sandbox_id, json } => {
+        ObsCommands::Timeline { sandbox_id, json } => {
             let res = client.get_timeline(&sandbox_id).await?;
             if json {
                 return print_pretty_json(&res);
@@ -526,7 +526,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
             }
             Ok(())
         }
-        SecurityCommands::Sbom { sandbox_id, json } => {
+        ObsCommands::Sbom { sandbox_id, json } => {
             let res = client.get_sbom(&sandbox_id).await?;
             if json {
                 return print_pretty_json(&res);
@@ -559,7 +559,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
             println!("{} total components (pass --json for full CycloneDX 1.5 output)", comps.len());
             Ok(())
         }
-        SecurityCommands::Vulns {
+        ObsCommands::Vulns {
             sandbox_id,
             only_in_use,
             json,
@@ -622,7 +622,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
             println!("{table}");
             Ok(())
         }
-        SecurityCommands::Flows {
+        ObsCommands::Flows {
             domain,
             ip,
             ja4,
@@ -677,7 +677,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
             println!("{table}");
             Ok(())
         }
-        SecurityCommands::Packages { name, json } => {
+        ObsCommands::Packages { name, json } => {
             let res = client.search_packages(&name).await?;
             if json {
                 return print_pretty_json(&res);
@@ -718,7 +718,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
             println!("{table}");
             Ok(())
         }
-        SecurityCommands::Alerts {
+        ObsCommands::Alerts {
             sandbox_id,
             severity,
             format,
@@ -763,7 +763,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
             println!("{table}");
             Ok(())
         }
-        SecurityCommands::Forensics(sub) => match sub {
+        ObsCommands::Forensics(sub) => match sub {
             ForensicsCommands::List { json } => {
                 let res = client.list_forensics().await?;
                 if json {
@@ -806,7 +806,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
                 print_pretty_json(&res)
             }
         },
-        SecurityCommands::Responses {
+        ObsCommands::Responses {
             sandbox_id,
             limit,
             json,
@@ -845,7 +845,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
             println!("{table}");
             Ok(())
         }
-        SecurityCommands::Baselines(sub) => match sub {
+        ObsCommands::Baselines(sub) => match sub {
             BaselinesCommands::List { json } => {
                 let res = client.list_baselines().await?;
                 if json {
@@ -899,7 +899,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
                 print_pretty_json(&res)
             }
         },
-        SecurityCommands::AuditLogs(sub) => match sub {
+        ObsCommands::AuditLogs(sub) => match sub {
             AuditLogsCommands::List {
                 action,
                 actor,
@@ -955,7 +955,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
                 print_pretty_json(&res)
             }
         },
-        SecurityCommands::Rules { json } => {
+        ObsCommands::Rules { json } => {
             let res = client.list_rules().await?;
             if json {
                 return print_pretty_json(&res);
@@ -995,7 +995,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
             println!("{} rules", rules.len());
             Ok(())
         }
-        SecurityCommands::Policy(sub) => match sub {
+        ObsCommands::Policy(sub) => match sub {
             SecurityPolicyCommands::Get => {
                 let res = client.get_policy().await?;
                 print_pretty_json(&res)
@@ -1021,7 +1021,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
                 print_pretty_json(&res)
             }
         },
-        SecurityCommands::BootstrapToken {
+        ObsCommands::BootstrapToken {
             sandbox_id,
             provider,
             template_id,
@@ -1068,7 +1068,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
             })?;
             print_pretty_json(&val)
         }
-        SecurityCommands::SigningKeys(sub) => match sub {
+        ObsCommands::SigningKeys(sub) => match sub {
             SigningKeysCommands::List { json } => {
                 let res = client.list_signing_keys().await?;
                 if json {
@@ -1111,7 +1111,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
                 print_pretty_json(&res)
             }
         },
-        SecurityCommands::ProxyKeys(sub) => match sub {
+        ObsCommands::ProxyKeys(sub) => match sub {
             ProxyKeysCommands::List { json } => {
                 let res = client.list_proxy_keys().await?;
                 if json {
@@ -1151,7 +1151,7 @@ pub async fn run(ctx: &CliContext, cmd: SecurityCommands) -> Result<()> {
                 print_pretty_json(&res)
             }
         },
-        SecurityCommands::Bandwidth {
+        ObsCommands::Bandwidth {
             sandbox_id,
             group_by,
             json,
