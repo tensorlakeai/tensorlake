@@ -219,7 +219,7 @@ export class CliNotFoundError extends MountError {
     super(
       `Mount operations require the Tensorlake CLI (\`tl\`) with \`tl ${command}\` ` +
         `support: ${detail}. Install or upgrade it with: ` +
-        "curl -fsSL https://tensorlake.ai/install.sh | sh",
+        "curl -fsSL https://tensorlake.ai/install | sh",
     );
     this.name = "CliNotFoundError";
   }
