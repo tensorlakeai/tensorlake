@@ -21,6 +21,16 @@
         "types": "./dist/index.d.cts",
         "default": "./dist/index.cjs"
       }
+    },
+    "./observability": {
+      "import": {
+        "types": "./dist/observability.d.ts",
+        "default": "./dist/observability.js"
+      },
+      "require": {
+        "types": "./dist/observability.d.cts",
+        "default": "./dist/observability.cjs"
+      }
     }
   },
   "files": [

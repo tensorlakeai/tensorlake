@@ -7,6 +7,7 @@ const { version } = require("./package.json");
 export default defineConfig({
   entry: [
     "src/index.ts",
+    "src/observability.ts",
     "src/native-worker.ts",
     "src/sandbox-image.ts",
   ],

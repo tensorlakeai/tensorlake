@@ -4228,6 +4228,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "reqwest-middleware",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

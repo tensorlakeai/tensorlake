@@ -33,6 +33,7 @@ pin-project-lite = { workspace = true }
 png = { workspace = true }
 postcard = { workspace = true }
 reqwest = { workspace = true }
+ring = { workspace = true }
 rustls = { workspace = true }
 webpki-root-certs = { workspace = true }
 eventsource-stream = { workspace = true }

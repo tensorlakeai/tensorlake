@@ -7,6 +7,7 @@ pub mod fs_runtime;
 pub mod git;
 pub mod init;
 pub mod login;
+pub mod obs;
 pub mod sbx;
 pub mod ssh_keys;
 pub mod usage;

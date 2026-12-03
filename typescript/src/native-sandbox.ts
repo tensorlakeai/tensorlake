@@ -289,6 +289,89 @@ interface NativeUsageClientCtor {
   ): NativeUsageClient;
 }
 
+export interface NativeObservabilityClient {
+  createBootstrapToken(requestJson?: string | null): Promise<TracedJson>;
+  listSandboxes(): Promise<TracedJson>;
+  getTimeline(sandboxId: string): Promise<TracedJson>;
+  getSbom(sandboxId: string): Promise<TracedJson>;
+  getSandboxVulns(
+    sandboxId: string,
+    onlyInUse?: boolean | null,
+  ): Promise<TracedJson>;
+  triggerForensicSnapshot(sandboxId: string): Promise<TracedJson>;
+  listForensics(): Promise<TracedJson>;
+  getForensicDetail(snapshotId: string): Promise<TracedJson>;
+  listAlerts(paramsJson?: string | null): Promise<TracedJson>;
+  listResponses(paramsJson?: string | null): Promise<TracedJson>;
+  listRules(): Promise<TracedJson>;
+  getPolicy(): Promise<TracedJson>;
+  putPolicy(policyJson: string): Promise<TracedJson>;
+  deletePolicy(): Promise<TracedJson>;
+  searchFlows(paramsJson?: string | null): Promise<TracedJson>;
+  searchPackages(name: string): Promise<TracedJson>;
+  listSigningKeys(): Promise<TracedJson>;
+  createSigningKey(requestJson?: string | null): Promise<TracedJson>;
+  revokeSigningKey(kid: string): Promise<TracedJson>;
+  listProxyKeys(): Promise<TracedJson>;
+  createProxyKey(requestJson?: string | null): Promise<TracedJson>;
+  revokeProxyKey(keyId: string): Promise<TracedJson>;
+  getBandwidthUsage(paramsJson?: string | null): Promise<TracedJson>;
+  listAuditLogs(paramsJson?: string | null): Promise<TracedJson>;
+  verifyAuditLogs(): Promise<TracedJson>;
+  listBaselines(): Promise<TracedJson>;
+  getBaseline(templateId: string): Promise<TracedJson>;
+  lockBaseline(templateId: string, mode?: string | null): Promise<TracedJson>;
+  deleteBaseline(templateId: string): Promise<TracedJson>;
+}
+
+interface NativeObservabilityClientCtor {
+  new (
+    apiUrl: string,
+    apiKey?: string | null,
+    organizationId?: string | null,
+    projectId?: string | null,
+    namespace?: string | null,
+    userAgent?: string | null,
+    requestTimeoutSec?: number | null,
+  ): NativeObservabilityClient;
+}
+
+export interface NativeMintBootstrapTokenOptions {
+  seedKey?: string;
+  sandboxId?: string;
+  provider?: string;
+  templateId?: string;
+  ttlS?: number;
+  maxTtlS?: number;
+  nowUnix?: number;
+}
+
+export interface NativeMintProxyTokenOptions {
+  seedKey?: string;
+  sandboxId?: string;
+  ttlS?: number;
+  nowUnix?: number;
+}
+
+export interface NativeHostedProxyEnvOptions {
+  gatewayUrl: string;
+  token?: string;
+  seedKey?: string;
+  sandboxId?: string;
+  ttlS?: number;
+}
+
+export interface NativeAttachShellCommandOptions {
+  endpoint: string;
+  bootstrapToken: string;
+  sandboxId: string;
+  provider?: string;
+  templateId?: string;
+  version?: string;
+  installerUrl?: string;
+  tags?: Record<string, string>;
+}
+
 interface NativeSandboxProxyClientCtor {
   new (
     proxyUrl: string,
@@ -308,8 +391,21 @@ export interface NativeSandboxBinding {
   NativeSandboxProxyClient: NativeSandboxProxyClientCtor;
   NativeRepositoryClient?: NativeRepositoryClientCtor;
   NativeUsageClient?: NativeUsageClientCtor;
+  NativeObservabilityClient?: NativeObservabilityClientCtor;
   /** Validate a managed-process name; throws on failure. Single source-of-truth rule in Rust. */
   validateManagedName: (name: string) => void | Promise<void>;
+  mintBootstrapToken?: (
+    options?: NativeMintBootstrapTokenOptions | null,
+  ) => string | Promise<string>;
+  mintProxyToken?: (
+    options?: NativeMintProxyTokenOptions | null,
+  ) => string | Promise<string>;
+  buildHostedProxyEnv?: (
+    options: NativeHostedProxyEnvOptions,
+  ) => string | Promise<string>;
+  buildAttachShellCommand?: (
+    options: NativeAttachShellCommandOptions,
+  ) => string | Promise<string>;
 }
 
 export interface NativeTcpTunnel {

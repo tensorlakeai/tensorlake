@@ -21,6 +21,17 @@ export type {
   UsageReadOptions,
   UsageSummary,
 } from "./usage.js";
+export {
+  ObservabilityClient,
+  DEFAULT_OBSD_INSTALLER_URL,
+  DEFAULT_OBSD_VERSION,
+  DEFAULT_OBSD_PROVIDER,
+  mintBootstrapToken,
+  mintProxyToken,
+  buildHostedProxyEnv,
+  buildAttachShellCommand,
+  attachWithSeedKey,
+} from "./observability.js";
 export { RepositoryMount } from "./repository-mount.js";
 export type {
   RepositoryMountOptions,
@@ -266,3 +277,24 @@ export type {
   RepositoryHandle,
   RepositoryInfo,
 } from "./repositories.js";
+
+export type {
+  HostedProxyEnv,
+  BootstrapCredentials,
+  ObservabilityClientOptions,
+  CreateBootstrapTokenOptions,
+  AttachOptions,
+  AttachResult,
+  MintBootstrapTokenOptions,
+  MintProxyTokenOptions,
+  BuildHostedProxyEnvOptions,
+  BuildAttachShellCommandOptions,
+  AttachWithSeedKeyOptions,
+  ListAlertsOptions,
+  ListResponsesOptions,
+  SearchFlowsOptions,
+  CreateSigningKeyOptions,
+  CreateProxyKeyOptions,
+  BandwidthUsageOptions,
+  ListAuditLogsOptions,
+} from "./observability.js";
