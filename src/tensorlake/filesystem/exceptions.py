@@ -90,5 +90,5 @@ class CliNotFoundError(MountError):
         super().__init__(
             "Mount operations require the Tensorlake CLI (`tl`) with `tl fs` "
             f"support: {detail}. Install or upgrade it with: "
-            "curl -fsSL https://tensorlake.ai/install.sh | sh"
+            "curl -fsSL https://tensorlake.ai/install | sh"
         )
