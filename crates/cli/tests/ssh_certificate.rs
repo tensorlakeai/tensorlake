@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -16,11 +17,27 @@ struct Recorded {
     body: String,
 }
 
-/// Runs `tl sbx ssh-cert` against a fixture that answers the API and the sandbox proxy with
+/// The API key introspection response that precedes project-scoped requests.
+fn introspection() -> (u16, Value) {
+    (
+        200,
+        json!({"organizationId": "org-test", "projectId": "project-test"}),
+    )
+}
+
+/// `tl sbx ssh-cert --identity <identity> sbx-1`.
+fn ssh_cert_args(identity: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["ssh-cert".into(), "--identity".into()];
+    args.push(identity.into());
+    args.push("sbx-1".into());
+    args
+}
+
+/// Runs `tl sbx <args>` against a fixture that answers the API and the sandbox proxy with
 /// `responses` in order, and returns the output and the requests it received.
 async fn run_helper(
     home: &Path,
-    identity: &Path,
+    args: Vec<OsString>,
     responses: Vec<(u16, Value)>,
 ) -> (std::process::Output, Vec<Recorded>) {
     timeout(Duration::from_secs(20), async {
@@ -28,12 +45,6 @@ async fn run_helper(
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let mut recorded = Vec::new();
-            // API key introspection precedes the sandbox requests.
-            let responses = std::iter::once((
-                200,
-                json!({"organizationId": "org-test", "projectId": "project-test"}),
-            ))
-            .chain(responses);
             for (status, body) in responses {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
@@ -70,10 +81,8 @@ async fn run_helper(
         });
         let url = format!("http://{address}");
         let output = Command::new(env!("CARGO_BIN_EXE_tl"))
-            .args(["--api-url", &url, "--api-key", "test-key", "sbx", "ssh-cert"])
-            .arg("--identity")
-            .arg(identity)
-            .arg("sbx-1")
+            .args(["--api-url", &url, "--api-key", "test-key", "sbx"])
+            .args(args)
             .current_dir(home)
             .env("HOME", home)
             .env("TENSORLAKE_SANDBOX_PROXY_URL", &url)
@@ -97,7 +106,7 @@ fn write_identity(dir: &Path) -> std::path::PathBuf {
     std::fs::write(&identity, "not a real private key").unwrap();
     std::fs::write(
         dir.join("key.pub"),
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAATEST user@laptop\n",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICD29lt5OZYTVXrSmdXtTtdLlP8lMza+VZmqZwGOeTRI user@laptop\n",
     )
     .unwrap();
     identity
@@ -120,8 +129,9 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
 
     let (output, requests) = run_helper(
         home.path(),
-        &identity,
+        ssh_cert_args(&identity),
         vec![
+            introspection(),
             (
                 200,
                 json!({
@@ -177,7 +187,7 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
     let body: Value = serde_json::from_str(&issue.body).unwrap();
     assert_eq!(
         body,
-        json!({"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAATEST"})
+        json!({"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICD29lt5OZYTVXrSmdXtTtdLlP8lMza+VZmqZwGOeTRI"})
     );
 
     assert_eq!(
@@ -201,7 +211,12 @@ async fn ssh_cert_names_the_older_image_for_a_daemon_without_certificates() {
     ] {
         let home = tempfile::tempdir().unwrap();
         let identity = write_identity(home.path());
-        let (output, requests) = run_helper(home.path(), &identity, vec![enable]).await;
+        let (output, requests) = run_helper(
+            home.path(),
+            ssh_cert_args(&identity),
+            vec![introspection(), enable],
+        )
+        .await;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stderr}");
         assert!(stderr.contains(OLDER_IMAGE), "{stderr}");
@@ -210,4 +225,109 @@ async fn ssh_cert_names_the_older_image_for_a_daemon_without_certificates() {
         assert!(!home.path().join("key-sbx-1-cert.pub").exists());
         assert!(!known_hosts(home.path()).exists());
     }
+}
+
+const FINGERPRINT: &str = "SHA256:IC9vT/YiPWEydKGQcuQoeCzaCXQWFAJBh307CT28RS4";
+
+fn setup_args(identity: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["ssh".into(), "keys".into(), "setup".into()];
+    args.extend(["--name".into(), "laptop".into(), "--identity".into()]);
+    args.push(identity.into());
+    args
+}
+
+fn stored_key(fingerprint: &str) -> Value {
+    json!({
+        "id": "ssh_key_1", "name": "laptop", "keyType": "ssh-ed25519",
+        "fingerprint": fingerprint, "createdAt": "2026-12-04T00:00:00Z", "lastUsedAt": null,
+    })
+}
+
+#[tokio::test]
+async fn ssh_keys_setup_registers_only_the_public_key() {
+    let home = tempfile::tempdir().unwrap();
+    let identity = write_identity(home.path());
+    let (output, requests) = run_helper(
+        home.path(),
+        setup_args(&identity),
+        vec![(200, json!({"items": []})), (201, stored_key(FINGERPRINT))],
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains(FINGERPRINT), "{stdout}");
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0]
+            .head
+            .starts_with("GET /platform/v1/users/me/ssh-keys ")
+    );
+    assert!(
+        requests[1]
+            .head
+            .starts_with("POST /platform/v1/users/me/ssh-keys ")
+    );
+    let body: Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "name": "laptop",
+            "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICD29lt5OZYTVXrSmdXtTtdLlP8lMza+VZmqZwGOeTRI",
+        })
+    );
+}
+
+#[tokio::test]
+async fn ssh_keys_setup_skips_a_registered_fingerprint() {
+    let home = tempfile::tempdir().unwrap();
+    let identity = write_identity(home.path());
+    let (output, requests) = run_helper(
+        home.path(),
+        setup_args(&identity),
+        vec![(200, json!({"items": [stored_key(FINGERPRINT)]}))],
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("already registered as ssh_key_1"),
+        "{stdout}"
+    );
+    assert_eq!(requests.len(), 1);
+}
+
+#[tokio::test]
+async fn ssh_keys_setup_fails_when_the_stored_fingerprint_differs() {
+    let home = tempfile::tempdir().unwrap();
+    let identity = write_identity(home.path());
+    let (output, _) = run_helper(
+        home.path(),
+        setup_args(&identity),
+        vec![
+            (200, json!({"items": []})),
+            (201, stored_key("SHA256:somethingelse")),
+        ],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("SHA256:somethingelse"), "{stderr}");
+    assert!(stderr.contains(FINGERPRINT), "{stderr}");
+}
+
+#[tokio::test]
+async fn ssh_keys_setup_refuses_a_private_key_before_any_request() {
+    let home = tempfile::tempdir().unwrap();
+    let identity = home.path().join("key");
+    std::fs::write(
+        home.path().join("key.pub"),
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    let (output, requests) = run_helper(home.path(), setup_args(&identity), vec![]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("private key"), "{stderr}");
+    assert!(requests.is_empty());
 }

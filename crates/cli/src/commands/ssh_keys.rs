@@ -4,7 +4,12 @@ use serde::{Deserialize, Serialize};
 use tensorlake::error::SdkError;
 use tensorlake::{Client, ClientBuilder};
 
+use std::path::Path;
+
 use crate::auth::context::CliContext;
+use crate::commands::ssh_key_file::{
+    SshDirLock, default_identity, generate_ed25519, path_exists, read_public_key,
+};
 use crate::error::{CliError, Result, remote_message};
 use crate::output::table::new_table;
 
@@ -104,6 +109,100 @@ pub async fn add(ctx: &CliContext, name: &str, public_key_arg: &str) -> Result<(
     Ok(())
 }
 
+/// Create the default key, or read the key at `identity`, and register its public key.
+///
+/// Only the `.pub` file is read and only `<type> <base64>` and the name are sent. A key
+/// whose fingerprint is already registered is reported and left as it is. The fingerprint
+/// the server stores must equal the local one.
+pub async fn setup(
+    ctx: &CliContext,
+    identity: Option<&Path>,
+    name: Option<&str>,
+    force: bool,
+) -> Result<()> {
+    let key = match identity {
+        Some(path) => read_public_key(path)?,
+        None => {
+            let path = default_identity();
+            let _lock = SshDirLock::acquire()?;
+            if force || !path_exists(&path) {
+                generate_ed25519(&path, force, "tensorlake")?;
+                println!("created {}", path.display());
+            } else {
+                println!("using the existing key {}", path.display());
+            }
+            read_public_key(&path)?
+        }
+    };
+    let fingerprint = key.fingerprint();
+
+    let client = http_client(ctx)?;
+    let request = client
+        .build_get_json_request(BASE_PATH, None)
+        .map_err(map_sdk_error)?;
+    let listing = client
+        .execute_json::<ListResponse>(request)
+        .await
+        .map_err(map_sdk_error)?
+        .into_inner()
+        .items;
+    if let Some(existing) = listing
+        .iter()
+        .find(|k| same_fingerprint(&k.fingerprint, &fingerprint))
+    {
+        println!("already registered as {} ({})", existing.id, existing.name);
+        println!("  fingerprint {fingerprint}");
+        return Ok(());
+    }
+
+    let name = match name.map(str::trim) {
+        Some("") => return Err(CliError::usage("name must not be empty")),
+        Some(name) => name.to_string(),
+        None => default_key_name(),
+    };
+    let public_key = key.openssh_line();
+    let body = CreateRequest {
+        name: &name,
+        public_key: &public_key,
+    };
+    let request = client
+        .build_post_json_request(Method::POST, BASE_PATH, &body)
+        .map_err(map_sdk_error)?;
+    let created = client
+        .execute_json::<ApiSshKey>(request)
+        .await
+        .map_err(map_create_sdk_error)?
+        .into_inner();
+    if !same_fingerprint(&created.fingerprint, &fingerprint) {
+        return Err(CliError::Other(anyhow::anyhow!(
+            "the server stored fingerprint {} for key {}, but the local key is {fingerprint}; \
+             remove it with `tl sbx ssh keys rm {}`",
+            created.fingerprint,
+            created.id,
+            created.id
+        )));
+    }
+    println!("registered {}", created.id);
+    println!("  name        {}", created.name);
+    println!("  type        {}", created.key_type);
+    println!("  fingerprint {}", created.fingerprint);
+    Ok(())
+}
+
+/// `<host name>-<YYYY-MM-DD>`.
+fn default_key_name() -> String {
+    let host = gethostname::gethostname().to_string_lossy().into_owned();
+    let host = host.split('.').next().unwrap_or_default();
+    let host = if host.is_empty() { "tl" } else { host };
+    format!("{host}-{}", chrono::Local::now().format("%Y-%m-%d"))
+}
+
+/// Fingerprints compare with or without the `SHA256:` prefix.
+fn same_fingerprint(a: &str, b: &str) -> bool {
+    let strip = |value: &str| value.trim().trim_start_matches("SHA256:").to_string();
+    strip(a) == strip(b)
+}
+
 pub async fn remove(ctx: &CliContext, key_ids: &[String]) -> Result<()> {
     if key_ids.is_empty() {
         return Err(CliError::usage("at least one key id is required"));
@@ -147,11 +246,18 @@ fn resolve_key_id(input: &str, listing: &[ApiSshKey]) -> Option<String> {
     if listing.iter().any(|k| k.id == input) {
         return Some(input.to_string());
     }
-    // 2) Exact name match. Fingerprint match is intentionally not supported
-    //    here — it would conflate "is this fingerprint registered?" with
-    //    "delete the key with this fingerprint" and risks accidental deletes
-    //    if the same key has been re-registered after a rotation.
+    // 2) Exact name match, then a `SHA256:` fingerprint. Each must match one key.
     let matches: Vec<&ApiSshKey> = listing.iter().filter(|k| k.name == input).collect();
+    if let [single] = matches.as_slice() {
+        return Some(single.id.clone());
+    }
+    if !matches.is_empty() || !input.starts_with("SHA256:") {
+        return None;
+    }
+    let matches: Vec<&ApiSshKey> = listing
+        .iter()
+        .filter(|k| same_fingerprint(&k.fingerprint, input))
+        .collect();
     match matches.as_slice() {
         [single] => Some(single.id.clone()),
         _ => None, // 0 or >1 — ambiguous
@@ -256,6 +362,33 @@ mod tests {
     fn resolve_id_rejects_ambiguous_name() {
         let listing = vec![mk("ssh_key_aaa", "laptop"), mk("ssh_key_bbb", "laptop")];
         assert_eq!(resolve_key_id("laptop", &listing), None);
+    }
+
+    #[test]
+    fn resolve_id_matches_a_unique_fingerprint() {
+        let mut laptop = mk("ssh_key_aaa", "laptop");
+        laptop.fingerprint = "SHA256:one".into();
+        let mut desktop = mk("ssh_key_bbb", "desktop");
+        desktop.fingerprint = "two".into();
+        let listing = vec![laptop, desktop];
+        assert_eq!(
+            resolve_key_id("SHA256:one", &listing).as_deref(),
+            Some("ssh_key_aaa")
+        );
+        // The server may store the fingerprint without its prefix.
+        assert_eq!(
+            resolve_key_id("SHA256:two", &listing).as_deref(),
+            Some("ssh_key_bbb")
+        );
+        assert_eq!(resolve_key_id("SHA256:three", &listing), None);
+        assert_eq!(resolve_key_id("one", &listing), None);
+    }
+
+    #[test]
+    fn fingerprints_compare_with_or_without_prefix() {
+        assert!(same_fingerprint("SHA256:abc", "abc"));
+        assert!(same_fingerprint("SHA256:abc", "SHA256:abc"));
+        assert!(!same_fingerprint("SHA256:abc", "SHA256:abd"));
     }
 
     #[test]

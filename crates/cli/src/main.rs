@@ -492,11 +492,25 @@ enum SshKeysCommands {
         /// Path to an OpenSSH public key file or the literal key body
         public_key: String,
     },
-    /// Remove one or more SSH keys (by id or by unique name)
+    /// Remove one or more SSH keys (by id, unique name, or fingerprint)
     Rm {
-        /// Key ids (`ssh_key_…`) or unique names to remove
+        /// Key ids (`ssh_key_…`), unique names, or `SHA256:` fingerprints to remove
         #[arg(required = true)]
         keys: Vec<String>,
+    },
+    /// Create an ed25519 key on this machine and register its public key in one step.
+    /// The key goes to ~/.config/tensorlake/ssh/id_ed25519 (an existing key there is reused);
+    /// only the public key is sent.
+    Setup {
+        /// Register this existing key instead; only its `.pub` file is read
+        #[arg(long, conflicts_with = "force")]
+        identity: Option<PathBuf>,
+        /// Label for the key (default: <host name>-<date>)
+        #[arg(short, long)]
+        name: Option<String>,
+        /// Replace the existing default key with a new one
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -3433,6 +3447,11 @@ async fn run_ssh_keys_command(ctx: &CliContext, subcmd: SshKeysCommands) -> erro
             commands::ssh_keys::add(ctx, &name, &public_key).await
         }
         SshKeysCommands::Rm { keys } => commands::ssh_keys::remove(ctx, &keys).await,
+        SshKeysCommands::Setup {
+            identity,
+            name,
+            force,
+        } => commands::ssh_keys::setup(ctx, identity.as_deref(), name.as_deref(), force).await,
     }
 }
 

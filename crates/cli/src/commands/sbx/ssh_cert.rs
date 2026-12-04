@@ -8,7 +8,6 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -19,7 +18,10 @@ use crate::commands::sbx::tunnel::build_proxy_headers;
 use crate::commands::sbx::{
     native_ssh, resolve_sandbox_proxy_target, sandbox_endpoint, with_sandbox_headers,
 };
-use crate::config::files::{config_dir, normalize_api_url, write_file_atomically};
+use crate::commands::ssh_key_file::{
+    SshDirLock, default_identity, generate_ed25519, path_exists, read_public_key, ssh_dir,
+};
+use crate::config::files::{normalize_api_url, write_file_atomically};
 use crate::error::{CliError, Result};
 
 const SSH_PORT: u16 = 22;
@@ -52,15 +54,6 @@ struct SandboxIdentity {
     #[serde(alias = "id")]
     sandbox_id: Option<String>,
     name: Option<String>,
-}
-
-/// `~/.config/tensorlake/ssh`, where the default key and the managed known_hosts live.
-fn ssh_dir() -> PathBuf {
-    config_dir().join("ssh")
-}
-
-fn default_identity() -> PathBuf {
-    ssh_dir().join("id_ed25519")
 }
 
 fn known_hosts_path() -> PathBuf {
@@ -111,7 +104,10 @@ pub async fn certificate(
         .unwrap_or_else(default_identity);
     let public_key = {
         let _lock = SshDirLock::acquire()?;
-        ensure_key(&identity)?
+        if !path_exists(&identity) {
+            generate_ed25519(&identity, false, "tensorlake")?;
+        }
+        read_public_key(&identity)?.openssh_line()
     };
     let client = ctx.client()?;
 
@@ -265,96 +261,6 @@ fn global_args(ctx: &CliContext) -> Vec<String> {
         args.extend(["--context".to_string(), context.clone()]);
     }
     args
-}
-
-/// Serializes key creation and known_hosts updates between parallel `ssh-cert` runs.
-struct SshDirLock {
-    file: fs::File,
-}
-
-impl SshDirLock {
-    fn acquire() -> Result<Self> {
-        let dir = ssh_dir();
-        create_private_dir(&dir)?;
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(".lock"))?;
-        file.lock()?;
-        Ok(Self { file })
-    }
-}
-
-impl Drop for SshDirLock {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
-}
-
-fn create_private_dir(dir: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-    }
-    #[cfg(not(unix))]
-    fs::create_dir_all(dir)?;
-    Ok(())
-}
-
-/// Reuse the key at `identity`, or create an ed25519 key there, and return its public key
-/// as `<type> <base64>`.
-fn ensure_key(identity: &Path) -> Result<String> {
-    if !identity.exists() {
-        if let Some(parent) = identity.parent().filter(|p| !p.as_os_str().is_empty()) {
-            create_private_dir(parent)?;
-        }
-        let status = Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-C", "tensorlake", "-f"])
-            .arg(identity)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .status()
-            .map_err(|error| CliError::usage(format!("failed to run ssh-keygen: {error}")))?;
-        if !status.success() {
-            return Err(CliError::usage(format!(
-                "ssh-keygen could not create {}",
-                identity.display()
-            )));
-        }
-    }
-    let mut public_path = identity.as_os_str().to_os_string();
-    public_path.push(".pub");
-    let line = match fs::read_to_string(&public_path) {
-        Ok(line) => line,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let output = Command::new("ssh-keygen")
-                .arg("-y")
-                .arg("-f")
-                .arg(identity)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|error| CliError::usage(format!("failed to run ssh-keygen: {error}")))?;
-            if !output.status.success() {
-                return Err(CliError::usage(format!(
-                    "ssh-keygen could not read the public key of {}",
-                    identity.display()
-                )));
-            }
-            String::from_utf8_lossy(&output.stdout).into_owned()
-        }
-        Err(error) => return Err(error.into()),
-    };
-    parse_public_key_line(&line).ok_or_else(|| {
-        CliError::usage(format!(
-            "{} does not hold an OpenSSH public key",
-            PathBuf::from(public_path).display()
-        ))
-    })
 }
 
 /// `<type> <base64>` from one OpenSSH public key line, without its comment.

@@ -67,3 +67,28 @@ image, `tl sbx ssh-cert` stops with:
 ```
 this sandbox runs an older image; use ssh.tensorlake.ai or restart the sandbox
 ```
+
+## Register a key for ssh.tensorlake.ai
+
+The `ssh.tensorlake.ai` gateway accepts the public keys registered to your
+account. One command creates a key and registers it:
+
+```bash
+tl sbx ssh keys setup
+```
+
+- With no flags it creates `~/.config/tensorlake/ssh/id_ed25519` (mode 0600,
+  directory 0700), or reuses the key already there. `--force` replaces that
+  key with a new one.
+- `--identity <path>` registers an existing key. `tl` reads only its `.pub`
+  file and accepts ssh-ed25519, ecdsa-sha2-nistp256/384/521 and ssh-rsa with
+  at least 3072 bits. Private keys and certificates are refused.
+- `--name <label>` names the key (default `<host name>-<date>`).
+
+Only `<type> <base64>` and the name are sent, over the API with your login.
+`tl` prints the SHA256 fingerprint the server stored and fails if it differs
+from the local key. A key whose fingerprint is already registered is reported
+and left as it is.
+
+`tl sbx ssh keys ls` lists your keys, and
+`tl sbx ssh keys rm <id|name|SHA256:fingerprint>` removes one.
