@@ -166,10 +166,6 @@ enum Commands {
     #[command(subcommand, name = "fs")]
     Fs(FsCommands),
 
-    /// Manage SSH public keys for sandbox SSH access
-    #[command(subcommand, name = "ssh-keys", alias = "ssh-key", hide = true)]
-    SshKeys(SshKeysCommands),
-
     /// Manage Artifact Storage Git repositories
     #[command(subcommand)]
     Git(GitCommands),
@@ -476,47 +472,6 @@ enum FsCommands {
         /// first to keep it
         #[arg(long)]
         discard: bool,
-    },
-}
-
-#[derive(Subcommand)]
-enum SshKeysCommands {
-    /// List the SSH public keys registered to your account
-    Ls,
-    /// Register an SSH public key (path to a `.pub` file or the key body
-    /// itself). The fingerprint is computed server-side.
-    Add {
-        /// Friendly label, e.g. `laptop` or `ci-runner`
-        #[arg(short, long)]
-        name: String,
-        /// Path to an OpenSSH public key file or the literal key body
-        public_key: String,
-    },
-    /// Remove one or more SSH keys (by id, unique name, or fingerprint)
-    Rm {
-        /// Key ids (`ssh_key_…`), unique names, or `SHA256:` fingerprints to remove
-        #[arg(required = true)]
-        keys: Vec<String>,
-    },
-    /// Register an SSH key for ssh.tensorlake.ai in one step: pick one of your public keys
-    /// or create a new ed25519 key. On a terminal it asks which key; otherwise pass
-    /// --identity or --generate. Only the public key is sent.
-    Setup {
-        /// Register this existing public key; only the `.pub` file is read
-        #[arg(long, conflicts_with_all = ["generate", "path", "force"])]
-        identity: Option<PathBuf>,
-        /// Create a new ed25519 key (default path: ~/.config/tensorlake/ssh/id_ed25519)
-        #[arg(long)]
-        generate: bool,
-        /// Where --generate writes the private key; the public key goes to <file>.pub
-        #[arg(long, requires = "generate")]
-        path: Option<PathBuf>,
-        /// Let --generate replace a file that already exists at its path
-        #[arg(long, requires = "generate")]
-        force: bool,
-        /// Label for the key (default: <host name>-<date>)
-        #[arg(short, long)]
-        name: Option<String>,
     },
 }
 
@@ -946,38 +901,24 @@ enum GitOpCommands {
 
 #[derive(Parser)]
 struct SshArgs {
-    #[command(subcommand)]
-    command: Option<SshCommands>,
-
     /// Sandbox ID or name
-    sandbox_id: Option<String>,
+    sandbox_id: String,
 
     /// Shell to use
-    #[arg(short, long, default_value = "/bin/bash", requires = "sandbox_id")]
+    #[arg(short, long, default_value = "/bin/bash")]
     shell: String,
 
     /// Shell argument (repeatable)
-    #[arg(
-        long = "shell-arg",
-        allow_hyphen_values = true,
-        requires = "sandbox_id"
-    )]
+    #[arg(long = "shell-arg", allow_hyphen_values = true)]
     shell_args: Vec<String>,
 
     /// Working directory
-    #[arg(short, long, requires = "sandbox_id")]
+    #[arg(short, long)]
     workdir: Option<String>,
 
     /// Environment variable (KEY=VALUE)
-    #[arg(short, long, requires = "sandbox_id")]
+    #[arg(short, long)]
     env: Vec<String>,
-}
-
-#[derive(Subcommand)]
-enum SshCommands {
-    /// Manage native SSH public keys
-    #[command(subcommand)]
-    Keys(SshKeysCommands),
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -1046,6 +987,10 @@ enum SbxCommands {
     Describe {
         /// Sandbox ID or name
         sandbox_id: String,
+
+        /// `--organization`/`--project`/`--namespace` from this run, set in `main`.
+        #[arg(skip)]
+        scope_args: Vec<String>,
     },
 
     /// Terminate one or more sandboxes
@@ -1496,7 +1441,7 @@ enum SbxCommands {
         clear_network: bool,
     },
 
-    /// Interactive shell in a sandbox, or manage native SSH keys
+    /// Interactive shell in a sandbox
     Ssh(SshArgs),
 
     /// Print an OpenSSH config block that connects to a sandbox with short-lived certificates
@@ -2281,10 +2226,13 @@ async fn main() {
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty());
-    // `ssh-config` writes commands that ssh runs later; they carry the scope flags and
+    // `ssh-config` and `describe` print commands that ssh runs later; they carry the scope flags and
     // environment variables of this run.
     let mut command = command;
-    if let Commands::Sbx(SbxCommands::SshConfig { scope_args, .. }) = &mut command {
+    if let Commands::Sbx(
+        SbxCommands::SshConfig { scope_args, .. } | SbxCommands::Describe { scope_args, .. },
+    ) = &mut command
+    {
         *scope_args = commands::sbx::ssh_cert::scope_args(
             cli.organization.as_deref(),
             cli.project.as_deref(),
@@ -2402,12 +2350,6 @@ async fn run_command(
             no_confirm,
         } => commands::init::run(ctx, directory.as_deref(), no_confirm).await,
         Commands::Fs(subcmd) => run_fs_command(ctx, subcmd).await,
-        Commands::SshKeys(subcmd) => {
-            // SSH keys live on the user, not on a project — only auth (PAT or
-            // logged-in session) is required, no org/project context.
-            ensure_auth(ctx).await?;
-            run_ssh_keys_command(ctx, subcmd).await
-        }
         Commands::Git(subcmd) => {
             if matches!(
                 subcmd,
@@ -2450,15 +2392,6 @@ async fn run_command(
             }
         }
         Commands::Sbx(subcmd) => match subcmd {
-            SbxCommands::Ssh(ssh_args)
-                if matches!(ssh_args.command, Some(SshCommands::Keys(_))) =>
-            {
-                ensure_auth(ctx).await?;
-                match ssh_args.command {
-                    Some(SshCommands::Keys(keys_cmd)) => run_ssh_keys_command(ctx, keys_cmd).await,
-                    None => unreachable!(),
-                }
-            }
             // ssh runs these two: stdin carries the SSH stream or nothing, so they never prompt.
             SbxCommands::SshCert {
                 sandbox_id,
@@ -2487,9 +2420,10 @@ async fn run_command(
                     } => {
                         commands::sbx::ls::run(ctx, running, suspended, all, quiet, archived).await
                     }
-                    SbxCommands::Describe { sandbox_id } => {
-                        commands::sbx::describe::run(ctx, &sandbox_id).await
-                    }
+                    SbxCommands::Describe {
+                        sandbox_id,
+                        scope_args,
+                    } => commands::sbx::describe::run(ctx, &sandbox_id, &scope_args).await,
                     SbxCommands::Terminate { sandbox_ids } => {
                         commands::sbx::terminate::run(ctx, &sandbox_ids).await
                     }
@@ -2782,14 +2716,9 @@ async fn run_command(
                         .await
                     }
                     SbxCommands::Ssh(ssh_args) => {
-                        let sandbox_id = ssh_args.sandbox_id.ok_or_else(|| {
-                            CliError::usage(
-                                "ssh requires a sandbox ID or name, or the 'keys' subcommand",
-                            )
-                        })?;
                         commands::sbx::ssh::run(
                             ctx,
-                            &sandbox_id,
+                            &ssh_args.sandbox_id,
                             &ssh_args.shell,
                             &ssh_args.shell_args,
                             ssh_args.workdir.as_deref(),
@@ -3460,35 +3389,6 @@ async fn run_git_mount_command(_ctx: &mut CliContext, _subcmd: GitCommands) -> e
         "`tl git` mounts are not available in this build. Install the official `tl` release, \
          which is compiled with mount support.",
     ))
-}
-
-async fn run_ssh_keys_command(ctx: &CliContext, subcmd: SshKeysCommands) -> error::Result<()> {
-    match subcmd {
-        SshKeysCommands::Ls => commands::ssh_keys::list(ctx).await,
-        SshKeysCommands::Add { name, public_key } => {
-            commands::ssh_keys::add(ctx, &name, &public_key).await
-        }
-        SshKeysCommands::Rm { keys } => commands::ssh_keys::remove(ctx, &keys).await,
-        SshKeysCommands::Setup {
-            identity,
-            generate,
-            path,
-            force,
-            name,
-        } => {
-            commands::ssh_keys::setup(
-                ctx,
-                commands::ssh_keys::SetupOptions {
-                    identity: identity.as_deref(),
-                    generate,
-                    path: path.as_deref(),
-                    force,
-                    name: name.as_deref(),
-                },
-            )
-            .await
-        }
-    }
 }
 
 async fn run_git_command(ctx: &CliContext, subcmd: GitCommands) -> error::Result<()> {
@@ -5568,33 +5468,19 @@ mod tests {
             "TERM=screen-256color",
         ]) {
             Commands::Sbx(SbxCommands::Ssh(SshArgs {
-                command,
                 sandbox_id,
                 shell,
                 shell_args,
                 workdir,
                 env,
             })) => {
-                assert!(command.is_none());
-                assert_eq!(sandbox_id.as_deref(), Some("sbx-123"));
+                assert_eq!(sandbox_id, "sbx-123");
                 assert_eq!(shell, "/bin/zsh");
                 assert_eq!(shell_args, vec!["-l", "-c"]);
                 assert_eq!(workdir, Some("/tmp/work".to_string()));
                 assert_eq!(env, vec!["FOO=bar", "TERM=screen-256color"]);
             }
             _ => panic!("expected sbx ssh command"),
-        }
-    }
-
-    #[test]
-    fn sbx_ssh_keys_ls_parses() {
-        match parse_command(["tl", "sbx", "ssh", "keys", "ls"]) {
-            Commands::Sbx(SbxCommands::Ssh(SshArgs {
-                command: Some(SshCommands::Keys(SshKeysCommands::Ls)),
-                sandbox_id: None,
-                ..
-            })) => {}
-            _ => panic!("expected sbx ssh keys ls command"),
         }
     }
 

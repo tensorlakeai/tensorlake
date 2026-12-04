@@ -7,8 +7,8 @@ use crate::error::{CliError, Result};
 use crate::project::detection::find_project_root;
 
 /// Ensure the caller is authenticated, but do not require an
-/// organization/project context. Used by user-scoped commands like
-/// `ssh-keys` that act on the user's profile rather than a project.
+/// organization/project context. Used by organization-scoped commands like
+/// `tl usage`.
 pub async fn ensure_auth(ctx: &mut CliContext) -> Result<()> {
     if ctx.has_authentication() {
         return Ok(());

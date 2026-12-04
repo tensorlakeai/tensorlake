@@ -1,7 +1,7 @@
 use crate::auth::context::CliContext;
 use crate::commands::sbx::{
     DEFAULT_SANDBOX_IMAGE_DISPLAY_NAME, SandboxFailureDetails, SandboxTimestamp,
-    error_details_message, format_gpu_allocation, native_ssh, sandbox_endpoint,
+    error_details_message, format_gpu_allocation, sandbox_endpoint, ssh_cert,
 };
 use crate::error::{CliError, Result};
 use crate::output::terminal::message;
@@ -51,14 +51,14 @@ struct SandboxNetwork {
     deny_out: Option<Vec<String>>,
 }
 
-pub async fn run(ctx: &CliContext, sandbox_id: &str) -> Result<()> {
+pub async fn run(ctx: &CliContext, sandbox_id: &str, scope_args: &[String]) -> Result<()> {
     let client = ctx.client()?;
     let url = sandbox_endpoint(ctx, &format!("sandboxes/{sandbox_id}"));
 
     let resp = client.get(&url).send().await.map_err(CliError::Http)?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return run_archived(ctx, sandbox_id).await;
+        return run_archived(ctx, sandbox_id, scope_args).await;
     }
 
     if !resp.status().is_success() {
@@ -77,11 +77,11 @@ pub async fn run(ctx: &CliContext, sandbox_id: &str) -> Result<()> {
         .await
         .map_err(CliError::Http)?;
     print_sandbox_details(&item);
-    print_ssh_config_details(&item)?;
+    print_ssh_config_details(ctx, &item, scope_args)?;
     Ok(())
 }
 
-async fn run_archived(ctx: &CliContext, sandbox_id: &str) -> Result<()> {
+async fn run_archived(ctx: &CliContext, sandbox_id: &str, scope_args: &[String]) -> Result<()> {
     let client = ctx.client()?;
     let url = sandbox_endpoint(ctx, &format!("archived-sandboxes/{sandbox_id}"));
 
@@ -110,7 +110,7 @@ async fn run_archived(ctx: &CliContext, sandbox_id: &str) -> Result<()> {
         .await
         .map_err(CliError::Http)?;
     print_archived_sandbox_details(&item);
-    print_ssh_config_details(&item)?;
+    print_ssh_config_details(ctx, &item, scope_args)?;
     Ok(())
 }
 
@@ -279,9 +279,14 @@ fn print_sandbox_details(item: &SandboxDescription) {
     }
 }
 
-fn print_ssh_config_details(item: &SandboxDescription) -> Result<()> {
+/// The `tl sbx ssh-config` block, for sandboxes that can still take connections.
+fn print_ssh_config_details(
+    ctx: &CliContext,
+    item: &SandboxDescription,
+    scope_args: &[String],
+) -> Result<()> {
     // Terminated sandboxes have no routable guest. Their diagnosis must remain
-    // inspectable even when the server has already removed sandbox_url.
+    // inspectable even when the server has already removed their details.
     if item
         .status
         .as_deref()
@@ -289,15 +294,11 @@ fn print_ssh_config_details(item: &SandboxDescription) -> Result<()> {
     {
         return Ok(());
     }
-    let id = item
-        .sandbox_id
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .unwrap_or("-");
-    let name = item.name.as_deref();
-    let sandbox_url = item.sandbox_url.as_deref();
-    let sandbox = native_ssh::ResolvedSandbox::with_sandbox_url(id, name, sandbox_url)?;
-    let config = native_ssh::format_ssh_config(&sandbox, None, None)?;
+    let Some(id) = item.sandbox_id.as_deref().filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let name = item.name.as_deref().filter(|value| !value.is_empty());
+    let config = ssh_cert::config_block(ctx, id, name, None, None, scope_args)?;
 
     println!("SSH Config:");
     print!("{config}");

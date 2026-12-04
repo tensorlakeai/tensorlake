@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use sha2::{Digest, Sha256};
+use base64::engine::general_purpose::STANDARD;
 
 use crate::config::files::config_dir;
 use crate::error::{CliError, Result};
@@ -101,19 +100,16 @@ pub fn require_private_key_path(identity: &Path) -> Result<()> {
 
 /// Generate an ed25519 key pair at `identity` and `identity.pub`.
 ///
-/// `ssh-keygen` writes into a fresh 0700 directory beside the key, and the files then move
-/// into place. Without `overwrite`, hard links place both files, and each fails when
-/// anything exists at its path; a failed public key link removes the new private key
-/// again. With `overwrite`, renames replace both. Links and renames replace a symlink
-/// itself and never write through it.
-pub fn generate_ed25519(identity: &Path, overwrite: bool, comment: &str) -> Result<()> {
+/// `ssh-keygen` writes into a fresh 0700 directory beside the key, and hard links then
+/// place both files. Each link fails when anything exists at its path, a symlink included,
+/// so an existing file is kept and never written through; a failed public key link
+/// removes the new private key again.
+pub fn generate_ed25519(identity: &Path, comment: &str) -> Result<()> {
     require_private_key_path(identity)?;
     let public = public_key_path(identity);
-    if !overwrite {
-        for path in [identity, public.as_path()] {
-            if path_exists(path) {
-                return Err(already_exists(path));
-            }
+    for path in [identity, public.as_path()] {
+        if path_exists(path) {
+            return Err(already_exists(path));
         }
     }
     let dir = identity
@@ -144,11 +140,6 @@ pub fn generate_ed25519(identity: &Path, overwrite: bool, comment: &str) -> Resu
         fs::set_permissions(&staged, fs::Permissions::from_mode(0o600))?;
     }
     let staged_public = public_key_path(&staged);
-    if overwrite {
-        fs::rename(&staged, identity)?;
-        fs::rename(&staged_public, &public)?;
-        return Ok(());
-    }
     link_new(&staged, identity)?;
     if let Err(error) = link_new(&staged_public, &public) {
         let _ = fs::remove_file(identity);
@@ -170,7 +161,7 @@ fn link_new(from: &Path, to: &Path) -> Result<()> {
 
 fn already_exists(path: &Path) -> CliError {
     CliError::usage(format!(
-        "{} already exists; pass --force to replace it",
+        "{} already exists; tl creates a key only where no key file is",
         path.display()
     ))
 }
@@ -257,22 +248,9 @@ impl PublicKey {
         })
     }
 
-    /// The key type, such as `ssh-ed25519`.
-    pub fn key_type(&self) -> &str {
-        &self.key_type
-    }
-
     /// `<type> <base64>`, without a comment.
     pub fn openssh_line(&self) -> String {
         format!("{} {}", self.key_type, STANDARD.encode(&self.blob))
-    }
-
-    /// `SHA256:<base64>`, as `ssh-keygen -l` prints it.
-    pub fn fingerprint(&self) -> String {
-        format!(
-            "SHA256:{}",
-            STANDARD_NO_PAD.encode(Sha256::digest(&self.blob))
-        )
     }
 }
 
@@ -329,24 +307,15 @@ mod tests {
     const ECDSA_384: &str = "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBKuE6h/911W0IzOlOAB1l8rEdvFonR2T29IPwm01Bw3rvlSC/GyfevE66ME7FYz9A/UN22ossdhxSk9yhtTJqIUUT2h+KAhOKpgVd0kqPo2wSl9xte3NDioZ9jg3ql80lg== e";
 
     #[test]
-    fn fingerprints_match_ssh_keygen() {
-        let key = PublicKey::parse(ED25519).unwrap();
+    fn accepts_supported_keys_without_their_comment() {
         assert_eq!(
-            key.fingerprint(),
-            "SHA256:IC9vT/YiPWEydKGQcuQoeCzaCXQWFAJBh307CT28RS4"
-        );
-        assert_eq!(
-            key.openssh_line(),
+            PublicKey::parse(ED25519).unwrap().openssh_line(),
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICD29lt5OZYTVXrSmdXtTtdLlP8lMza+VZmqZwGOeTRI"
         );
-        assert_eq!(
-            PublicKey::parse(RSA_3072).unwrap().fingerprint(),
-            "SHA256:Y+voufCwctf6UUjENW4O9tYx1qgHyqicMAbIE77CqM8"
-        );
-        assert_eq!(
-            PublicKey::parse(ECDSA_384).unwrap().fingerprint(),
-            "SHA256:orvRGNu51Cl16kxSGAbgIPk09iPa8syuA4+dr/7xMUE"
-        );
+        for line in [RSA_3072, ECDSA_384] {
+            let key = PublicKey::parse(line).unwrap();
+            assert!(line.starts_with(&key.openssh_line()), "{line}");
+        }
     }
 
     #[test]
@@ -417,7 +386,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("ssh");
         let identity = dir.join("id_ed25519");
-        generate_ed25519(&identity, false, "test").unwrap();
+        generate_ed25519(&identity, "test").unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&identity), 0o600);
@@ -431,13 +400,9 @@ mod tests {
         names.sort();
         assert_eq!(names, ["id_ed25519", "id_ed25519.pub"]);
 
-        let error = generate_ed25519(&identity, false, "test").unwrap_err();
-        assert!(error.to_string().contains("--force"), "{error}");
+        let error = generate_ed25519(&identity, "test").unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
         assert_eq!(read_public_key(&identity).unwrap(), first);
-
-        generate_ed25519(&identity, true, "test").unwrap();
-        assert_ne!(read_public_key(&identity).unwrap(), first);
-        assert_eq!(mode(&identity), 0o600);
     }
 
     #[test]
@@ -446,7 +411,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let identity = home.path().join("work");
         fs::write(public_key_path(&identity), format!("{ED25519}\n")).unwrap();
-        let error = generate_ed25519(&identity, false, "test").unwrap_err();
+        let error = generate_ed25519(&identity, "test").unwrap_err();
         assert!(
             error.to_string().contains("work.pub already exists"),
             "{error}"
@@ -462,7 +427,7 @@ mod tests {
     fn a_public_key_path_is_refused_where_a_private_key_is_needed() {
         let home = tempfile::tempdir().unwrap();
         let identity = home.path().join("key.pub");
-        let error = generate_ed25519(&identity, false, "test").unwrap_err();
+        let error = generate_ed25519(&identity, "test").unwrap_err();
         assert!(
             error.to_string().contains("pass the private key path"),
             "{error}"
@@ -480,13 +445,10 @@ mod tests {
         let identity = home.path().join("id_ed25519");
         std::os::unix::fs::symlink(&target, &identity).unwrap();
 
-        assert!(generate_ed25519(&identity, false, "test").is_err());
-        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
-
-        generate_ed25519(&identity, true, "test").unwrap();
+        assert!(generate_ed25519(&identity, "test").is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
         assert!(
-            !fs::symlink_metadata(&identity)
+            fs::symlink_metadata(&identity)
                 .unwrap()
                 .file_type()
                 .is_symlink()
@@ -501,7 +463,7 @@ mod tests {
         fs::create_dir(&real).unwrap();
         let link = home.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(generate_ed25519(&link.join("id_ed25519"), false, "test").is_err());
+        assert!(generate_ed25519(&link.join("id_ed25519"), "test").is_err());
         assert!(!real.join("id_ed25519").exists());
     }
 }

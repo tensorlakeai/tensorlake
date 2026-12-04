@@ -8,13 +8,18 @@ tl sbx ssh-config <sandbox-id-or-name> >> ~/.ssh/config
 ssh tl-<name-or-id>
 ```
 
+`tl sbx describe <id>` prints the same block. `tl` certifies whichever key you
+use, with your Tensorlake login.
+
 Options:
 
 - `--alias <name>` sets the `Host` name (default `tl-<name>`, or `tl-<id>` when
   the sandbox has no name).
 - `--identity <path>` certifies another key. Pass the private key path,
   without `.pub`; when only `<path>.pub` is on disk (the private key is in an
-  agent), `tl` uses it as it is. The default key is
+  agent), `tl` uses it as it is. `tl` reads only the `.pub` file and accepts
+  ssh-ed25519, ecdsa-sha2-nistp256/384/521 and ssh-rsa with at least 3072
+  bits. The default key is
   `~/.config/tensorlake/ssh/id_ed25519`; `tl` creates it with `ssh-keygen` on
   first use, with mode 0600, and says so on stderr.
 
@@ -72,39 +77,3 @@ image, `tl sbx ssh-cert` stops with:
 ```
 this sandbox runs an older image; use ssh.tensorlake.ai or restart the sandbox
 ```
-
-## Register a key for ssh.tensorlake.ai
-
-The `ssh.tensorlake.ai` gateway accepts the public keys registered to your
-account. One command picks or creates a key and registers it:
-
-```bash
-tl sbx ssh keys setup
-```
-
-On a terminal, `tl` lists the public keys it finds (`~/.ssh/*.pub` and
-`~/.config/tensorlake/ssh/id_ed25519.pub`) with their type, SHA256
-fingerprint, comment and whether each is already registered, plus
-"Generate a new ed25519 key". It registers only the key you choose. When the
-new key's path already exists, `tl` asks for another path or for a yes to
-replace the file.
-
-Without a terminal (scripts, CI), choose with a flag:
-
-- `--identity <path.pub>` registers an existing key. `tl` reads only the
-  `.pub` file and accepts ssh-ed25519, ecdsa-sha2-nistp256/384/521 and
-  ssh-rsa with at least 3072 bits. Private keys and certificates are refused.
-- `--generate [--path <file>]` creates an ed25519 key, by default at
-  `~/.config/tensorlake/ssh/id_ed25519`. The private key gets mode 0600 in a
-  0700 directory. An existing file at the path stops the command; add
-  `--force` to replace it.
-
-`--name <label>` names the key (default `<host name>-<date>`).
-
-Only `<type> <base64>` and the name are sent, over the API with your login.
-`tl` prints the SHA256 fingerprint the server stored and fails if it differs
-from the local key. A key whose fingerprint is already registered is reported
-and left as it is.
-
-`tl sbx ssh keys ls` lists your keys, and
-`tl sbx ssh keys rm <id|name|SHA256:fingerprint>` removes one.

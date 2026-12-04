@@ -108,7 +108,7 @@ pub async fn certificate(
         let _lock = SshDirLock::acquire()?;
         // A lone `.pub` (private key in an agent) is used as it is.
         if !path_exists(&identity) && !path_exists(&public_key_path(&identity)) {
-            generate_ed25519(&identity, false, "tensorlake")?;
+            generate_ed25519(&identity, "tensorlake")?;
             // stderr: under `Match exec`, ssh owns stdout.
             eprintln!("tl: created SSH key {}", identity.display());
         }
@@ -239,7 +239,28 @@ pub async fn config(
             anyhow::anyhow!("the response for sandbox '{sandbox_id}' has no sandbox id")
         })?;
     let name = sandbox.name.filter(|name| !name.is_empty());
+    let block = config_block(
+        ctx,
+        &canonical_id,
+        name.as_deref(),
+        alias,
+        identity,
+        scope_args,
+    )?;
+    // The leading newline keeps `>> ~/.ssh/config` off a last line with no newline.
+    print!("\n{block}");
+    Ok(())
+}
 
+/// The OpenSSH config block for the sandbox with the canonical id `canonical_id`.
+pub fn config_block(
+    ctx: &CliContext,
+    canonical_id: &str,
+    name: Option<&str>,
+    alias: Option<&str>,
+    identity: Option<&Path>,
+    scope_args: &[String],
+) -> Result<String> {
     let exe = std::env::current_exe()?;
     let on_path = find_on_path("tl");
     let (program, warning) = choose_program(&exe, on_path.as_deref());
@@ -253,22 +274,19 @@ pub async fn config(
     let identity_override = identity.map(|path| path.display().to_string());
     let mut global_args = global_args(ctx);
     global_args.extend_from_slice(scope_args);
-    let block = native_ssh::format_proxy_ssh_config(&native_ssh::ProxySshConfig {
-        sandbox_id: &canonical_id,
-        name: name.as_deref(),
+    native_ssh::format_proxy_ssh_config(&native_ssh::ProxySshConfig {
+        sandbox_id: canonical_id,
+        name,
         host_alias: alias,
         program: &program,
         global_args: &global_args,
         identity_override: identity_override.as_deref(),
         identity_file: &identity_file.display().to_string(),
-        signed_key_file: &signed_key_path(&identity_file, &canonical_id)
+        signed_key_file: &signed_key_path(&identity_file, canonical_id)
             .display()
             .to_string(),
         known_hosts_file: &known_hosts_path().display().to_string(),
-    })?;
-    // The leading newline keeps `>> ~/.ssh/config` off a last line with no newline.
-    print!("\n{block}");
-    Ok(())
+    })
 }
 
 /// `--organization`, `--project` and `--namespace` for the generated commands, from the
