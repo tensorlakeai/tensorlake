@@ -39,6 +39,7 @@ pub mod error;
 pub mod http_transport;
 pub mod image_builds;
 mod image_service_builds;
+pub mod oidc;
 pub mod retry;
 pub mod sandbox_image_catalog;
 pub mod sandbox_images;
@@ -53,6 +54,11 @@ use usage::UsageClient;
 
 mod client;
 pub use client::{Client, ClientBuilder, ReadRetryConfig, Traced};
+pub use oidc::{
+    DEFAULT_OIDC_AUDIENCE, OidcAuthConfig, OidcAuthMiddleware, OidcTokenExchangeRequest,
+    OidcTokenExchangeResponse, exchange_oidc_token, resolve_external_oidc_jwt,
+    resolve_workload_token,
+};
 
 /// Environment variable that overrides the sandbox API (lifecycle) base URL.
 ///

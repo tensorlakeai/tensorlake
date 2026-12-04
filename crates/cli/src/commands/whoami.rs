@@ -78,10 +78,11 @@ pub async fn run(ctx: &mut CliContext, output_json: bool) -> Result<()> {
         ctx.introspect().await?;
     }
 
-    let has_api_key = ctx.api_key.is_some();
+    let has_oidc_token = ctx.is_oidc_workload_token();
+    let has_api_key = ctx.api_key.is_some() && !has_oidc_token;
     let has_pat = ctx.personal_access_token.is_some();
 
-    let api_key_scope_info = if has_api_key {
+    let api_key_scope_info = if has_api_key || has_oidc_token {
         fetch_project_scope_info(
             ctx,
             ctx.introspect_org_id().as_deref(),
@@ -91,7 +92,7 @@ pub async fn run(ctx: &mut CliContext, output_json: bool) -> Result<()> {
     } else {
         None
     };
-    let pat_scope_info = if has_pat && !has_api_key {
+    let pat_scope_info = if has_pat && !has_api_key && !has_oidc_token {
         fetch_project_scope_info(ctx, pat_org.as_deref(), pat_project.as_deref()).await
     } else {
         None
@@ -118,6 +119,62 @@ pub async fn run(ctx: &mut CliContext, output_json: bool) -> Result<()> {
                 "sandboxApi": resolve_sandbox_lifecycle_url(&ctx.api_url),
             }),
         );
+
+        if has_oidc_token {
+            let mut obj = serde_json::Map::new();
+            if let Some(token) = &ctx.api_key {
+                obj.insert(
+                    "token".to_string(),
+                    serde_json::Value::String(mask_credential(token)),
+                );
+            }
+            if let Some(policy_id) = ctx.oidc_policy_id.as_deref().or(ctx.api_key_id().as_deref()) {
+                obj.insert(
+                    "policyId".to_string(),
+                    serde_json::Value::String(policy_id.to_string()),
+                );
+            }
+            if let Some(scope) = &ctx.oidc_scope {
+                obj.insert(
+                    "scope".to_string(),
+                    serde_json::Value::String(scope.clone()),
+                );
+            }
+            if let Some(expires_at) = &ctx.oidc_expires_at {
+                obj.insert(
+                    "expiresAt".to_string(),
+                    serde_json::Value::String(expires_at.clone()),
+                );
+            }
+            if let Some(org) = ctx.introspect_org_id() {
+                obj.insert("organizationId".to_string(), serde_json::Value::String(org));
+            }
+            if let Some(name) = api_key_scope_info
+                .as_ref()
+                .and_then(|scope| scope.organization_name.as_ref())
+            {
+                obj.insert(
+                    "organizationName".to_string(),
+                    serde_json::Value::String(name.clone()),
+                );
+            }
+            if let Some(proj) = ctx.introspect_project_id() {
+                obj.insert("projectId".to_string(), serde_json::Value::String(proj));
+            }
+            if let Some(name) = api_key_scope_info
+                .as_ref()
+                .and_then(|scope| scope.project_name.as_ref())
+            {
+                obj.insert(
+                    "projectName".to_string(),
+                    serde_json::Value::String(name.clone()),
+                );
+            }
+            root.insert(
+                "oidcWorkloadToken".to_string(),
+                serde_json::Value::Object(obj),
+            );
+        }
 
         if has_api_key {
             let mut obj = serde_json::Map::new();
@@ -226,12 +283,51 @@ pub async fn run(ctx: &mut CliContext, output_json: bool) -> Result<()> {
         resolve_sandbox_lifecycle_url(&ctx.api_url)
     );
 
-    if has_api_key || has_pat {
+    if has_oidc_token || has_api_key || has_pat {
         println!();
         println!("Credentials");
 
         if has_api_key && has_pat {
             println!("  Note: API keys take precedence when both are set.");
+        }
+
+        if has_oidc_token {
+            println!();
+            println!("  OIDC Workload Token");
+            if let Some(token) = &ctx.api_key {
+                println!("    Token        : {}", mask_credential(token));
+            }
+            if let Some(policy_id) = ctx.oidc_policy_id.as_deref().or(ctx.api_key_id().as_deref()) {
+                println!("    Policy ID    : {}", policy_id);
+            }
+            if let Some(scope) = &ctx.oidc_scope {
+                println!("    Scope        : {}", scope);
+            }
+            if let Some(expires_at) = &ctx.oidc_expires_at {
+                println!("    Expires At   : {}", expires_at);
+            }
+            if let Some(org) = ctx.introspect_org_id() {
+                println!(
+                    "    Organization : {}",
+                    display_scope_value(
+                        &org,
+                        api_key_scope_info
+                            .as_ref()
+                            .and_then(|scope| scope.organization_name.as_deref())
+                    )
+                );
+            }
+            if let Some(proj) = ctx.introspect_project_id() {
+                println!(
+                    "    Project      : {}",
+                    display_scope_value(
+                        &proj,
+                        api_key_scope_info
+                            .as_ref()
+                            .and_then(|scope| scope.project_name.as_deref())
+                    )
+                );
+            }
         }
 
         if has_api_key {

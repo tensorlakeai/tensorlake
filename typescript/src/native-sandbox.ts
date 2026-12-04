@@ -252,6 +252,9 @@ interface NativeSandboxClientCtor {
     namespace?: string | null,
     userAgent?: string | null,
     requestTimeoutSec?: number | null,
+    oidcToken?: string | null,
+    oidcPolicyId?: string | null,
+    oidcAudience?: string | null,
   ): NativeSandboxClient;
 }
 

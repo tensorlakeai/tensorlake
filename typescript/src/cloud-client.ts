@@ -1,5 +1,10 @@
 import * as defaults from "./defaults.js";
 import {
+  OidcTokenManager,
+  hasAmbientOidcEnv,
+  isLocalhostUrl,
+} from "./oidc.js";
+import {
   deleteSandboxImageWithCredentials,
   findSandboxImageByNameWithCredentials,
   listSandboxImagesWithCredentials,
@@ -9,15 +14,22 @@ import type { CloudClientOptions, SandboxTemplate } from "./cloud-models.js";
 
 export class CloudClient {
   private readonly apiUrl: string;
-  private readonly apiKey?: string;
+  private readonly explicitApiKey?: string;
   private readonly organizationId?: string;
   private readonly projectId?: string;
+  private readonly oidcToken?: string;
+  private readonly oidcPolicyId?: string;
+  private readonly oidcAudience?: string;
+  private readonly oidcManagers = new Map<string, OidcTokenManager>();
 
   constructor(options?: CloudClientOptions) {
     this.apiUrl = options?.apiUrl ?? defaults.API_URL;
-    this.apiKey = options?.apiKey ?? defaults.API_KEY;
+    this.explicitApiKey = options?.apiKey?.trim() || undefined;
     this.organizationId = options?.organizationId;
     this.projectId = options?.projectId;
+    this.oidcToken = options?.oidcToken?.trim() || undefined;
+    this.oidcPolicyId = options?.oidcPolicyId?.trim() || undefined;
+    this.oidcAudience = options?.oidcAudience?.trim() || undefined;
   }
 
   static forCloud(options?: CloudClientOptions): CloudClient {
@@ -38,7 +50,10 @@ export class CloudClient {
    * and accepted differences as the module-level `deleteSandboxImage`.
    */
   async deleteSandboxImage(imageName: string): Promise<void> {
-    await deleteSandboxImageWithCredentials(this.catalogCredentials(), imageName);
+    await deleteSandboxImageWithCredentials(
+      await this.catalogCredentials(),
+      imageName,
+    );
   }
 
   /**
@@ -54,7 +69,7 @@ export class CloudClient {
     options?: { organizationId?: string; projectId?: string },
   ): Promise<SandboxTemplate | null> {
     return findSandboxImageByNameWithCredentials(
-      this.catalogCredentials(options),
+      await this.catalogCredentials(options),
       imageName,
     );
   }
@@ -69,17 +84,48 @@ export class CloudClient {
   async listSandboxImages(
     options?: { organizationId?: string; projectId?: string },
   ): Promise<SandboxTemplate[]> {
-    return listSandboxImagesWithCredentials(this.catalogCredentials(options));
+    return listSandboxImagesWithCredentials(
+      await this.catalogCredentials(options),
+    );
   }
 
-  private catalogCredentials(
+  private async catalogCredentials(
     options?: { organizationId?: string; projectId?: string },
-  ): SandboxImageCatalogCredentials {
+  ): Promise<SandboxImageCatalogCredentials> {
+    const projectId = options?.projectId ?? this.projectId;
+    const explicitKey =
+      this.explicitApiKey ??
+      (process.env.TENSORLAKE_API_KEY?.trim() || undefined);
+    let resolvedApiKey = explicitKey;
+
+    if (!resolvedApiKey) {
+      const explicitOidc = Boolean(this.oidcToken || this.oidcPolicyId);
+      const ambientOidc =
+        !isLocalhostUrl(this.apiUrl) && hasAmbientOidcEnv(projectId);
+      if (explicitOidc || ambientOidc) {
+        const cacheKey = `${projectId ?? ""}|${this.oidcPolicyId ?? ""}`;
+        let manager = this.oidcManagers.get(cacheKey);
+        if (!manager) {
+          manager = new OidcTokenManager({
+            apiUrl: this.apiUrl,
+            projectId,
+            policyId: this.oidcPolicyId,
+            audience: this.oidcAudience,
+            tokenProvider: this.oidcToken
+              ? () => this.oidcToken!
+              : undefined,
+          });
+          this.oidcManagers.set(cacheKey, manager);
+        }
+        resolvedApiKey = await manager.getToken();
+      }
+    }
+
     return {
       apiUrl: this.apiUrl,
-      apiKey: this.apiKey,
+      apiKey: resolvedApiKey,
       organizationId: options?.organizationId ?? this.organizationId,
-      projectId: options?.projectId ?? this.projectId,
+      projectId,
     };
   }
 }

@@ -47,6 +47,7 @@ use error::CliError;
     after_help = "\
 Authentication:
   Use --api-key or TENSORLAKE_API_KEY for API key authentication
+  Use --oidc-token / --oidc-token-file / --oidc-policy-id (or GitHub Actions / Vercel OIDC) for OIDC workload authentication
   Use --pat or TENSORLAKE_PAT for Personal Access Token authentication
   Use 'tl login' to obtain a PAT interactively
 
@@ -75,6 +76,22 @@ struct Cli {
     /// The Tensorlake Personal Access Token
     #[arg(long = "pat", env = "TENSORLAKE_PAT", hide_env_values = true)]
     personal_access_token: Option<String>,
+
+    /// External OIDC JWT to exchange for a short-lived Tensorlake workload token
+    #[arg(long, env = "TENSORLAKE_OIDC_TOKEN", hide_env_values = true)]
+    oidc_token: Option<String>,
+
+    /// Path to a file containing an external OIDC JWT (for example a Kubernetes ServiceAccount token)
+    #[arg(long, env = "TENSORLAKE_OIDC_TOKEN_FILE")]
+    oidc_token_file: Option<std::path::PathBuf>,
+
+    /// OIDC trust policy ID (oidc_pol_...) to use during token exchange
+    #[arg(long, env = "TENSORLAKE_OIDC_POLICY_ID")]
+    oidc_policy_id: Option<String>,
+
+    /// Expected OIDC audience when requesting ambient tokens (default: https://api.tensorlake.ai)
+    #[arg(long, env = "TENSORLAKE_OIDC_AUDIENCE")]
+    oidc_audience: Option<String>,
 
     /// The namespace to use
     #[arg(long, env = "INDEXIFY_NAMESPACE")]
@@ -2149,6 +2166,54 @@ async fn main() {
     let mut ctx = CliContext::from_resolved(resolved);
     if let Some(contents) = docker_config_json {
         ctx.set_docker_config_json(contents);
+    }
+
+    // Exchange external OIDC credentials for a short-lived `tl_wt_*` workload
+    // token when no explicit API key or PAT was provided. Only an explicit OIDC
+    // token source (`--oidc-token` / `--oidc-token-file` / `TENSORLAKE_OIDC_TOKEN*`)
+    // overrides a saved `tl login` PAT context; a standalone policy selector
+    // (`--oidc-policy-id` / `TENSORLAKE_OIDC_POLICY_ID`) only activates OIDC
+    // when no saved context exists and an ambient OIDC token source is present.
+    let explicit_oidc_token_source = cli.oidc_token.is_some() || cli.oidc_token_file.is_some();
+    if runs_in_context(&command)
+        && ctx.api_key.is_none()
+        && cli.personal_access_token.is_none()
+        && (explicit_oidc_token_source || !ctx.has_authentication())
+    {
+        let oidc_cfg = if explicit_oidc_token_source {
+            Some(tensorlake::OidcAuthConfig {
+                oidc_token: cli.oidc_token.clone(),
+                oidc_token_file: cli.oidc_token_file.clone(),
+                project_id: cli.project.clone().or_else(|| ctx.project_id.clone()),
+                policy_id: cli.oidc_policy_id.clone(),
+                audience: cli.oidc_audience.clone(),
+                api_url: Some(ctx.api_url.clone()),
+            })
+        } else {
+            let fallback_project = cli.project.as_deref().or(ctx.project_id.as_deref());
+            tensorlake::OidcAuthConfig::from_env_with_defaults(
+                fallback_project,
+                cli.oidc_policy_id.as_deref(),
+                cli.oidc_audience.as_deref(),
+            )
+            .map(|mut cfg| {
+                cfg.api_url = Some(ctx.api_url.clone());
+                cfg
+            })
+        };
+
+        if let Some(oidc_cfg) = oidc_cfg {
+            match tensorlake::resolve_workload_token(&ctx.api_url, &oidc_cfg).await {
+                Ok(exchanged) => ctx.apply_oidc_exchange(exchanged),
+                Err(e) => {
+                    eprintln!(
+                        "Error: OIDC authentication failed: {}",
+                        output::terminal::message(&e.to_string())
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
     }
 
     // The context named by `--context` or `TENSORLAKE_CONTEXT`, saved or not. `tl login`

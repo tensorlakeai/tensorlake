@@ -87,6 +87,10 @@ pub struct Client {
     client: ClientWithMiddleware,
     /// Default headers configured on the underlying clients.
     default_headers: HeaderMap,
+    /// Middlewares cloned onto derived clients (e.g. `with_base_url`).
+    middlewares: Vec<Arc<dyn Middleware + 'static>>,
+    /// Optional OIDC token manager for dynamic bearer injection (including WS tunnels).
+    oidc_auth: Option<Arc<crate::oidc::OidcAuthMiddleware>>,
     /// User-Agent configured on the underlying client.
     user_agent: String,
     /// Total request timeout configured for this client.
@@ -101,6 +105,9 @@ pub struct Client {
 pub struct ClientBuilder {
     base_url: String,
     bearer_token: Option<String>,
+    oidc_auth: Option<crate::oidc::OidcAuthConfig>,
+    oidc_api_url: Option<String>,
+    oidc_project_id: Option<String>,
     middlewares: Vec<Arc<dyn Middleware + 'static>>,
     organization_id: Option<String>,
     project_id: Option<String>,
@@ -124,6 +131,9 @@ impl ClientBuilder {
         Self {
             base_url: base_url.to_string(),
             bearer_token: None,
+            oidc_auth: None,
+            oidc_api_url: None,
+            oidc_project_id: None,
             middlewares: Vec::new(),
             organization_id: None,
             project_id: None,
@@ -170,9 +180,41 @@ impl ClientBuilder {
         self
     }
 
-    /// Set the bearer token for authentication.
+    /// Set the bearer token for authentication. Blank values are ignored so
+    /// an empty `TENSORLAKE_API_KEY=""` does not suppress OIDC auto-detection.
     pub fn bearer_token(mut self, token: &str) -> Self {
-        self.bearer_token = Some(token.to_string());
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            self.bearer_token = Some(trimmed.to_string());
+        }
+        self
+    }
+
+    /// Configure inbound OIDC workload authentication (exchanges external OIDC
+    /// JWTs at `/platform/v1/auth/oidc/token` for short-lived `tl_wt_*` tokens
+    /// and refreshes them automatically before expiry).
+    pub fn oidc_auth(mut self, config: crate::oidc::OidcAuthConfig) -> Self {
+        self.oidc_auth = Some(config);
+        self
+    }
+
+    /// Set the Tensorlake Platform API base URL used for OIDC token exchange
+    /// (`POST /platform/v1/auth/oidc/token`) when this client's `base_url`
+    /// targets a sandbox lifecycle or proxy host.
+    pub fn oidc_api_url(mut self, url: impl Into<String>) -> Self {
+        self.oidc_api_url = Some(url.into());
+        self
+    }
+
+    /// Provide a fallback project ID for ambient OIDC token exchange when
+    /// `TENSORLAKE_PROJECT_ID` is unset and full `(org, project)` scope headers
+    /// are not configured.
+    pub fn oidc_project_id(mut self, project_id: impl Into<String>) -> Self {
+        let value = project_id.into();
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            self.oidc_project_id = Some(trimmed.to_string());
+        }
         self
     }
 
@@ -233,9 +275,43 @@ impl ClientBuilder {
                 reqwest::redirect::Policy::none()
             });
         let base_client = transport.build()?;
+        let mut middlewares = self.middlewares;
+        let oidc_middleware = if self.bearer_token.is_none() {
+            let fallback_project = self
+                .oidc_project_id
+                .as_deref()
+                .or(self.project_id.as_deref());
+            let effective_oidc = self.oidc_auth.or_else(|| {
+                if crate::oidc::is_localhost_url(&self.base_url) {
+                    None
+                } else {
+                    crate::oidc::OidcAuthConfig::from_env_with_defaults(
+                        fallback_project,
+                        None,
+                        None,
+                    )
+                }
+            });
+            effective_oidc.map(|cfg| {
+                let exchange_api_url = crate::oidc::resolve_oidc_exchange_api_url(
+                    &cfg,
+                    self.oidc_api_url.as_deref(),
+                    &self.base_url,
+                );
+                let mw = Arc::new(crate::oidc::OidcAuthMiddleware::new(
+                    exchange_api_url,
+                    cfg,
+                ));
+                middlewares.push(mw.clone());
+                mw
+            })
+        } else {
+            None
+        };
+
         let mut builder = ReqwestClientBuilder::new(base_client.clone());
 
-        for middleware in &self.middlewares {
+        for middleware in &middlewares {
             builder = builder.with_arc(middleware.clone());
         }
 
@@ -245,7 +321,7 @@ impl ClientBuilder {
             self.read_retry,
             default_headers.clone(),
             ua.to_string(),
-            self.middlewares,
+            middlewares.clone(),
             self.follow_redirects,
         ));
         Ok(Client {
@@ -253,6 +329,8 @@ impl ClientBuilder {
             base_client,
             client,
             default_headers,
+            middlewares,
+            oidc_auth: oidc_middleware,
             user_agent: ua.to_string(),
             timeout: self.timeout,
             reads,
@@ -269,8 +347,18 @@ impl Client {
         &self.base_url
     }
 
-    pub(crate) fn default_headers(&self) -> HeaderMap {
-        self.default_headers.clone()
+    pub(crate) async fn resolved_default_headers(&self) -> Result<HeaderMap, SdkError> {
+        let mut headers = self.default_headers.clone();
+        if !headers.contains_key(reqwest::header::AUTHORIZATION)
+            && let Some(oidc) = &self.oidc_auth
+        {
+            let token = oidc.bearer_token().await?;
+            headers.insert(
+                reqwest::header::AUTHORIZATION,
+                str_to_header_value(&format!("Bearer {token}"))?,
+            );
+        }
+        Ok(headers)
     }
 
     /// Total request timeout configured for this client, if any.
@@ -283,12 +371,18 @@ impl Client {
     /// HTTP/2 connections established for one base URL can be reused (via connection coalescing)
     /// when talking to another host that resolves to the same IP with the same TLS certificate.
     pub fn with_base_url(&self, new_url: &str) -> Self {
-        let client = ReqwestClientBuilder::new(self.base_client.clone()).build();
+        let mut builder = ReqwestClientBuilder::new(self.base_client.clone());
+        for middleware in &self.middlewares {
+            builder = builder.with_arc(middleware.clone());
+        }
+        let client = builder.build();
         Self {
             base_url: new_url.to_string(),
             base_client: self.base_client.clone(),
             client,
             default_headers: self.default_headers.clone(),
+            middlewares: self.middlewares.clone(),
+            oidc_auth: self.oidc_auth.clone(),
             user_agent: self.user_agent.clone(),
             timeout: self.timeout,
             reads: self.reads.clone(),
@@ -480,6 +574,14 @@ impl Client {
             .get(self.base_url.clone() + path)
             .header(ACCEPT, "text/event-stream")
             .header("traceparent", traceparent);
+        if !self
+            .default_headers
+            .contains_key(reqwest::header::AUTHORIZATION)
+            && let Some(oidc) = &self.oidc_auth
+        {
+            let token = oidc.bearer_token().await?;
+            request_builder = request_builder.bearer_auth(token);
+        }
         if let Some(timeout) = self.timeout {
             let millis = timeout.as_millis();
             if millis > 0 {

@@ -322,11 +322,58 @@ impl NativeSandboxClient {
         namespace: Option<String>,
         user_agent: Option<String>,
         request_timeout_sec: Option<f64>,
+        oidc_token: Option<String>,
+        oidc_policy_id: Option<String>,
+        oidc_audience: Option<String>,
     ) -> napi::Result<Self> {
         let lifecycle_url = resolve_sandbox_lifecycle_url(&api_url);
-        let mut lifecycle_builder = ClientBuilder::new(&lifecycle_url);
-        if let Some(token) = api_key.as_deref() {
+        let mut lifecycle_builder = ClientBuilder::new(&lifecycle_url).oidc_api_url(&api_url);
+        if let Some(proj) = project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lifecycle_builder = lifecycle_builder.oidc_project_id(proj);
+        }
+        if let Some(token) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             lifecycle_builder = lifecycle_builder.bearer_token(token);
+        } else {
+            let token = oidc_token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let policy_id = oidc_policy_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let audience = oidc_audience
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if token.is_some() || policy_id.is_some() || audience.is_some() {
+                let resolved_project = project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        std::env::var(tensorlake::oidc::ENV_PROJECT_ID)
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    });
+                let resolved_policy = policy_id.or_else(|| {
+                    std::env::var(tensorlake::oidc::ENV_OIDC_POLICY_ID)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+                lifecycle_builder = lifecycle_builder.oidc_auth(tensorlake::OidcAuthConfig {
+                    oidc_token: token,
+                    oidc_token_file: None,
+                    project_id: resolved_project,
+                    policy_id: resolved_policy,
+                    audience,
+                    api_url: Some(api_url.clone()),
+                });
+            }
         }
         if let (Some(org_id), Some(project_id)) =
             (organization_id.as_deref(), project_id.as_deref())

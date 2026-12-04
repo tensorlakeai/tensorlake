@@ -84,20 +84,83 @@ pub struct CloudApiClient {
     api_url: String,
 }
 
+fn explicit_oidc_config(
+    api_url: &str,
+    project_id: Option<&str>,
+    oidc_token: Option<String>,
+    oidc_policy_id: Option<String>,
+    oidc_audience: Option<String>,
+) -> Option<tensorlake::OidcAuthConfig> {
+    let token = oidc_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let policy_id = oidc_policy_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let audience = oidc_audience
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if token.is_none() && policy_id.is_none() && audience.is_none() {
+        return None;
+    }
+    let resolved_project = project_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var(tensorlake::oidc::ENV_PROJECT_ID)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let resolved_policy = policy_id.or_else(|| {
+        std::env::var(tensorlake::oidc::ENV_OIDC_POLICY_ID)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    Some(tensorlake::OidcAuthConfig {
+        oidc_token: token,
+        oidc_token_file: None,
+        project_id: resolved_project,
+        policy_id: resolved_policy,
+        audience,
+        api_url: Some(api_url.to_string()),
+    })
+}
+
 #[pymethods]
 impl CloudApiClient {
     #[new]
-    #[pyo3(signature = (api_url, api_key=None, organization_id=None, project_id=None, user_agent=None))]
+    #[pyo3(signature = (api_url, api_key=None, organization_id=None, project_id=None, user_agent=None, oidc_token=None, oidc_policy_id=None, oidc_audience=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         api_url: String,
         api_key: Option<String>,
         organization_id: Option<String>,
         project_id: Option<String>,
         user_agent: Option<String>,
+        oidc_token: Option<String>,
+        oidc_policy_id: Option<String>,
+        oidc_audience: Option<String>,
     ) -> PyResult<Self> {
-        let mut builder = ClientBuilder::new(&api_url);
-        if let Some(token) = api_key.as_deref() {
+        let mut builder = ClientBuilder::new(&api_url).oidc_api_url(&api_url);
+        if let Some(proj) = project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            builder = builder.oidc_project_id(proj);
+        }
+        if let Some(token) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             builder = builder.bearer_token(token);
+        } else if let Some(oidc_cfg) = explicit_oidc_config(
+            &api_url,
+            project_id.as_deref(),
+            oidc_token,
+            oidc_policy_id,
+            oidc_audience,
+        ) {
+            builder = builder.oidc_auth(oidc_cfg);
         }
 
         if let (Some(org_id), Some(project_id)) =
@@ -1170,7 +1233,8 @@ pub struct CloudSandboxClient {
 #[pymethods]
 impl CloudSandboxClient {
     #[new]
-    #[pyo3(signature = (api_url, api_key=None, organization_id=None, project_id=None, namespace=None, user_agent=None, request_timeout_sec=None))]
+    #[pyo3(signature = (api_url, api_key=None, organization_id=None, project_id=None, namespace=None, user_agent=None, request_timeout_sec=None, oidc_token=None, oidc_policy_id=None, oidc_audience=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         api_url: String,
         api_key: Option<String>,
@@ -1179,34 +1243,49 @@ impl CloudSandboxClient {
         namespace: Option<String>,
         user_agent: Option<String>,
         request_timeout_sec: Option<f64>,
+        oidc_token: Option<String>,
+        oidc_policy_id: Option<String>,
+        oidc_audience: Option<String>,
     ) -> PyResult<Self> {
         let lifecycle_url = resolve_sandbox_lifecycle_url(&api_url);
-        let mut lifecycle_builder = ClientBuilder::new(&lifecycle_url);
-        let mut api_builder = ClientBuilder::new(&api_url);
-        if let Some(token) = api_key.as_deref() {
+        let mut lifecycle_builder = ClientBuilder::new(&lifecycle_url).oidc_api_url(&api_url);
+        if let Some(proj) = project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lifecycle_builder = lifecycle_builder.oidc_project_id(proj);
+        }
+        if let Some(token) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             lifecycle_builder = lifecycle_builder.bearer_token(token);
-            api_builder = api_builder.bearer_token(token);
+        } else if let Some(oidc_cfg) = explicit_oidc_config(
+            &api_url,
+            project_id.as_deref(),
+            oidc_token,
+            oidc_policy_id,
+            oidc_audience,
+        ) {
+            lifecycle_builder = lifecycle_builder.oidc_auth(oidc_cfg);
         }
 
         if let (Some(org_id), Some(project_id)) =
             (organization_id.as_deref(), project_id.as_deref())
         {
             lifecycle_builder = lifecycle_builder.scope(org_id, project_id);
-            api_builder = api_builder.scope(org_id, project_id);
         }
 
         if let Some(ua) = user_agent.as_deref() {
             lifecycle_builder = lifecycle_builder.user_agent(ua);
-            api_builder = api_builder.user_agent(ua);
         }
         if let Some(seconds) = request_timeout_sec {
             let timeout = duration_from_seconds("request_timeout_sec", seconds)?;
             lifecycle_builder = lifecycle_builder.timeout(timeout);
-            api_builder = api_builder.timeout(timeout);
         }
 
         let client = lifecycle_builder.build().map_err(into_sandbox_py_error)?;
-        let log_client = api_builder.build().map_err(into_sandbox_py_error)?;
+        // Derive log_client via with_base_url so lifecycle and log requests
+        // share the same HTTP connection pool and OidcAuthMiddleware cache.
+        let log_client = client.with_base_url(&api_url);
         // A TENSORLAKE_SANDBOX_API_URL override names a sandbox proxy, which
         // takes the flat cloud paths even when the API URL is a local server.
         let use_namespaced_endpoints =

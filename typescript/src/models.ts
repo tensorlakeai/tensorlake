@@ -829,6 +829,12 @@ export interface SandboxClientOptions {
   organizationId?: string;
   projectId?: string;
   namespace?: string;
+  /** External OIDC JWT to exchange for a short-lived Tensorlake workload token (`tl_wt_*`). */
+  oidcToken?: string;
+  /** Optional explicit OIDC trust policy ID (`oidc_pol_...`) for token exchange. */
+  oidcPolicyId?: string;
+  /** Optional OIDC audience override for ambient token requests (default: `https://api.tensorlake.ai`). */
+  oidcAudience?: string;
   maxRetries?: number;
   retryBackoffMs?: number;
   /**

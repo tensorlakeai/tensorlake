@@ -114,6 +114,9 @@ class CloudClient:
         api_key: str | None = None,
         organization_id: str | None = None,
         project_id: str | None = None,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ):
         if not _AVAILABLE:
             details = (
@@ -125,14 +128,24 @@ class CloudClient:
                 "Rust Cloud SDK client is required but unavailable. "
                 f"Build/install it with `make build_rust_py_client`.{details}"
             )
+        normalized_api_key = (
+            api_key.strip() or None if isinstance(api_key, str) else None
+        )
+        kwargs: dict[str, object] = {
+            "api_url": api_url,
+            "api_key": normalized_api_key,
+            "organization_id": organization_id,
+            "project_id": project_id,
+            "user_agent": USER_AGENT,
+        }
+        if oidc_token is not None:
+            kwargs["oidc_token"] = oidc_token
+        if oidc_policy_id is not None:
+            kwargs["oidc_policy_id"] = oidc_policy_id
+        if oidc_audience is not None:
+            kwargs["oidc_audience"] = oidc_audience
         try:
-            self._client = _RustClient(
-                api_url=api_url,
-                api_key=api_key,
-                organization_id=organization_id,
-                project_id=project_id,
-                user_agent=USER_AGENT,
-            )
+            self._client = _RustClient(**kwargs)
         except Exception as e:
             _raise_as_tensorlake_error(e)
 
