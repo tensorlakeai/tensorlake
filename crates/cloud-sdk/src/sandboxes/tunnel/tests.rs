@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::Arc;
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio_tungstenite::{accept_async, accept_hdr_async};
 
@@ -370,4 +371,70 @@ async fn handshake_errors_are_reported_without_exposing_credentials() {
     assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
     assert!(!tunnel.is_closed());
     tunnel.close().await;
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // Tungstenite fixes the handshake callback's error type.
+async fn relays_one_connection_over_a_reader_and_writer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_hdr_async(
+            stream,
+            |request: &tungstenite::handshake::server::Request, response| {
+                assert_eq!(request.uri(), "/api/v1/tunnels/tcp?port=22");
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap();
+        while let Some(Ok(message)) = ws.next().await {
+            match message {
+                Message::Binary(data) => ws.send(Message::Binary(data)).await.unwrap(),
+                Message::Close(_) => {
+                    let _ = ws.flush().await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+    // `local` plays the SSH client; the relay reads and writes the other end, as it
+    // does with stdin and stdout.
+    let (mut local, relay_end) = tokio::io::duplex(64 * 1024);
+    let (relay_read, relay_write) = tokio::io::split(relay_end);
+    let request = tunnel_request(&format!("http://{addr}"), &HeaderMap::new(), 22).unwrap();
+    let relay = tokio::spawn(relay_one(
+        request,
+        Duration::from_secs(2),
+        None,
+        relay_read,
+        relay_write,
+    ));
+    local.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+    let mut banner = [0; 14];
+    tokio::time::timeout(Duration::from_secs(2), local.read_exact(&mut banner))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&banner, b"SSH-2.0-test\r\n");
+    local.shutdown().await.unwrap();
+    let mut tail = Vec::new();
+    tokio::time::timeout(Duration::from_secs(7), local.read_to_end(&mut tail))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tail.is_empty());
+    tokio::time::timeout(Duration::from_secs(7), relay)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    server.await.unwrap();
+}
+
+#[test]
+fn tunnel_request_rejects_port_zero() {
+    assert!(tunnel_request("http://127.0.0.1:1", &HeaderMap::new(), 0).is_err());
 }

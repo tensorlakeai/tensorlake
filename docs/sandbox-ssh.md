@@ -1,0 +1,69 @@
+# SSH into a sandbox with OpenSSH
+
+`tl sbx ssh <id>` opens a terminal over the sandbox API. To use your own `ssh`,
+`scp`, `rsync` or an editor's remote mode, print an OpenSSH config block:
+
+```bash
+tl sbx ssh-config <sandbox-id-or-name> >> ~/.ssh/config
+ssh tl-<name-or-id>
+```
+
+Options:
+
+- `--alias <name>` sets the `Host` name (default `tl-<name>`, or `tl-<id>` when
+  the sandbox has no name).
+- `--identity <path>` certifies another private key. The default key is
+  `~/.config/tensorlake/ssh/id_ed25519`; `tl` creates it with `ssh-keygen` on
+  first use, with mode 0600.
+
+The block looks like this:
+
+```
+Host tl-web
+    User tl-user
+    ProxyCommand '/usr/local/bin/tl' sbx ssh-proxy <id>
+    CertificateFile "/home/me/.config/tensorlake/ssh/id_ed25519-<id>-cert.pub"
+    IdentityFile "/home/me/.config/tensorlake/ssh/id_ed25519"
+    IdentitiesOnly yes
+    UserKnownHostsFile "/home/me/.config/tensorlake/ssh/known_hosts"
+    HostKeyAlias <id>
+    StrictHostKeyChecking yes
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+Match host tl-web exec "'/usr/local/bin/tl' sbx ssh-cert <id>"
+```
+
+`tl` writes absolute paths and its own program path, plus `--api-url` and
+`--context` when the command ran with them.
+
+## How a connection works
+
+1. ssh reads `CertificateFile` before it starts `ProxyCommand`, so the
+   `Match ... exec` line runs `tl sbx ssh-cert <id>` first. It:
+   - calls `POST /api/v1/ssh/enable` in the sandbox, which starts sshd and
+     returns the sandbox's host key;
+   - asks the sandbox proxy for a user certificate for the public key
+     (`POST /_tensorlake/ssh/certificate`). The certificate names the sandbox
+     and is valid for 120 seconds;
+   - writes the certificate to `<key>-<id>-cert.pub`, and writes the host key
+     to the managed known_hosts file under the sandbox id, replacing an older
+     entry for the same id.
+2. ssh runs `tl sbx ssh-proxy <id>`, which relays stdin and stdout over one
+   tunnel to the sandbox's port 22.
+3. ssh logs in as `tl-user` with the certificate and checks the host key
+   against the entry `ssh-cert` wrote.
+
+Each sandbox has its own certificate file, so parallel connections to
+different sandboxes work with one key.
+
+Both hidden commands use your current `tl` login and never prompt. Run
+`tl login` first if `ssh` reports that you are not logged in.
+
+## Older sandbox images
+
+Certificate login needs a sandbox image whose daemon supports it. On an older
+image, `tl sbx ssh-cert` stops with:
+
+```
+this sandbox runs an older image; use ssh.tensorlake.ai or restart the sandbox
+```

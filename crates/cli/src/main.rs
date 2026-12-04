@@ -1479,6 +1479,39 @@ enum SbxCommands {
     /// Interactive shell in a sandbox, or manage native SSH keys
     Ssh(SshArgs),
 
+    /// Print an OpenSSH config block that connects to a sandbox with short-lived certificates
+    #[command(name = "ssh-config")]
+    SshConfig {
+        /// Sandbox ID or name
+        sandbox_id: String,
+
+        /// Host alias for the block (default: tl-<name or id>)
+        #[arg(long)]
+        alias: Option<String>,
+
+        /// Private key to certify (default: ~/.config/tensorlake/ssh/id_ed25519)
+        #[arg(long)]
+        identity: Option<PathBuf>,
+    },
+
+    /// Write a fresh SSH certificate and host key for a sandbox (run by ssh)
+    #[command(name = "ssh-cert", hide = true)]
+    SshCert {
+        /// Sandbox ID
+        sandbox_id: String,
+
+        /// Private key to certify (default: ~/.config/tensorlake/ssh/id_ed25519)
+        #[arg(long)]
+        identity: Option<PathBuf>,
+    },
+
+    /// Relay stdin and stdout to a sandbox's SSH port (run by ssh as ProxyCommand)
+    #[command(name = "ssh-proxy", hide = true)]
+    SshProxy {
+        /// Sandbox ID
+        sandbox_id: String,
+    },
+
     /// Manage PTY sessions for a sandbox
     #[command(subcommand)]
     Pty(PtyCommands),
@@ -2392,6 +2425,18 @@ async fn run_command(
                     None => unreachable!(),
                 }
             }
+            // ssh runs these two: stdin carries the SSH stream or nothing, so they never prompt.
+            SbxCommands::SshCert {
+                sandbox_id,
+                identity,
+            } => {
+                commands::sbx::ssh_cert::ensure_auth_without_prompts(ctx).await?;
+                commands::sbx::ssh_cert::certificate(ctx, &sandbox_id, identity.as_deref()).await
+            }
+            SbxCommands::SshProxy { sandbox_id } => {
+                commands::sbx::ssh_cert::ensure_auth_without_prompts(ctx).await?;
+                commands::sbx::ssh_cert::proxy(ctx, &sandbox_id).await
+            }
             other => {
                 if matches!(&other, SbxCommands::Image(_)) {
                     ensure_auth_for_api_key_scoped_project(ctx).await?;
@@ -2717,6 +2762,22 @@ async fn run_command(
                             &ssh_args.env,
                         )
                         .await
+                    }
+                    SbxCommands::SshConfig {
+                        sandbox_id,
+                        alias,
+                        identity,
+                    } => {
+                        commands::sbx::ssh_cert::config(
+                            ctx,
+                            &sandbox_id,
+                            alias.as_deref(),
+                            identity.as_deref(),
+                        )
+                        .await
+                    }
+                    SbxCommands::SshCert { .. } | SbxCommands::SshProxy { .. } => {
+                        unreachable!()
                     }
                     SbxCommands::Pty(pty_cmd) => match pty_cmd {
                         PtyCommands::Ls {
@@ -5479,6 +5540,44 @@ mod tests {
                 ..
             })) => {}
             _ => panic!("expected sbx ssh keys ls command"),
+        }
+    }
+
+    #[test]
+    fn sbx_ssh_certificate_commands_parse() {
+        match parse_command([
+            "tl",
+            "sbx",
+            "ssh-config",
+            "sbx-123",
+            "--alias",
+            "box",
+            "--identity",
+            "/tmp/key",
+        ]) {
+            Commands::Sbx(SbxCommands::SshConfig {
+                sandbox_id,
+                alias,
+                identity,
+            }) => {
+                assert_eq!(sandbox_id, "sbx-123");
+                assert_eq!(alias.as_deref(), Some("box"));
+                assert_eq!(identity, Some(PathBuf::from("/tmp/key")));
+            }
+            _ => panic!("expected sbx ssh-config command"),
+        }
+        match parse_command(["tl", "sbx", "ssh-cert", "sbx-123"]) {
+            Commands::Sbx(SbxCommands::SshCert {
+                sandbox_id,
+                identity: None,
+            }) => assert_eq!(sandbox_id, "sbx-123"),
+            _ => panic!("expected sbx ssh-cert command"),
+        }
+        match parse_command(["tl", "sbx", "ssh-proxy", "sbx-123"]) {
+            Commands::Sbx(SbxCommands::SshProxy { sandbox_id }) => {
+                assert_eq!(sandbox_id, "sbx-123")
+            }
+            _ => panic!("expected sbx ssh-proxy command"),
         }
     }
 

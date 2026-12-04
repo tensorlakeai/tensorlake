@@ -18,6 +18,7 @@ pub mod snapshot;
 pub mod snapshot_ls;
 pub mod snapshot_rm;
 pub mod ssh;
+pub mod ssh_cert;
 pub mod suspend;
 pub mod terminate;
 pub mod tunnel;
