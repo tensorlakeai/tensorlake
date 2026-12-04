@@ -87,13 +87,35 @@ pub fn path_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// Checks that `identity` names a private key path, as ssh's `IdentityFile` and key
+/// generation need. A `.pub` path is refused.
+pub fn require_private_key_path(identity: &Path) -> Result<()> {
+    if identity.extension().is_some_and(|ext| ext == "pub") {
+        return Err(CliError::usage(format!(
+            "{} is a public key; pass the private key path (without `.pub`)",
+            identity.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Generate an ed25519 key pair at `identity` and `identity.pub`.
 ///
 /// `ssh-keygen` writes into a fresh 0700 directory beside the key, and the files then move
-/// into place. Without `overwrite`, a hard link places the private key, which fails when
-/// anything exists at `identity`. With `overwrite`, a rename replaces it; both replace a
-/// symlink itself and never write through it.
+/// into place. Without `overwrite`, hard links place both files, and each fails when
+/// anything exists at its path; a failed public key link removes the new private key
+/// again. With `overwrite`, renames replace both. Links and renames replace a symlink
+/// itself and never write through it.
 pub fn generate_ed25519(identity: &Path, overwrite: bool, comment: &str) -> Result<()> {
+    require_private_key_path(identity)?;
+    let public = public_key_path(identity);
+    if !overwrite {
+        for path in [identity, public.as_path()] {
+            if path_exists(path) {
+                return Err(already_exists(path));
+            }
+        }
+    }
     let dir = identity
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -121,22 +143,36 @@ pub fn generate_ed25519(identity: &Path, overwrite: bool, comment: &str) -> Resu
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&staged, fs::Permissions::from_mode(0o600))?;
     }
+    let staged_public = public_key_path(&staged);
     if overwrite {
         fs::rename(&staged, identity)?;
-    } else {
-        fs::hard_link(&staged, identity).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                CliError::usage(format!(
-                    "{} already exists; pass --force to replace it",
-                    identity.display()
-                ))
-            } else {
-                error.into()
-            }
-        })?;
+        fs::rename(&staged_public, &public)?;
+        return Ok(());
     }
-    fs::rename(public_key_path(&staged), public_key_path(identity))?;
+    link_new(&staged, identity)?;
+    if let Err(error) = link_new(&staged_public, &public) {
+        let _ = fs::remove_file(identity);
+        return Err(error);
+    }
     Ok(())
+}
+
+/// Hard-link `from` to `to`; fails when anything exists at `to`.
+fn link_new(from: &Path, to: &Path) -> Result<()> {
+    fs::hard_link(from, to).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            already_exists(to)
+        } else {
+            error.into()
+        }
+    })
+}
+
+fn already_exists(path: &Path) -> CliError {
+    CliError::usage(format!(
+        "{} already exists; pass --force to replace it",
+        path.display()
+    ))
 }
 
 /// A checked OpenSSH public key.
@@ -402,6 +438,37 @@ mod tests {
         generate_ed25519(&identity, true, "test").unwrap();
         assert_ne!(read_public_key(&identity).unwrap(), first);
         assert_eq!(mode(&identity), 0o600);
+    }
+
+    #[test]
+    fn generation_keeps_a_lone_public_key() {
+        // The private key lives in an agent; only `work.pub` is on disk.
+        let home = tempfile::tempdir().unwrap();
+        let identity = home.path().join("work");
+        fs::write(public_key_path(&identity), format!("{ED25519}\n")).unwrap();
+        let error = generate_ed25519(&identity, false, "test").unwrap_err();
+        assert!(
+            error.to_string().contains("work.pub already exists"),
+            "{error}"
+        );
+        assert!(!path_exists(&identity));
+        assert_eq!(
+            fs::read_to_string(public_key_path(&identity)).unwrap(),
+            format!("{ED25519}\n")
+        );
+    }
+
+    #[test]
+    fn a_public_key_path_is_refused_where_a_private_key_is_needed() {
+        let home = tempfile::tempdir().unwrap();
+        let identity = home.path().join("key.pub");
+        let error = generate_ed25519(&identity, false, "test").unwrap_err();
+        assert!(
+            error.to_string().contains("pass the private key path"),
+            "{error}"
+        );
+        assert!(!path_exists(&identity));
+        assert!(require_private_key_path(&home.path().join("key")).is_ok());
     }
 
     #[cfg(unix)]

@@ -1509,9 +1509,13 @@ enum SbxCommands {
         #[arg(long)]
         alias: Option<String>,
 
-        /// Private key to certify (default: ~/.config/tensorlake/ssh/id_ed25519)
+        /// Private key to certify, without `.pub` (default: ~/.config/tensorlake/ssh/id_ed25519)
         #[arg(long)]
         identity: Option<PathBuf>,
+
+        /// `--organization`/`--project`/`--namespace` from this run, set in `main`.
+        #[arg(skip)]
+        scope_args: Vec<String>,
     },
 
     /// Write a fresh SSH certificate and host key for a sandbox (run by ssh)
@@ -2277,6 +2281,16 @@ async fn main() {
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty());
+    // `ssh-config` writes commands that ssh runs later; they carry the scope flags and
+    // environment variables of this run.
+    let mut command = command;
+    if let Commands::Sbx(SbxCommands::SshConfig { scope_args, .. }) = &mut command {
+        *scope_args = commands::sbx::ssh_cert::scope_args(
+            cli.organization.as_deref(),
+            cli.project.as_deref(),
+            cli.namespace.as_deref(),
+        );
+    }
     let result = run_command(&mut ctx, command, named_context).await;
 
     if let Err(e) = result {
@@ -2787,12 +2801,14 @@ async fn run_command(
                         sandbox_id,
                         alias,
                         identity,
+                        scope_args,
                     } => {
                         commands::sbx::ssh_cert::config(
                             ctx,
                             &sandbox_id,
                             alias.as_deref(),
                             identity.as_deref(),
+                            &scope_args,
                         )
                         .await
                     }
@@ -5598,6 +5614,7 @@ mod tests {
                 sandbox_id,
                 alias,
                 identity,
+                ..
             }) => {
                 assert_eq!(sandbox_id, "sbx-123");
                 assert_eq!(alias.as_deref(), Some("box"));

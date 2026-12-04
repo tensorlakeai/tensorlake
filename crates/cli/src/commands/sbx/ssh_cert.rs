@@ -19,7 +19,8 @@ use crate::commands::sbx::{
     native_ssh, resolve_sandbox_proxy_target, sandbox_endpoint, with_sandbox_headers,
 };
 use crate::commands::ssh_key_file::{
-    SshDirLock, default_identity, generate_ed25519, path_exists, read_public_key, ssh_dir,
+    SshDirLock, default_identity, generate_ed25519, path_exists, public_key_path, read_public_key,
+    require_private_key_path, ssh_dir,
 };
 use crate::config::files::{normalize_api_url, write_file_atomically};
 use crate::error::{CliError, Result};
@@ -102,9 +103,11 @@ pub async fn certificate(
     let identity = identity
         .map(Path::to_path_buf)
         .unwrap_or_else(default_identity);
+    require_private_key_path(&identity)?;
     let public_key = {
         let _lock = SshDirLock::acquire()?;
-        if !path_exists(&identity) {
+        // A lone `.pub` (private key in an agent) is used as it is.
+        if !path_exists(&identity) && !path_exists(&public_key_path(&identity)) {
             generate_ed25519(&identity, false, "tensorlake")?;
             // stderr: under `Match exec`, ssh owns stdout.
             eprintln!("tl: created SSH key {}", identity.display());
@@ -209,7 +212,11 @@ pub async fn config(
     sandbox_id: &str,
     alias: Option<&str>,
     identity: Option<&Path>,
+    scope_args: &[String],
 ) -> Result<()> {
+    if let Some(identity) = identity {
+        require_private_key_path(identity)?;
+    }
     let client = ctx.client()?;
     let response = client
         .get(sandbox_endpoint(ctx, &format!("sandboxes/{sandbox_id}")))
@@ -224,18 +231,28 @@ pub async fn config(
         )));
     }
     let sandbox: SandboxIdentity = response.json().await.map_err(CliError::Http)?;
+    // `ssh-cert` keys the known_hosts entry by the canonical id, so the block must use it.
     let canonical_id = sandbox
         .sandbox_id
         .filter(|id| !id.is_empty())
-        .unwrap_or_else(|| sandbox_id.to_string());
+        .ok_or_else(|| {
+            anyhow::anyhow!("the response for sandbox '{sandbox_id}' has no sandbox id")
+        })?;
     let name = sandbox.name.filter(|name| !name.is_empty());
 
-    let program = std::env::current_exe()?.display().to_string();
+    let exe = std::env::current_exe()?;
+    let on_path = find_on_path("tl");
+    let (program, warning) = choose_program(&exe, on_path.as_deref());
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    let program = program.display().to_string();
     // ssh runs `ssh-cert` from any directory, so a relative key path becomes absolute.
     let identity = identity.map(std::path::absolute).transpose()?;
     let identity_file = identity.clone().unwrap_or_else(default_identity);
     let identity_override = identity.map(|path| path.display().to_string());
-    let global_args = global_args(ctx);
+    let mut global_args = global_args(ctx);
+    global_args.extend_from_slice(scope_args);
     let block = native_ssh::format_proxy_ssh_config(&native_ssh::ProxySshConfig {
         sandbox_id: &canonical_id,
         name: name.as_deref(),
@@ -249,8 +266,62 @@ pub async fn config(
             .to_string(),
         known_hosts_file: &known_hosts_path().display().to_string(),
     })?;
-    print!("{block}");
+    // The leading newline keeps `>> ~/.ssh/config` off a last line with no newline.
+    print!("\n{block}");
     Ok(())
+}
+
+/// `--organization`, `--project` and `--namespace` for the generated commands, from the
+/// values this run took from flags or environment variables. ssh or an editor can run
+/// the commands with another environment, so they carry the values as flags.
+pub fn scope_args(
+    organization: Option<&str>,
+    project: Option<&str>,
+    namespace: Option<&str>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    for (flag, value) in [
+        ("--organization", organization),
+        ("--project", project),
+        ("--namespace", namespace),
+    ] {
+        if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+            args.extend([flag.to_string(), value.to_string()]);
+        }
+    }
+    args
+}
+
+/// The `tl` program the config runs: the `tl` on PATH when there is one, since a package
+/// manager's versioned install path (Homebrew Cellar, nix store) disappears on upgrade.
+/// The warning says when PATH's `tl` is a different binary from the running one.
+fn choose_program(exe: &Path, on_path: Option<&Path>) -> (PathBuf, Option<String>) {
+    let Some(on_path) = on_path else {
+        return (exe.to_path_buf(), None);
+    };
+    let same = match (fs::canonicalize(exe), fs::canonicalize(on_path)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    let warning = (!same).then(|| {
+        format!(
+            "warning: the config runs `tl` from PATH ({}), a different binary from this one ({})",
+            on_path.display(),
+            exe.display()
+        )
+    });
+    (on_path.to_path_buf(), warning)
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(&file))
+        .find(|candidate| candidate.is_file())
 }
 
 /// The flags that keep the generated commands on the same API and context as this run.
@@ -314,6 +385,59 @@ fn upsert_known_host(existing: &str, sandbox_id: &str, host_key: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_flags_become_command_flags() {
+        assert_eq!(
+            scope_args(Some("org_1"), Some("prj_B"), Some("ns")),
+            [
+                "--organization",
+                "org_1",
+                "--project",
+                "prj_B",
+                "--namespace",
+                "ns"
+            ]
+        );
+        assert_eq!(
+            scope_args(None, Some("prj_B"), Some(" ")),
+            ["--project", "prj_B"]
+        );
+        assert!(scope_args(None, None, None).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_config_runs_tl_from_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let cellar = dir.path().join("Cellar/tl/1.2.0/bin/tl");
+        fs::create_dir_all(cellar.parent().unwrap()).unwrap();
+        fs::write(&cellar, "binary").unwrap();
+        let linked = dir.path().join("bin/tl");
+        fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&cellar, &linked).unwrap();
+
+        // The PATH link to this binary wins, with no warning.
+        assert_eq!(
+            choose_program(&cellar, Some(&linked)),
+            (linked.clone(), None)
+        );
+        // Another binary on PATH also wins, with a warning.
+        let other = dir.path().join("other/tl");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, "other").unwrap();
+        let (program, warning) = choose_program(&cellar, Some(&other));
+        assert_eq!(program, other);
+        assert!(warning.unwrap().contains("different binary"));
+        // Without `tl` on PATH, the running binary.
+        assert_eq!(choose_program(&cellar, None), (cellar.clone(), None));
+    }
+
+    #[test]
+    fn ssh_cert_refuses_a_public_key_identity() {
+        let error = require_private_key_path(Path::new("/home/u/.ssh/work.pub")).unwrap_err();
+        assert!(error.to_string().contains("pass the private key path"));
+    }
 
     #[test]
     fn certificate_path_names_the_sandbox() {

@@ -381,3 +381,88 @@ async fn ssh_keys_setup_force_requires_generate() {
     assert!(stderr.contains("--force"), "{stderr}");
     assert!(requests.is_empty());
 }
+
+#[tokio::test]
+async fn ssh_cert_uses_a_lone_public_key_and_creates_no_key() {
+    // The private key lives in an agent; only `work.pub` is on disk.
+    let home = tempfile::tempdir().unwrap();
+    let identity = home.path().join("work");
+    std::fs::write(
+        home.path().join("work.pub"),
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICD29lt5OZYTVXrSmdXtTtdLlP8lMza+VZmqZwGOeTRI agent\n",
+    )
+    .unwrap();
+    let (output, requests) = run_helper(
+        home.path(),
+        ssh_cert_args(&identity),
+        vec![
+            introspection(),
+            (
+                200,
+                json!({"auth": "certificate", "host_public_key": "ssh-ed25519 AAAAHOSTKEY"}),
+            ),
+            (
+                200,
+                json!({"certificate": "ssh-ed25519-cert-v01@openssh.com AAAACERT"}),
+            ),
+        ],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(requests.len(), 3);
+    assert!(!identity.exists());
+    assert!(home.path().join("work-sbx-1-cert.pub").exists());
+}
+
+#[tokio::test]
+async fn ssh_config_uses_the_canonical_id_and_starts_with_a_newline() {
+    let home = tempfile::tempdir().unwrap();
+    let args: Vec<OsString> = vec!["ssh-config".into(), "web".into()];
+    let (output, _) = run_helper(
+        home.path(),
+        args.clone(),
+        vec![
+            introspection(),
+            (200, json!({"sandbox_id": "sbx-1", "name": "web"})),
+        ],
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stdout.starts_with("\nHost tl-web\n"), "{stdout}");
+    assert!(stdout.contains("    HostKeyAlias sbx-1\n"), "{stdout}");
+
+    let (output, _) = run_helper(
+        home.path(),
+        args,
+        vec![introspection(), (200, json!({"name": "web"}))],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("has no sandbox id"), "{stderr}");
+}
+
+#[tokio::test]
+async fn ssh_cert_and_ssh_config_refuse_a_public_key_identity() {
+    let home = tempfile::tempdir().unwrap();
+    let identity = write_identity(home.path());
+    let public = home.path().join("key.pub");
+    let (output, requests) =
+        run_helper(home.path(), ssh_cert_args(&public), vec![introspection()]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("pass the private key path"), "{stderr}");
+    assert_eq!(requests.len(), 1);
+    assert!(identity.exists());
+
+    let mut args: Vec<OsString> = vec!["ssh-config".into(), "sbx-1".into(), "--identity".into()];
+    args.push(public.into());
+    let (output, requests) = run_helper(home.path(), args, vec![introspection()]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("pass the private key path"), "{stderr}");
+    assert_eq!(requests.len(), 1);
+}

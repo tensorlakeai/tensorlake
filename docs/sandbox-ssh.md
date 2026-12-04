@@ -12,9 +12,11 @@ Options:
 
 - `--alias <name>` sets the `Host` name (default `tl-<name>`, or `tl-<id>` when
   the sandbox has no name).
-- `--identity <path>` certifies another private key. The default key is
+- `--identity <path>` certifies another key. Pass the private key path,
+  without `.pub`; when only `<path>.pub` is on disk (the private key is in an
+  agent), `tl` uses it as it is. The default key is
   `~/.config/tensorlake/ssh/id_ed25519`; `tl` creates it with `ssh-keygen` on
-  first use, with mode 0600.
+  first use, with mode 0600, and says so on stderr.
 
 The block looks like this:
 
@@ -33,8 +35,10 @@ Host tl-web
 Match host tl-web exec "'/usr/local/bin/tl' sbx ssh-cert <id>"
 ```
 
-`tl` writes absolute paths and its own program path, plus `--api-url` and
-`--context` when the command ran with them.
+`tl` writes absolute paths and the `tl` found on PATH (or its own path when
+none is), plus `--api-url`, `--context`, `--organization`, `--project` and
+`--namespace` when the command ran with them. The block starts with an empty
+line, so `>>` works on a config file without a final newline.
 
 ## How a connection works
 
