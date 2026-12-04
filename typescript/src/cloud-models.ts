@@ -3,6 +3,9 @@ export interface CloudClientOptions {
   apiKey?: string;
   organizationId?: string;
   projectId?: string;
+  oidcToken?: string;
+  oidcPolicyId?: string;
+  oidcAudience?: string;
 }
 
 /**

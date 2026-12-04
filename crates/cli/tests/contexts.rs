@@ -70,6 +70,13 @@ async fn tl(home: &Home, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Run
         .env_remove("TENSORLAKE_PROJECT_ID")
         .env_remove("TENSORLAKE_CONTEXT")
         .env_remove("TENSORLAKE_GIT_TOKEN")
+        .env_remove("TENSORLAKE_OIDC_TOKEN")
+        .env_remove("TENSORLAKE_OIDC_TOKEN_FILE")
+        .env_remove("TENSORLAKE_OIDC_POLICY_ID")
+        .env_remove("TENSORLAKE_OIDC_AUDIENCE")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        .env_remove("VERCEL_OIDC_TOKEN")
         .kill_on_drop(true);
     for (k, v) in env {
         cmd.env(k, v);
@@ -119,6 +126,7 @@ async fn scripted_server(
                 body.len(),
             );
             stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
         }
         requests
     });
@@ -454,10 +462,13 @@ async fn an_api_key_wins_over_the_context_token() {
     let home = Home::new();
     two_contexts(&home, &url);
 
+    // Use a single-request command (`describe` by `sandbox_template_` ID) rather
+    // than `sbx image ls`, which fans out two concurrent catalog requests and
+    // would race against a one-response `scripted_server` dropping its listener.
     let run = tl(
         &home,
         &home.dir,
-        &["sbx", "image", "ls"],
+        &["sbx", "image", "describe", "sandbox_template_test"],
         &[("TENSORLAKE_API_KEY", "tl_apiKey_ci")],
     )
     .await;
@@ -1246,7 +1257,14 @@ token = "tl_staging"
     let run = tl(
         &home,
         &project,
-        &["--context", "staging", "sbx", "image", "ls"],
+        &[
+            "--context",
+            "staging",
+            "sbx",
+            "image",
+            "describe",
+            "sandbox_template_test",
+        ],
         &[],
     )
     .await;

@@ -5,6 +5,14 @@ from tensorlake.image import (
     import_sandbox_image,
     list_sandbox_images,
 )
+from tensorlake.oidc import (
+    OidcAuthError,
+    OidcToken,
+    OidcTokenManager,
+    async_exchange_oidc_token,
+    exchange_oidc_token,
+    get_ambient_oidc_token,
+)
 from tensorlake.repositories import RepositoryClient
 from tensorlake.sandbox import (
     FileSystem,
@@ -28,4 +36,10 @@ __all__ = [
     "delete_file_system",
     "RepositoryClient",
     "UsageClient",
+    "OidcAuthError",
+    "OidcToken",
+    "OidcTokenManager",
+    "exchange_oidc_token",
+    "async_exchange_oidc_token",
+    "get_ambient_oidc_token",
 ]

@@ -35,7 +35,7 @@ pub enum SdkError {
 
     /// Reqwest middleware errors
     #[error(transparent)]
-    Middleware(#[from] reqwest_middleware::Error),
+    Middleware(reqwest_middleware::Error),
 
     /// Invalid header value during client initialization
     #[error("Invalid header value: {0}")]
@@ -122,6 +122,18 @@ pub enum TransportFailure {
     /// The request was sent, but its response, or the next part of a streamed
     /// response, did not arrive within the deadline.
     Timeout,
+}
+
+impl From<reqwest_middleware::Error> for SdkError {
+    fn from(error: reqwest_middleware::Error) -> Self {
+        match error {
+            reqwest_middleware::Error::Middleware(inner) => match inner.downcast::<SdkError>() {
+                Ok(sdk_err) => sdk_err,
+                Err(other) => Self::Middleware(reqwest_middleware::Error::Middleware(other)),
+            },
+            other => Self::Middleware(other),
+        }
+    }
 }
 
 impl SdkError {

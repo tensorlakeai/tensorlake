@@ -22,6 +22,9 @@ pub struct CliContext {
     /// The context whose token and scope are in use, if any.
     pub context_name: Option<String>,
     pub context_source: Option<ContextSource>,
+    pub oidc_policy_id: Option<String>,
+    pub oidc_scope: Option<String>,
+    pub oidc_expires_at: Option<String>,
     introspect_cache: Option<IntrospectResult>,
     docker_config: Option<DockerConfigSnapshot>,
 }
@@ -56,6 +59,9 @@ impl CliContext {
             trace_id: hex::encode(rand::random::<[u8; 16]>()),
             context_name: config.context_name,
             context_source: config.context_source,
+            oidc_policy_id: None,
+            oidc_scope: None,
+            oidc_expires_at: None,
             introspect_cache: None,
             docker_config: None,
         }
@@ -190,6 +196,18 @@ impl CliContext {
             return Ok(());
         }
 
+        // Pre-exchanged OIDC workload tokens (`tl_wt_*`) passed via
+        // `--api-key` or `TENSORLAKE_API_KEY` are rejected by the legacy
+        // `/platform/v1/keys/introspect` endpoint; resolve their single
+        // confined organization and project via the token-scoped list routes.
+        if self
+            .api_key
+            .as_deref()
+            .is_some_and(|token| token.starts_with("tl_wt_"))
+        {
+            return self.introspect_workload_token().await;
+        }
+
         let client = self.client()?;
         let resp = client
             .post(format!("{}/platform/v1/keys/introspect", self.api_url))
@@ -239,6 +257,93 @@ impl CliContext {
 
         self.introspect_cache = Some(result);
         Ok(())
+    }
+
+    async fn introspect_workload_token(&mut self) -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct IdItem {
+            id: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct ItemsPage {
+            items: Vec<IdItem>,
+        }
+
+        let client = self.client()?;
+        let orgs_resp = client
+            .get(format!("{}/platform/v1/organizations", self.api_url))
+            .send()
+            .await
+            .map_err(CliError::Http)?;
+
+        if orgs_resp.status().as_u16() == 401 {
+            return Err(CliError::auth(
+                "The TensorLake OIDC workload token is invalid or has expired.",
+            ));
+        }
+        if !orgs_resp.status().is_success() {
+            return Err(CliError::auth(format!(
+                "OIDC workload token validation failed with status {}",
+                orgs_resp.status()
+            )));
+        }
+        let orgs: ItemsPage = orgs_resp.json().await.map_err(CliError::Http)?;
+        let org_id = orgs.items.into_iter().next().map(|o| o.id).ok_or_else(|| {
+            CliError::auth("OIDC workload token does not have access to any organization.")
+        })?;
+
+        let proj_resp = client
+            .get(format!(
+                "{}/platform/v1/organizations/{}/projects",
+                self.api_url,
+                urlencoding::encode(&org_id)
+            ))
+            .send()
+            .await
+            .map_err(CliError::Http)?;
+        if !proj_resp.status().is_success() {
+            return Err(CliError::auth(format!(
+                "Failed to resolve OIDC workload token project scope (status {})",
+                proj_resp.status()
+            )));
+        }
+        let projects: ItemsPage = proj_resp.json().await.map_err(CliError::Http)?;
+        let project_id = projects.items.into_iter().next().map(|p| p.id);
+
+        self.organization_id = Some(org_id.clone());
+        self.project_id = project_id.clone();
+        self.introspect_cache = Some(IntrospectResult {
+            id: self.oidc_policy_id.clone(),
+            organization_id: Some(org_id),
+            project_id,
+        });
+        Ok(())
+    }
+
+    /// Apply an OIDC-exchanged short-lived workload token (`tl_wt_*`) to this
+    /// CLI context. Populates scope and introspection cache directly from the
+    /// exchange response so downstream commands work without calling `/keys/introspect`.
+    pub fn apply_oidc_exchange(&mut self, exchanged: tensorlake::OidcTokenExchangeResponse) {
+        self.api_key = Some(exchanged.token);
+        self.personal_access_token = None;
+        self.organization_id = Some(exchanged.organization_id.clone());
+        self.project_id = Some(exchanged.project_id.clone());
+        self.oidc_policy_id = Some(exchanged.policy_id.clone());
+        self.oidc_scope = Some(exchanged.scope);
+        self.oidc_expires_at = Some(exchanged.expires_at);
+        self.introspect_cache = Some(IntrospectResult {
+            id: Some(exchanged.policy_id),
+            organization_id: Some(exchanged.organization_id),
+            project_id: Some(exchanged.project_id),
+        });
+    }
+
+    pub fn is_oidc_workload_token(&self) -> bool {
+        self.oidc_policy_id.is_some()
+            || self
+                .api_key
+                .as_deref()
+                .is_some_and(|token| token.starts_with("tl_wt_"))
     }
 
     pub fn api_key_id(&self) -> Option<String> {

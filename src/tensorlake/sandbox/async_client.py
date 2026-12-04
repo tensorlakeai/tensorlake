@@ -119,6 +119,9 @@ class AsyncSandboxClient:
         max_retries: int = _defaults.MAX_RETRIES,
         retry_backoff_sec: float = _defaults.RETRY_BACKOFF_SEC,
         request_timeout: float = _defaults.DEFAULT_HTTP_TIMEOUT_SEC,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
         _internal: bool = False,
     ) -> None:
         if not _internal:
@@ -127,8 +130,11 @@ class AsyncSandboxClient:
                 FutureWarning,
                 stacklevel=2,
             )
+        normalized_api_key = (
+            api_key.strip() or None if isinstance(api_key, str) else None
+        )
         self._api_url = api_url
-        self._api_key = api_key
+        self._api_key = normalized_api_key
         self._organization_id = organization_id
         self._project_id = project_id
         self._namespace = namespace
@@ -140,15 +146,21 @@ class AsyncSandboxClient:
                 "Rust Cloud SDK sandbox client is required but unavailable. "
                 "Build/install it with `make build_rust_py_client`."
             )
-        kwargs = {
+        kwargs: dict[str, Any] = {
             "api_url": api_url,
-            "api_key": api_key,
+            "api_key": normalized_api_key,
             "organization_id": organization_id,
             "project_id": project_id,
             "namespace": namespace,
             "user_agent": USER_AGENT,
             "request_timeout_sec": self._request_timeout,
         }
+        if oidc_token is not None:
+            kwargs["oidc_token"] = oidc_token
+        if oidc_policy_id is not None:
+            kwargs["oidc_policy_id"] = oidc_policy_id
+        if oidc_audience is not None:
+            kwargs["oidc_audience"] = oidc_audience
         try:
             try:
                 self._rust_client = RustCloudSandboxClient(**kwargs)
@@ -168,6 +180,9 @@ class AsyncSandboxClient:
         project_id: str | None = None,
         api_url: str = "https://api.tensorlake.ai",
         request_timeout: float = _defaults.DEFAULT_HTTP_TIMEOUT_SEC,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ) -> "AsyncSandboxClient":
         return cls(
             api_url=api_url,
@@ -175,6 +190,9 @@ class AsyncSandboxClient:
             organization_id=organization_id,
             project_id=project_id,
             request_timeout=request_timeout,
+            oidc_token=oidc_token,
+            oidc_policy_id=oidc_policy_id,
+            oidc_audience=oidc_audience,
             _internal=True,
         )
 

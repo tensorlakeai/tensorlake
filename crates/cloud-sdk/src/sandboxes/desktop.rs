@@ -235,7 +235,7 @@ impl TunnelConnection {
     ) -> Result<Self, SdkError> {
         let ws_url = build_tunnel_url(client.base_url(), remote_port)?;
         let headers = build_tunnel_headers(
-            client.default_headers(),
+            client.resolved_default_headers().await?,
             host_override.as_deref(),
             sandbox_id,
         )?;

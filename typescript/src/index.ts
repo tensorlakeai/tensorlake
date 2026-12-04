@@ -6,6 +6,19 @@ export { Pty } from "./sandbox.js";
 export { Desktop } from "./desktop.js";
 export { TcpTunnel } from "./tunnel.js";
 export { CloudClient } from "./cloud-client.js";
+export {
+  DEFAULT_OIDC_AUDIENCE,
+  OidcAuthError,
+  OidcTokenManager,
+  exchangeOidcToken,
+  getAmbientOidcToken,
+} from "./oidc.js";
+export type {
+  AmbientOidcTokenOptions,
+  ExchangeOidcTokenOptions,
+  OidcTokenManagerOptions,
+  OidcWorkloadToken,
+} from "./oidc.js";
 export { APIClient } from "./api-client.js";
 export { RepositoryClient } from "./repositories.js";
 export { UsageClient } from "./usage.js";

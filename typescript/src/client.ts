@@ -1,4 +1,5 @@
 import * as defaults from "./defaults.js";
+import { hasAmbientOidcEnv, isLocalhostUrl } from "./oidc.js";
 import { enumValue, withRaw } from "./enum.js";
 import {
   RemoteAPIError,
@@ -174,22 +175,70 @@ export class SandboxClient {
       );
     }
     this.apiUrl = options?.apiUrl ?? defaults.API_URL;
-    this.apiKey = options?.apiKey ?? defaults.API_KEY;
+    this.apiKey =
+      options?.apiKey?.trim() ||
+      process.env.TENSORLAKE_API_KEY?.trim() ||
+      undefined;
     this.organizationId = options?.organizationId;
     this.projectId = options?.projectId;
     this.namespace = options?.namespace ?? defaults.NAMESPACE;
     this.requestTimeoutMs = resolveRequestTimeoutMs(options);
 
+    let effectiveOidcToken = options?.oidcToken?.trim() || undefined;
+    let effectiveOidcPolicyId = options?.oidcPolicyId?.trim() || undefined;
+    let effectiveOidcAudience = options?.oidcAudience?.trim() || undefined;
+
+    // Forward live per-invocation env tokens to the persistent native worker
+    // thread when no API key is configured (skipping token files so Rust
+    // re-reads rotating files from disk on refresh).
+    if (!this.apiKey && !isLocalhostUrl(this.apiUrl)) {
+      const explicitOidc = Boolean(
+        effectiveOidcToken || effectiveOidcPolicyId || effectiveOidcAudience,
+      );
+      if (explicitOidc || hasAmbientOidcEnv(this.projectId)) {
+        if (!effectiveOidcToken && !process.env.TENSORLAKE_OIDC_TOKEN_FILE?.trim()) {
+          effectiveOidcToken =
+            process.env.TENSORLAKE_OIDC_TOKEN?.trim() ||
+            process.env.VERCEL_OIDC_TOKEN?.trim() ||
+            undefined;
+        }
+        if (!effectiveOidcPolicyId) {
+          effectiveOidcPolicyId =
+            process.env.TENSORLAKE_OIDC_POLICY_ID?.trim() || undefined;
+        }
+        if (!effectiveOidcAudience) {
+          effectiveOidcAudience =
+            process.env.TENSORLAKE_OIDC_AUDIENCE?.trim() || undefined;
+        }
+      }
+    }
+
     const binding = loadNativeSandboxBinding();
-    this.native = new binding.NativeSandboxClient(
-      this.apiUrl,
-      this.apiKey ?? null,
-      this.organizationId ?? null,
-      this.projectId ?? null,
-      this.namespace,
-      null,
-      this.requestTimeoutMs / 1000,
+    const hasOidcArgs = Boolean(
+      effectiveOidcToken || effectiveOidcPolicyId || effectiveOidcAudience,
     );
+    this.native = hasOidcArgs
+      ? new binding.NativeSandboxClient(
+          this.apiUrl,
+          this.apiKey ?? null,
+          this.organizationId ?? null,
+          this.projectId ?? null,
+          this.namespace,
+          null,
+          this.requestTimeoutMs / 1000,
+          effectiveOidcToken ?? null,
+          effectiveOidcPolicyId ?? null,
+          effectiveOidcAudience ?? null,
+        )
+      : new binding.NativeSandboxClient(
+          this.apiUrl,
+          this.apiKey ?? null,
+          this.organizationId ?? null,
+          this.projectId ?? null,
+          this.namespace,
+          null,
+          this.requestTimeoutMs / 1000,
+        );
   }
 
   /**
@@ -203,6 +252,9 @@ export class SandboxClient {
     apiUrl?: string;
     requestTimeout?: number;
     timeoutMs?: number;
+    oidcToken?: string;
+    oidcPolicyId?: string;
+    oidcAudience?: string;
   }): SandboxClient {
     return new SandboxClient({
       apiUrl: options?.apiUrl ?? "https://api.tensorlake.ai",
@@ -211,6 +263,9 @@ export class SandboxClient {
       projectId: options?.projectId,
       requestTimeout: options?.requestTimeout,
       timeoutMs: options?.timeoutMs,
+      oidcToken: options?.oidcToken,
+      oidcPolicyId: options?.oidcPolicyId,
+      oidcAudience: options?.oidcAudience,
     });
   }
 

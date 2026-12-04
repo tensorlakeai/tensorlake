@@ -299,6 +299,9 @@ class AsyncSandbox:
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ) -> "AsyncSandbox": ...
 
     @overload
@@ -336,6 +339,9 @@ class AsyncSandbox:
         auto_resume: bool | None = None,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ) -> AsyncPendingSandbox: ...
 
     @classmethod
@@ -372,6 +378,9 @@ class AsyncSandbox:
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ) -> "AsyncSandbox | AsyncPendingSandbox":
         """Create a new sandbox and return a connected, running handle.
 
@@ -401,6 +410,9 @@ class AsyncSandbox:
             project_id=project_id,
             namespace=namespace,
             request_timeout=effective_request_timeout,
+            oidc_token=oidc_token,
+            oidc_policy_id=oidc_policy_id,
+            oidc_audience=oidc_audience,
             _internal=True,
         )
         if not wait:
@@ -472,6 +484,9 @@ class AsyncSandbox:
         project_id: str | None = None,
         namespace: str | None = _defaults.NAMESPACE,
         request_timeout: float | None = None,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ) -> "AsyncSandbox":
         from .async_client import AsyncSandboxClient
 
@@ -486,6 +501,9 @@ class AsyncSandbox:
                 if request_timeout is not None
                 else _defaults.DEFAULT_HTTP_TIMEOUT_SEC
             ),
+            oidc_token=oidc_token,
+            oidc_policy_id=oidc_policy_id,
+            oidc_audience=oidc_audience,
             _internal=True,
         )
         return await client.connect(
@@ -526,6 +544,9 @@ class AsyncSandbox:
         auto_resume: bool | None = None,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ) -> "AsyncSandbox":
         """Return the one sandbox bound to ``name``. Create it on first use.
 
@@ -544,6 +565,9 @@ class AsyncSandbox:
             "project_id": project_id,
             "namespace": namespace,
             "request_timeout": request_timeout,
+            "oidc_token": oidc_token,
+            "oidc_policy_id": oidc_policy_id,
+            "oidc_audience": oidc_audience,
         }
         wait_timeout = (
             request_timeout
@@ -606,6 +630,9 @@ class AsyncSandbox:
                         gpu=gpu,
                         max_pending_secs=max_pending_secs,
                         auto_resume=auto_resume,
+                        oidc_token=oidc_token,
+                        oidc_policy_id=oidc_policy_id,
+                        oidc_audience=oidc_audience,
                     )
                 except RemoteAPIError as e:
                     if e.status_code != 409:
