@@ -67,9 +67,9 @@ fn known_hosts_path() -> PathBuf {
     ssh_dir().join("known_hosts")
 }
 
-/// One certificate file per sandbox: each certificate names one sandbox, and parallel
+/// The certificate file, one per sandbox: each certificate names one sandbox, and parallel
 /// connections to different sandboxes must not read each other's certificate.
-fn certificate_path(identity: &Path, sandbox_id: &str) -> PathBuf {
+fn signed_key_path(identity: &Path, sandbox_id: &str) -> PathBuf {
     let mut name = identity
         .file_name()
         .map(|name| name.to_os_string())
@@ -172,7 +172,7 @@ pub async fn certificate(
     })?;
 
     write_file_atomically(
-        &certificate_path(&identity, sandbox_id),
+        &signed_key_path(&identity, sandbox_id),
         format!("{certificate}\n").as_bytes(),
         Some(0o644),
     )?;
@@ -238,7 +238,7 @@ pub async fn config(
     let identity_file = identity.clone().unwrap_or_else(default_identity);
     let identity_override = identity.map(|path| path.display().to_string());
     let global_args = global_args(ctx);
-    let block = native_ssh::format_certificate_ssh_config(&native_ssh::CertificateSshConfig {
+    let block = native_ssh::format_proxy_ssh_config(&native_ssh::ProxySshConfig {
         sandbox_id: &canonical_id,
         name: name.as_deref(),
         host_alias: alias,
@@ -246,7 +246,7 @@ pub async fn config(
         global_args: &global_args,
         identity_override: identity_override.as_deref(),
         identity_file: &identity_file.display().to_string(),
-        certificate_file: &certificate_path(&identity_file, &canonical_id)
+        signed_key_file: &signed_key_path(&identity_file, &canonical_id)
             .display()
             .to_string(),
         known_hosts_file: &known_hosts_path().display().to_string(),
@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn certificate_path_names_the_sandbox() {
         assert_eq!(
-            certificate_path(
+            signed_key_path(
                 Path::new("/home/u/.config/tensorlake/ssh/id_ed25519"),
                 "sbx1"
             ),

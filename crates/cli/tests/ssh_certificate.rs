@@ -18,7 +18,7 @@ struct Recorded {
 
 /// Runs `tl sbx ssh-cert` against a fixture that answers the API and the sandbox proxy with
 /// `responses` in order, and returns the output and the requests it received.
-async fn run_ssh_cert(
+async fn run_helper(
     home: &Path,
     identity: &Path,
     responses: Vec<(u16, Value)>,
@@ -118,7 +118,7 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
     )
     .unwrap();
 
-    let (output, requests) = run_ssh_cert(
+    let (output, requests) = run_helper(
         home.path(),
         &identity,
         vec![
@@ -160,13 +160,13 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
         enable.head
     );
     assert_eq!(enable.body, "{}");
-    let certificate = &requests[2];
+    let issue = &requests[2];
     assert!(
         certificate
             .head
             .starts_with("POST /_tensorlake/ssh/certificate "),
         "{}",
-        certificate.head
+        issue.head
     );
     assert!(
         certificate
@@ -174,9 +174,9 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
             .to_ascii_lowercase()
             .contains("authorization: bearer test-key"),
         "{}",
-        certificate.head
+        issue.head
     );
-    let body: Value = serde_json::from_str(&certificate.body).unwrap();
+    let body: Value = serde_json::from_str(&issue.body).unwrap();
     assert_eq!(
         body,
         json!({"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAATEST"})
@@ -203,7 +203,7 @@ async fn ssh_cert_names_the_older_image_for_a_daemon_without_certificates() {
     ] {
         let home = tempfile::tempdir().unwrap();
         let identity = write_identity(home.path());
-        let (output, requests) = run_ssh_cert(home.path(), &identity, vec![enable]).await;
+        let (output, requests) = run_helper(home.path(), &identity, vec![enable]).await;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stderr}");
         assert!(stderr.contains(OLDER_IMAGE), "{stderr}");

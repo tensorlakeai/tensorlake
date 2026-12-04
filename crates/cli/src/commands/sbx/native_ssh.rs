@@ -90,7 +90,7 @@ pub fn validate_sandbox_id(sandbox_id: &str) -> Result<()> {
 }
 
 /// The files and command line a certificate SSH config points at.
-pub struct CertificateSshConfig<'a> {
+pub struct ProxySshConfig<'a> {
     /// The canonical sandbox id: the certificate principal and the known_hosts key.
     pub sandbox_id: &'a str,
     pub name: Option<&'a str>,
@@ -102,7 +102,8 @@ pub struct CertificateSshConfig<'a> {
     /// Set when the user chose a key with `--identity`, so `ssh-cert` uses the same key.
     pub identity_override: Option<&'a str>,
     pub identity_file: &'a str,
-    pub certificate_file: &'a str,
+    /// The OpenSSH certificate file (`CertificateFile`).
+    pub signed_key_file: &'a str,
     pub known_hosts_file: &'a str,
 }
 
@@ -112,7 +113,7 @@ pub struct CertificateSshConfig<'a> {
 /// ssh reads `CertificateFile` before it starts `ProxyCommand`, so the `Match ... exec` line
 /// runs `tl sbx ssh-cert` first: it refreshes the certificate and the sandbox's host key
 /// before each connection.
-pub fn format_certificate_ssh_config(config: &CertificateSshConfig<'_>) -> Result<String> {
+pub fn format_proxy_ssh_config(config: &ProxySshConfig<'_>) -> Result<String> {
     validate_config_value("sandbox id", config.sandbox_id)?;
     let host_alias = match config.host_alias {
         Some(alias) => alias.trim().to_string(),
@@ -125,7 +126,7 @@ pub fn format_certificate_ssh_config(config: &CertificateSshConfig<'_>) -> Resul
     }
     for (label, path) in [
         ("identity file", config.identity_file),
-        ("certificate file", config.certificate_file),
+        ("certificate file", config.signed_key_file),
         ("known hosts file", config.known_hosts_file),
     ] {
         validate_path_value(label, path)?;
@@ -158,7 +159,7 @@ pub fn format_certificate_ssh_config(config: &CertificateSshConfig<'_>) -> Resul
         format!("Host {host_alias}"),
         "    User tl-user".to_string(),
         format!("    ProxyCommand {proxy_command}"),
-        format!("    CertificateFile \"{}\"", config.certificate_file),
+        format!("    CertificateFile \"{}\"", config.signed_key_file),
         format!("    IdentityFile \"{}\"", config.identity_file),
         "    IdentitiesOnly yes".to_string(),
         format!("    UserKnownHostsFile \"{}\"", config.known_hosts_file),
@@ -271,9 +272,7 @@ fn validate_single_token(label: &str, value: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CertificateSshConfig, ResolvedSandbox, format_certificate_ssh_config, format_ssh_config,
-    };
+    use super::{ProxySshConfig, ResolvedSandbox, format_proxy_ssh_config, format_ssh_config};
 
     #[test]
     fn format_ssh_config_uses_named_alias_and_placeholder_identity_file() {
@@ -374,13 +373,13 @@ mod tests {
         assert!(error.to_string().contains("at most 128"));
     }
 
-    fn certificate_config<'a>(
+    fn proxy_config<'a>(
         name: Option<&'a str>,
         program: &'a str,
         global_args: &'a [String],
         identity_override: Option<&'a str>,
-    ) -> CertificateSshConfig<'a> {
-        CertificateSshConfig {
+    ) -> ProxySshConfig<'a> {
+        ProxySshConfig {
             sandbox_id: "sbx123",
             name,
             host_alias: None,
@@ -388,7 +387,7 @@ mod tests {
             global_args,
             identity_override,
             identity_file: "/home/u/.config/tensorlake/ssh/id_ed25519",
-            certificate_file: "/home/u/.config/tensorlake/ssh/id_ed25519-sbx123-cert.pub",
+            signed_key_file: "/home/u/.config/tensorlake/ssh/id_ed25519-sbx123-cert.pub",
             known_hosts_file: "/home/u/.config/tensorlake/ssh/known_hosts",
         }
     }
@@ -397,13 +396,9 @@ mod tests {
     #[test]
     fn certificate_config_refreshes_the_certificate_before_the_proxy() {
         let args = ["--context".to_string(), "dev".to_string()];
-        let config = format_certificate_ssh_config(&certificate_config(
-            Some("web"),
-            "/opt/my tools/tl",
-            &args,
-            None,
-        ))
-        .expect("config");
+        let config =
+            format_proxy_ssh_config(&proxy_config(Some("web"), "/opt/my tools/tl", &args, None))
+                .expect("config");
         assert_eq!(
             config,
             concat!(
@@ -426,7 +421,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn certificate_config_passes_a_chosen_identity_to_ssh_cert() {
-        let config = format_certificate_ssh_config(&certificate_config(
+        let config = format_proxy_ssh_config(&proxy_config(
             None,
             "/usr/local/bin/tl",
             &[],
@@ -445,12 +440,11 @@ mod tests {
     #[test]
     fn certificate_config_rejects_values_that_break_out_of_quotes() {
         for program in ["/tmp/a'b/tl", "/tmp/a\"b/tl", "/tmp/%h/tl", "/tmp/a\nb/tl"] {
-            let error =
-                format_certificate_ssh_config(&certificate_config(None, program, &[], None))
-                    .expect_err("must reject program path");
+            let error = format_proxy_ssh_config(&proxy_config(None, program, &[], None))
+                .expect_err("must reject program path");
             assert!(error.to_string().contains("tl program path"), "{error}");
         }
-        let error = format_certificate_ssh_config(&certificate_config(
+        let error = format_proxy_ssh_config(&proxy_config(
             Some("evil\n    ProxyCommand sh"),
             "/usr/bin/tl",
             &[],
@@ -459,12 +453,9 @@ mod tests {
         .expect_err("must reject name");
         assert!(error.to_string().contains("unsupported characters"));
         let args = ["--context".to_string(), "dev;rm".to_string()];
+        assert!(format_proxy_ssh_config(&proxy_config(None, "/usr/bin/tl", &args, None)).is_err());
         assert!(
-            format_certificate_ssh_config(&certificate_config(None, "/usr/bin/tl", &args, None))
-                .is_err()
-        );
-        assert!(
-            format_certificate_ssh_config(&certificate_config(
+            format_proxy_ssh_config(&proxy_config(
                 None,
                 "/usr/bin/tl",
                 &[],
