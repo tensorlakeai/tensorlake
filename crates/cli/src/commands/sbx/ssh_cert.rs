@@ -16,7 +16,8 @@ use tensorlake::sandboxes::tunnel::TcpTunnel;
 use crate::auth::context::CliContext;
 use crate::commands::sbx::tunnel::build_proxy_headers;
 use crate::commands::sbx::{
-    native_ssh, resolve_sandbox_proxy_target, sandbox_endpoint, with_sandbox_headers,
+    native_ssh, resolve_sandbox_proxy_target, resolve_sandbox_proxy_target_with_info,
+    sandbox_endpoint, with_sandbox_headers,
 };
 use crate::commands::ssh_key_file::{
     SshDirLock, default_identity, generate_ed25519, path_exists, public_key_path, read_public_key,
@@ -29,6 +30,8 @@ const SSH_PORT: u16 = 22;
 const DEFAULT_API_URL: &str = "https://api.tensorlake.ai";
 pub(crate) const OLDER_IMAGE_MESSAGE: &str =
     "this sandbox runs an older image; use ssh.tensorlake.ai or restart the sandbox";
+pub(crate) const NO_HOST_KEY_MESSAGE: &str = "this sandbox has no verified SSH host key yet; it \
+     runs on a host without its own identity or an older image";
 
 #[derive(Serialize)]
 struct CertificateRequest<'a> {
@@ -44,10 +47,16 @@ struct CertificateResponse {
 #[derive(Serialize)]
 struct EnableRequest {}
 
+/// The daemon's reply. Its host key is ignored: it passes through sandbox-proxy.
 #[derive(Deserialize)]
 struct EnableResponse {
     auth: Option<String>,
-    host_public_key: Option<String>,
+}
+
+/// The sandbox's SSH host key from the sandbox read API.
+#[derive(Deserialize)]
+struct SandboxHostKey {
+    ssh_host_public_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -91,15 +100,26 @@ pub async fn ensure_auth_without_prompts(ctx: &mut CliContext) -> Result<()> {
     Ok(())
 }
 
-/// `tl sbx ssh-cert`: write a fresh certificate for the key and the sandbox's host key.
+/// `tl sbx ssh-cert`: write a fresh certificate for the key, and the sandbox's host key from
+/// the sandbox read API.
 pub async fn certificate(
     ctx: &CliContext,
     sandbox_id: &str,
     identity: Option<&Path>,
 ) -> Result<()> {
-    let target = resolve_sandbox_proxy_target(ctx, sandbox_id).await?;
+    let (target, info) = resolve_sandbox_proxy_target_with_info(ctx, sandbox_id).await?;
     let sandbox_id = target.sandbox_id.as_str();
     native_ssh::validate_sandbox_id(sandbox_id)?;
+    // The host key comes from the control plane's sandbox record, never through
+    // sandbox-proxy. Without one, the connection stops here.
+    let host_key = serde_json::from_value::<SandboxHostKey>(info)
+        .map_err(CliError::Json)?
+        .ssh_host_public_key
+        .filter(|line| !line.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!(NO_HOST_KEY_MESSAGE))?;
+    let host_key = parse_public_key_line(&host_key).ok_or_else(|| {
+        anyhow::anyhow!("the API returned an invalid SSH host key for sandbox {sandbox_id}")
+    })?;
     let identity = identity
         .map(Path::to_path_buf)
         .unwrap_or_else(default_identity);
@@ -140,14 +160,6 @@ pub async fn certificate(
     if enable.auth.as_deref() != Some("certificate") {
         return Err(CliError::Other(anyhow::anyhow!(OLDER_IMAGE_MESSAGE)));
     }
-    let host_key = enable
-        .host_public_key
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("sandbox {sandbox_id} did not return its SSH host key"))
-        .and_then(|line| {
-            parse_public_key_line(line)
-                .ok_or_else(|| anyhow::anyhow!("sandbox {sandbox_id} returned an invalid host key"))
-        })?;
 
     let response = with_sandbox_headers(
         client

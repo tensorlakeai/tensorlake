@@ -25,6 +25,19 @@ fn introspection() -> (u16, Value) {
     )
 }
 
+const NO_HOST_KEY: &str = "this sandbox has no verified SSH host key yet";
+
+/// The sandbox read API response, with the host key the control plane verified.
+fn sandbox_record() -> (u16, Value) {
+    (
+        200,
+        json!({
+            "sandbox_id": "sbx-1", "status": "running",
+            "ssh_host_public_key": "ssh-ed25519 AAAAAPIHOSTKEY root@sandbox",
+        }),
+    )
+}
+
 /// `tl sbx ssh-cert --identity <identity> sbx-1`.
 fn ssh_cert_args(identity: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["ssh-cert".into(), "--identity".into()];
@@ -132,11 +145,13 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
         ssh_cert_args(&identity),
         vec![
             introspection(),
+            sandbox_record(),
             (
                 200,
                 json!({
                     "auth": "certificate",
-                    "host_public_key": "ssh-ed25519 AAAAHOSTKEY root@sandbox",
+                    // Passed through sandbox-proxy, so `tl` ignores it.
+                    "host_public_key": "ssh-ed25519 AAAAPROXYHOSTKEY root@sandbox",
                 }),
             ),
             (
@@ -154,8 +169,13 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
     assert!(output.status.success(), "{stderr}");
     assert!(output.stdout.is_empty());
 
-    assert_eq!(requests.len(), 3, "{stderr}");
-    let enable = &requests[1];
+    assert_eq!(requests.len(), 4, "{stderr}");
+    assert!(
+        requests[1].head.starts_with("GET /v1/namespaces/"),
+        "{}",
+        requests[1].head
+    );
+    let enable = &requests[2];
     assert!(
         enable.head.starts_with("POST /api/v1/ssh/enable "),
         "{}",
@@ -170,7 +190,7 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
         enable.head
     );
     assert_eq!(enable.body, "{}");
-    let issue = &requests[2];
+    let issue = &requests[3];
     assert!(
         issue.head.starts_with("POST /_tensorlake/ssh/certificate "),
         "{}",
@@ -196,7 +216,7 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
     );
     assert_eq!(
         std::fs::read_to_string(known_hosts(home.path())).unwrap(),
-        "sbx-2 ssh-ed25519 KEEPKEY\nsbx-1 ssh-ed25519 AAAAHOSTKEY\n"
+        "sbx-2 ssh-ed25519 KEEPKEY\nsbx-1 ssh-ed25519 AAAAAPIHOSTKEY\n"
     );
 }
 
@@ -214,14 +234,14 @@ async fn ssh_cert_names_the_older_image_for_a_daemon_without_certificates() {
         let (output, requests) = run_helper(
             home.path(),
             ssh_cert_args(&identity),
-            vec![introspection(), enable],
+            vec![introspection(), sandbox_record(), enable],
         )
         .await;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stderr}");
         assert!(stderr.contains(OLDER_IMAGE), "{stderr}");
         // No certificate is requested and no file is written.
-        assert_eq!(requests.len(), 2, "{stderr}");
+        assert_eq!(requests.len(), 3, "{stderr}");
         assert!(!home.path().join("key-sbx-1-cert.pub").exists());
         assert!(!known_hosts(home.path()).exists());
     }
@@ -242,6 +262,7 @@ async fn ssh_cert_uses_a_lone_public_key_and_creates_no_key() {
         ssh_cert_args(&identity),
         vec![
             introspection(),
+            sandbox_record(),
             (
                 200,
                 json!({"auth": "certificate", "host_public_key": "ssh-ed25519 AAAAHOSTKEY"}),
@@ -255,7 +276,7 @@ async fn ssh_cert_uses_a_lone_public_key_and_creates_no_key() {
     .await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert!(!identity.exists());
     assert!(home.path().join("work-sbx-1-cert.pub").exists());
 }
@@ -295,12 +316,16 @@ async fn ssh_cert_and_ssh_config_refuse_a_public_key_identity() {
     let home = tempfile::tempdir().unwrap();
     let identity = write_identity(home.path());
     let public = home.path().join("key.pub");
-    let (output, requests) =
-        run_helper(home.path(), ssh_cert_args(&public), vec![introspection()]).await;
+    let (output, requests) = run_helper(
+        home.path(),
+        ssh_cert_args(&public),
+        vec![introspection(), sandbox_record()],
+    )
+    .await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("pass the private key path"), "{stderr}");
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
     assert!(identity.exists());
 
     let mut args: Vec<OsString> = vec!["ssh-config".into(), "sbx-1".into(), "--identity".into()];
@@ -310,4 +335,28 @@ async fn ssh_cert_and_ssh_config_refuse_a_public_key_identity() {
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("pass the private key path"), "{stderr}");
     assert_eq!(requests.len(), 1);
+}
+
+#[tokio::test]
+async fn ssh_cert_refuses_a_sandbox_without_a_verified_host_key() {
+    for record in [
+        json!({"sandbox_id": "sbx-1", "status": "running"}),
+        json!({"sandbox_id": "sbx-1", "status": "running", "ssh_host_public_key": ""}),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let identity = write_identity(home.path());
+        let (output, requests) = run_helper(
+            home.path(),
+            ssh_cert_args(&identity),
+            vec![introspection(), (200, record)],
+        )
+        .await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains(NO_HOST_KEY), "{stderr}");
+        // Nothing reaches sandbox-proxy and no file is written.
+        assert_eq!(requests.len(), 2, "{stderr}");
+        assert!(!home.path().join("key-sbx-1-cert.pub").exists());
+        assert!(!known_hosts(home.path()).exists());
+    }
 }
