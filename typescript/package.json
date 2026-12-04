@@ -70,11 +70,11 @@
     "eslint": "^9.0.0",
     "tsup": "^8.0.0",
     "typescript": "^5.8.0",
-    "typescript-eslint": "^8.65.0",
+    "typescript-eslint": "^8.74.0",
     "vitest": "^4.1.12"
   },
   "dependencies": {
-    "ws": "^8.20.0"
+    "ws": "^8.23.0"
   },
   "optionalDependencies": {
     "@tensorlakeai/native-darwin-arm64": "0.6.0",
