@@ -35,8 +35,9 @@ Host tl-web
 Match host tl-web exec "'/usr/local/bin/tl' sbx ssh-cert <id>"
 ```
 
-`tl` writes absolute paths and the `tl` found on PATH (or its own path when
-none is), plus `--api-url`, `--context`, `--organization`, `--project` and
+`tl` writes absolute paths and its own program path, written as the PATH entry
+when the `tl` on PATH is the same file (so a package upgrade keeps it working),
+plus `--api-url`, `--context`, `--organization`, `--project` and
 `--namespace` when the command ran with them. The block starts with an empty
 line, so `>>` works on a config file without a final newline.
 

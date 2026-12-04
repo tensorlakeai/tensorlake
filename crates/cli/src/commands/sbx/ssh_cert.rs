@@ -292,9 +292,10 @@ pub fn scope_args(
     args
 }
 
-/// The `tl` program the config runs: the `tl` on PATH when there is one, since a package
-/// manager's versioned install path (Homebrew Cellar, nix store) disappears on upgrade.
-/// The warning says when PATH's `tl` is a different binary from the running one.
+/// The `tl` program the config runs. When the `tl` on PATH is this same binary (same
+/// canonical file), the config uses the PATH entry: a package manager's versioned install
+/// path (Homebrew Cellar, nix store) disappears on upgrade, while the PATH link stays.
+/// Otherwise it uses this binary, and the warning names the other `tl` on PATH.
 fn choose_program(exe: &Path, on_path: Option<&Path>) -> (PathBuf, Option<String>) {
     let Some(on_path) = on_path else {
         return (exe.to_path_buf(), None);
@@ -303,23 +304,31 @@ fn choose_program(exe: &Path, on_path: Option<&Path>) -> (PathBuf, Option<String
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     };
-    let warning = (!same).then(|| {
-        format!(
-            "warning: the config runs `tl` from PATH ({}), a different binary from this one ({})",
-            on_path.display(),
-            exe.display()
-        )
-    });
-    (on_path.to_path_buf(), warning)
+    if same {
+        return (on_path.to_path_buf(), None);
+    }
+    let warning = format!(
+        "warning: `tl` on PATH ({}) is a different binary; the config runs this one ({})",
+        on_path.display(),
+        exe.display()
+    );
+    (exe.to_path_buf(), Some(warning))
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
+    find_in_path_var(&std::env::var_os("PATH")?, name)
+}
+
+/// The first `name` in the absolute directories of `path_var`. Relative entries such as
+/// `.` depend on the directory ssh runs in, so they are skipped.
+fn find_in_path_var(path_var: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
     let file = if cfg!(windows) {
         format!("{name}.exe")
     } else {
         name.to_string()
     };
-    std::env::split_paths(&std::env::var_os("PATH")?)
+    std::env::split_paths(path_var)
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(&file))
         .find(|candidate| candidate.is_file())
 }
@@ -422,15 +431,37 @@ mod tests {
             choose_program(&cellar, Some(&linked)),
             (linked.clone(), None)
         );
-        // Another binary on PATH also wins, with a warning.
+        // Another binary on PATH loses to the running one, with a warning.
         let other = dir.path().join("other/tl");
         fs::create_dir_all(other.parent().unwrap()).unwrap();
         fs::write(&other, "other").unwrap();
         let (program, warning) = choose_program(&cellar, Some(&other));
-        assert_eq!(program, other);
+        assert_eq!(program, cellar);
         assert!(warning.unwrap().contains("different binary"));
         // Without `tl` on PATH, the running binary.
         assert_eq!(choose_program(&cellar, None), (cellar.clone(), None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_lookup_skips_relative_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("tl"), "binary").unwrap();
+        // A relative entry that reaches a `tl` from the current directory is skipped.
+        let relative_dir = dir.path().join("relative");
+        fs::create_dir_all(&relative_dir).unwrap();
+        fs::write(relative_dir.join("tl"), "relative").unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+        let relative = up.join(relative_dir.strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.join("tl").is_file());
+        let path_var =
+            std::env::join_paths([relative.clone(), PathBuf::from("."), bin.clone()]).unwrap();
+        assert_eq!(find_in_path_var(&path_var, "tl"), Some(bin.join("tl")));
+        let relative_only = std::env::join_paths([relative]).unwrap();
+        assert_eq!(find_in_path_var(&relative_only, "tl"), None);
     }
 
     #[test]
