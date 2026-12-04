@@ -185,8 +185,8 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn validate_oidc_http_url(raw: &str, label: &str) -> Result<url::Url, SdkError> {
-    let parsed = url::Url::parse(raw)
-        .map_err(|e| SdkError::ClientError(format!("Invalid {label}: {e}")))?;
+    let parsed =
+        url::Url::parse(raw).map_err(|e| SdkError::ClientError(format!("Invalid {label}: {e}")))?;
     match parsed.scheme() {
         "https" => Ok(parsed),
         "http" if parsed.host_str().is_some_and(is_loopback_host) => Ok(parsed),
@@ -525,10 +525,7 @@ pub(crate) fn resolve_oidc_exchange_api_url(
     {
         return url.trim_end_matches('/').to_string();
     }
-    if let Some(url) = explicit_api_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(url) = explicit_api_url.map(str::trim).filter(|s| !s.is_empty()) {
         return url.trim_end_matches('/').to_string();
     }
     if let Some(url) = non_empty_env("TENSORLAKE_API_URL") {
@@ -719,7 +716,11 @@ mod tests {
 
         // Reject oversized token files (> 64 KB)
         let big_path = dir.path().join("big-token");
-        std::fs::write(&big_path, vec![b'a'; (MAX_OIDC_TOKEN_FILE_BYTES + 1) as usize]).unwrap();
+        std::fs::write(
+            &big_path,
+            vec![b'a'; (MAX_OIDC_TOKEN_FILE_BYTES + 1) as usize],
+        )
+        .unwrap();
         let big_err = resolve_external_oidc_jwt(&OidcAuthConfig {
             oidc_token_file: Some(big_path),
             project_id: Some("project_abc".to_string()),

@@ -126,7 +126,11 @@ pub async fn run(ctx: &mut CliContext, output_json: bool) -> Result<()> {
                 "token".to_string(),
                 serde_json::Value::String("tl_wt_***".to_string()),
             );
-            if let Some(policy_id) = ctx.oidc_policy_id.as_deref().or(ctx.api_key_id().as_deref()) {
+            if let Some(policy_id) = ctx
+                .oidc_policy_id
+                .as_deref()
+                .or(ctx.api_key_id().as_deref())
+            {
                 obj.insert(
                     "policyId".to_string(),
                     serde_json::Value::String(policy_id.to_string()),
@@ -293,7 +297,11 @@ pub async fn run(ctx: &mut CliContext, output_json: bool) -> Result<()> {
             println!();
             println!("  OIDC Workload Token");
             println!("    Token        : tl_wt_*** (redacted)");
-            if let Some(policy_id) = ctx.oidc_policy_id.as_deref().or(ctx.api_key_id().as_deref()) {
+            if let Some(policy_id) = ctx
+                .oidc_policy_id
+                .as_deref()
+                .or(ctx.api_key_id().as_deref())
+            {
                 println!("    Policy ID    : {}", policy_id);
             }
             if let Some(scope) = &ctx.oidc_scope {

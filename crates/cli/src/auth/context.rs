@@ -288,14 +288,9 @@ impl CliContext {
             )));
         }
         let orgs: ItemsPage = orgs_resp.json().await.map_err(CliError::Http)?;
-        let org_id = orgs
-            .items
-            .into_iter()
-            .next()
-            .map(|o| o.id)
-            .ok_or_else(|| {
-                CliError::auth("OIDC workload token does not have access to any organization.")
-            })?;
+        let org_id = orgs.items.into_iter().next().map(|o| o.id).ok_or_else(|| {
+            CliError::auth("OIDC workload token does not have access to any organization.")
+        })?;
 
         let proj_resp = client
             .get(format!(

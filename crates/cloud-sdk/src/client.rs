@@ -298,10 +298,7 @@ impl ClientBuilder {
                     self.oidc_api_url.as_deref(),
                     &self.base_url,
                 );
-                let mw = Arc::new(crate::oidc::OidcAuthMiddleware::new(
-                    exchange_api_url,
-                    cfg,
-                ));
+                let mw = Arc::new(crate::oidc::OidcAuthMiddleware::new(exchange_api_url, cfg));
                 middlewares.push(mw.clone());
                 mw
             })
