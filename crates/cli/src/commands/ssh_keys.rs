@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::auth::context::CliContext;
 use crate::commands::ssh_key_file::{
-    SshDirLock, default_identity, generate_ed25519, path_exists, read_public_key,
+    SshDirLock, default_identity, generate_ed25519, path_exists, read_public_key as read_key_file,
 };
 use crate::error::{CliError, Result, remote_message};
 use crate::output::table::new_table;
@@ -121,7 +121,7 @@ pub async fn setup(
     force: bool,
 ) -> Result<()> {
     let key = match identity {
-        Some(path) => read_public_key(path)?,
+        Some(path) => read_key_file(path)?,
         None => {
             let path = default_identity();
             let _lock = SshDirLock::acquire()?;
@@ -131,7 +131,7 @@ pub async fn setup(
             } else {
                 println!("using the existing key {}", path.display());
             }
-            read_public_key(&path)?
+            read_key_file(&path)?
         }
     };
     let fingerprint = key.fingerprint();

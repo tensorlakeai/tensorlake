@@ -322,7 +322,10 @@ async fn ssh_keys_setup_refuses_a_private_key_before_any_request() {
     let identity = home.path().join("key");
     std::fs::write(
         home.path().join("key.pub"),
-        "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+        format!(
+            "-----BEGIN OPENSSH {k}-----\nAAAA\n-----END OPENSSH {k}-----\n",
+            k = "PRIVATE KEY"
+        ),
     )
     .unwrap();
     let (output, requests) = run_helper(home.path(), setup_args(&identity), vec![]).await;

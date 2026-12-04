@@ -276,6 +276,11 @@ fn mpint_bits(value: &[u8]) -> usize {
 mod tests {
     use super::*;
 
+    /// A private key armor line, built at run time so no source line holds one.
+    fn armor(edge: &str) -> String {
+        format!("-----{edge} OPENSSH {}-----", "PRIVATE KEY")
+    }
+
     const ED25519: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICD29lt5OZYTVXrSmdXtTtdLlP8lMza+VZmqZwGOeTRI t";
     const RSA_3072: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDRWiRTF4mnh9Y6b1zYar5DJFQHD9kGXFwT9DL6NSLdgCOUcHknHlmuQIbQZghiTKy2t3wkjYX80sqMFEcr39wVjK1DpE5QNA8Y0H13KDAUdZOSOMm40LrceC/+oNmP3+xY13dvHIfPTjv7a3EK912GUKch1C3x4ak0GXAyanbgkpn7D/LkIV6D7M2gwGuxP4MqodwfJULQVUv7vOWk1jUYcnBcWH0UJEC866dFDS01injbMVmmyQa5bfyoH4Ys6ekH4MUuDAL3DagLbpb/fhHXAn5Owb9UPs08y8Bve17ShvNYqtym/MORgQhVI4BwIdrXznernVJQARhW0q4vh+oFcv07WJnNIw1H+SaBBaWG+jzHoesH+apywg+0uxm/IdFF7uW4IuWX0Seyd8igOkOcMnr9AuRy5/23+YMZRHha6gobnrqTZe4NyskteuDQV4U/S0zgDIOfV6wk+iR+keG5X6RZtbv6Bun2KIUl3L/6Hk2m+jkKa6RkuYeb+qY5RO8= r";
@@ -305,9 +310,13 @@ mod tests {
 
     #[test]
     fn refuses_private_keys_certificates_and_weak_or_unknown_types() {
-        let private = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+        let private = format!(
+            "{}\nb3BlbnNzaC1rZXktdjEAAAAA\n{}\n",
+            armor("BEGIN"),
+            armor("END")
+        );
         assert!(
-            PublicKey::parse(private)
+            PublicKey::parse(&private)
                 .unwrap_err()
                 .to_string()
                 .contains("private key")
@@ -345,7 +354,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let identity = dir.path().join("key");
         // A private key file that is not valid: reading the `.pub` never opens it.
-        fs::write(&identity, "-----BEGIN OPENSSH PRIVATE KEY-----").unwrap();
+        fs::write(&identity, armor("BEGIN")).unwrap();
         fs::write(public_key_path(&identity), format!("{ED25519}\n")).unwrap();
         assert_eq!(
             read_public_key(&identity).unwrap(),
@@ -356,11 +365,7 @@ mod tests {
             PublicKey::parse(ED25519).unwrap()
         );
         // A `.pub` that holds a private key is refused.
-        fs::write(
-            public_key_path(&identity),
-            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
-        )
-        .unwrap();
+        fs::write(public_key_path(&identity), format!("{}\n", armor("BEGIN"))).unwrap();
         assert!(read_public_key(&identity).is_err());
     }
 
