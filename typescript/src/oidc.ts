@@ -1,9 +1,11 @@
-import { readFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import * as defaults from "./defaults.js";
 
 export const DEFAULT_OIDC_AUDIENCE = "https://api.tensorlake.ai";
 const REFRESH_MARGIN_MS = 60_000;
 const DEFAULT_TIMEOUT_MS = 15_000;
+const MAX_TOKEN_FILE_BYTES = 64 * 1024;
+const MAX_ERROR_BODY_CHARS = 512;
 
 export class OidcAuthError extends Error {
   readonly statusCode?: number;
@@ -62,25 +64,69 @@ function nonEmptyEnv(name: string): string | undefined {
 export function isLocalhostUrl(rawUrl: string): boolean {
   try {
     const { hostname } = new URL(rawUrl);
-    return (
-      hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1"
-    );
+    const bare =
+      hostname.startsWith("[") && hostname.endsWith("]")
+        ? hostname.slice(1, -1)
+        : hostname;
+    return bare === "localhost" || bare === "127.0.0.1" || bare === "::1";
   } catch {
     return false;
   }
 }
 
-async function readTokenFile(filePath: string): Promise<string> {
-  let raw: string;
+function validateOidcHttpUrl(rawUrl: string, label: string): URL {
+  let parsed: URL;
   try {
-    raw = await readFile(filePath, "utf8");
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new OidcAuthError(`Invalid ${label}`);
+  }
+  if (parsed.protocol === "https:") {
+    return parsed;
+  }
+  if (parsed.protocol === "http:" && isLocalhostUrl(rawUrl)) {
+    return parsed;
+  }
+  if (parsed.protocol === "http:") {
+    throw new OidcAuthError(
+      `${label} must use https:// (http:// is only permitted for localhost)`,
+    );
+  }
+  throw new OidcAuthError(`${label} must use https://`);
+}
+
+function truncateErrorBody(body: string): string {
+  const trimmed = body.trim();
+  if (trimmed.length <= MAX_ERROR_BODY_CHARS) {
+    return trimmed;
+  }
+  return `${trimmed.slice(0, MAX_ERROR_BODY_CHARS)}…`;
+}
+
+async function readTokenFile(filePath: string): Promise<string> {
+  let buf: Buffer;
+  let bytesRead: number;
+  try {
+    const fh = await open(filePath, "r");
+    try {
+      buf = Buffer.alloc(MAX_TOKEN_FILE_BYTES + 1);
+      const res = await fh.read(buf, 0, MAX_TOKEN_FILE_BYTES + 1, 0);
+      bytesRead = res.bytesRead;
+    } finally {
+      await fh.close();
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new OidcAuthError(
       `Failed to read OIDC token file ${filePath}: ${message}`,
     );
   }
-  const trimmed = raw.trim();
+  if (bytesRead > MAX_TOKEN_FILE_BYTES) {
+    throw new OidcAuthError(
+      `OIDC token file ${filePath} exceeds maximum allowed size of ${MAX_TOKEN_FILE_BYTES} bytes`,
+    );
+  }
+  const trimmed = buf.subarray(0, bytesRead).toString("utf8").trim();
   if (!trimmed) {
     throw new OidcAuthError(`OIDC token file ${filePath} is empty`);
   }
@@ -93,16 +139,12 @@ async function fetchGithubActionsOidcToken(
   audience: string,
   timeoutMs: number,
 ): Promise<string> {
-  let url: URL;
-  try {
-    url = new URL(requestUrl);
-  } catch {
-    throw new OidcAuthError("Invalid ACTIONS_ID_TOKEN_REQUEST_URL");
-  }
+  const url = validateOidcHttpUrl(requestUrl, "ACTIONS_ID_TOKEN_REQUEST_URL");
   url.searchParams.set("audience", audience);
 
   const response = await fetch(url.toString(), {
     method: "GET",
+    redirect: "manual",
     headers: {
       Authorization: `Bearer ${requestToken}`,
       Accept: "application/json; api-version=2.0",
@@ -110,10 +152,20 @@ async function fetchGithubActionsOidcToken(
     signal: AbortSignal.timeout(timeoutMs),
   });
 
+  if (
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  ) {
+    throw new OidcAuthError(
+      `GitHub Actions OIDC endpoint returned an unexpected redirect (HTTP ${response.status})`,
+      response.status,
+    );
+  }
+
   const body = await response.text();
   if (!response.ok) {
     throw new OidcAuthError(
-      `Failed to request GitHub Actions OIDC token (HTTP ${response.status}): ${body}`,
+      `Failed to request GitHub Actions OIDC token (HTTP ${response.status}): ${truncateErrorBody(body)}`,
       response.status,
     );
   }
@@ -212,12 +264,14 @@ export async function exchangeOidcToken(
 
   const apiUrl = (options?.apiUrl ?? defaults.API_URL).replace(/\/+$/, "");
   const endpoint = `${apiUrl}/platform/v1/auth/oidc/token`;
+  validateOidcHttpUrl(endpoint, "OIDC exchange API URL");
   const payload: Record<string, string> = { token: externalToken };
   if (projectId) payload.projectId = projectId;
   if (policyId) payload.policyId = policyId;
 
   const response = await fetch(endpoint, {
     method: "POST",
+    redirect: "manual",
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json",
@@ -226,9 +280,19 @@ export async function exchangeOidcToken(
     signal: AbortSignal.timeout(options?.timeoutMs ?? DEFAULT_TIMEOUT_MS),
   });
 
+  if (
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  ) {
+    throw new OidcAuthError(
+      `Tensorlake OIDC exchange endpoint returned an unexpected redirect (HTTP ${response.status})`,
+      response.status,
+    );
+  }
+
   const rawBody = await response.text();
   if (!response.ok) {
-    let message = rawBody;
+    let message = truncateErrorBody(rawBody);
     try {
       const parsed = JSON.parse(rawBody) as {
         message?: unknown;
@@ -240,7 +304,7 @@ export async function exchangeOidcToken(
         message = parsed.error;
       }
     } catch {
-      // keep raw text fallback
+      // keep truncated raw text fallback
     }
     throw new OidcAuthError(
       `OIDC token exchange failed (HTTP ${response.status}): ${message}`,

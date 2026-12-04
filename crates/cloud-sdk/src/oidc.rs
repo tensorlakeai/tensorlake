@@ -15,6 +15,7 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Request, Response, StatusCode};
 use reqwest_middleware::{Middleware, Next};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
 use crate::error::SdkError;
@@ -35,6 +36,8 @@ pub const ENV_ACTIONS_ID_TOKEN_TOKEN: &str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN";
 /// Refresh cached workload tokens this many seconds before expiry.
 const REFRESH_MARGIN_SECS: u64 = 60;
 const EXCHANGE_TIMEOUT_SECS: u64 = 15;
+const MAX_OIDC_TOKEN_FILE_BYTES: u64 = 64 * 1024;
+const MAX_ERROR_BODY_CHARS: usize = 512;
 
 /// Request body for `POST /platform/v1/auth/oidc/token`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +176,78 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
+}
+
+fn validate_oidc_http_url(raw: &str, label: &str) -> Result<url::Url, SdkError> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|e| SdkError::ClientError(format!("Invalid {label}: {e}")))?;
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if parsed.host_str().is_some_and(is_loopback_host) => Ok(parsed),
+        "http" => Err(SdkError::ClientError(format!(
+            "{label} must use https:// (http:// is only permitted for localhost)"
+        ))),
+        other => Err(SdkError::ClientError(format!(
+            "{label} has unsupported scheme {other:?}; expected https://"
+        ))),
+    }
+}
+
+fn truncate_error_body(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.chars().count() <= MAX_ERROR_BODY_CHARS {
+        return trimmed.to_string();
+    }
+    let truncated: String = trimmed.chars().take(MAX_ERROR_BODY_CHARS).collect();
+    format!("{truncated}…")
+}
+
+async fn read_oidc_token_file(path: &std::path::Path) -> Result<String, SdkError> {
+    let file = tokio::fs::File::open(path).await.map_err(|e| {
+        SdkError::ClientError(format!(
+            "Failed to read OIDC token file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let mut buf = Vec::new();
+    file.take(MAX_OIDC_TOKEN_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| {
+            SdkError::ClientError(format!(
+                "Failed to read OIDC token file {}: {e}",
+                path.display()
+            ))
+        })?;
+    if buf.len() as u64 > MAX_OIDC_TOKEN_FILE_BYTES {
+        return Err(SdkError::ClientError(format!(
+            "OIDC token file {} exceeds maximum allowed size of {} bytes",
+            path.display(),
+            MAX_OIDC_TOKEN_FILE_BYTES
+        )));
+    }
+    let raw = String::from_utf8(buf).map_err(|e| {
+        SdkError::ClientError(format!(
+            "OIDC token file {} is not valid UTF-8: {e}",
+            path.display()
+        ))
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SdkError::ClientError(format!(
+            "OIDC token file {} is empty",
+            path.display()
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Resolve an external OIDC JWT from explicit config or ambient runtime sources.
 ///
 /// Lookup order:
@@ -193,20 +268,7 @@ pub async fn resolve_external_oidc_jwt(config: &OidcAuthConfig) -> Result<String
     }
 
     if let Some(path) = &config.oidc_token_file {
-        let raw = tokio::fs::read_to_string(path).await.map_err(|e| {
-            SdkError::ClientError(format!(
-                "Failed to read OIDC token file {}: {e}",
-                path.display()
-            ))
-        })?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(SdkError::ClientError(format!(
-                "OIDC token file {} is empty",
-                path.display()
-            )));
-        }
-        return Ok(trimmed.to_string());
+        return read_oidc_token_file(path).await;
     }
 
     if let Some(token) = non_empty_env(ENV_OIDC_TOKEN) {
@@ -214,16 +276,7 @@ pub async fn resolve_external_oidc_jwt(config: &OidcAuthConfig) -> Result<String
     }
 
     if let Some(path) = non_empty_env(ENV_OIDC_TOKEN_FILE) {
-        let raw = tokio::fs::read_to_string(&path).await.map_err(|e| {
-            SdkError::ClientError(format!("Failed to read OIDC token file {path}: {e}"))
-        })?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(SdkError::ClientError(format!(
-                "OIDC token file {path} is empty"
-            )));
-        }
-        return Ok(trimmed.to_string());
+        return read_oidc_token_file(std::path::Path::new(&path)).await;
     }
 
     if let Some(token) = non_empty_env(ENV_VERCEL_OIDC_TOKEN) {
@@ -252,12 +305,11 @@ async fn fetch_github_actions_oidc_jwt(
     request_token: &str,
     audience: &str,
 ) -> Result<String, SdkError> {
-    let mut parsed = url::Url::parse(request_url).map_err(|e| {
-        SdkError::ClientError(format!("Invalid ACTIONS_ID_TOKEN_REQUEST_URL: {e}"))
-    })?;
+    let mut parsed = validate_oidc_http_url(request_url, "ACTIONS_ID_TOKEN_REQUEST_URL")?;
     parsed.query_pairs_mut().append_pair("audience", audience);
 
     let client = http_transport::https_builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(EXCHANGE_TIMEOUT_SECS))
         .build()?;
     let resp = client
@@ -268,10 +320,16 @@ async fn fetch_github_actions_oidc_jwt(
         .await?;
 
     let status = resp.status();
+    if status.is_redirection() {
+        return Err(SdkError::Authentication(format!(
+            "GitHub Actions OIDC endpoint returned an unexpected redirect (HTTP {status})"
+        )));
+    }
     let body = resp.text().await?;
     if !status.is_success() {
         return Err(SdkError::Authentication(format!(
-            "Failed to request GitHub Actions OIDC token (HTTP {status}): {body}"
+            "Failed to request GitHub Actions OIDC token (HTTP {status}): {}",
+            truncate_error_body(&body)
         )));
     }
     let decoded: GithubActionsOidcResponse = serde_json::from_str(&body)?;
@@ -299,13 +357,20 @@ pub async fn exchange_oidc_token(
         "{}/platform/v1/auth/oidc/token",
         api_url.trim_end_matches('/')
     );
+    let validated_endpoint = validate_oidc_http_url(&endpoint, "OIDC exchange API URL")?;
     let client = http_transport::https_builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(EXCHANGE_TIMEOUT_SECS))
         .user_agent(concat!("tensorlake-rust-sdk/", env!("CARGO_PKG_VERSION")))
         .build()?;
 
-    let resp = client.post(&endpoint).json(request).send().await?;
+    let resp = client.post(validated_endpoint).json(request).send().await?;
     let status = resp.status();
+    if status.is_redirection() {
+        return Err(SdkError::Authentication(format!(
+            "Tensorlake OIDC exchange endpoint returned an unexpected redirect (HTTP {status})"
+        )));
+    }
     let body = resp.text().await?;
 
     if status.is_success() {
@@ -317,7 +382,7 @@ pub async fn exchange_oidc_token(
         .ok()
         .and_then(|e| e.message.or(e.error))
         .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| body.clone());
+        .unwrap_or_else(|| truncate_error_body(&body));
 
     match status {
         StatusCode::UNAUTHORIZED => Err(SdkError::Authentication(message)),
@@ -651,6 +716,56 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(jwt, "jwt.from.file");
+
+        // Reject oversized token files (> 64 KB)
+        let big_path = dir.path().join("big-token");
+        std::fs::write(&big_path, vec![b'a'; (MAX_OIDC_TOKEN_FILE_BYTES + 1) as usize]).unwrap();
+        let big_err = resolve_external_oidc_jwt(&OidcAuthConfig {
+            oidc_token_file: Some(big_path),
+            project_id: Some("project_abc".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(big_err, SdkError::ClientError(_)));
+    }
+
+    #[tokio::test]
+    async fn rejects_remote_http_and_redirects_on_oidc_exchange() {
+        let http_err = exchange_oidc_token(
+            "http://api.example.com",
+            &OidcTokenExchangeRequest {
+                token: "valid-jwt".to_string(),
+                project_id: Some("project_abc".to_string()),
+                policy_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(http_err, SdkError::ClientError(_)));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://evil.example/steal\r\nContent-Length: 0\r\n\r\n";
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, resp.as_bytes()).await;
+        });
+
+        let redirect_err = exchange_oidc_token(
+            &format!("http://127.0.0.1:{}", addr.port()),
+            &OidcTokenExchangeRequest {
+                token: "valid-jwt".to_string(),
+                project_id: Some("project_abc".to_string()),
+                policy_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(redirect_err, SdkError::Authentication(_)));
+        server.abort();
     }
 
     #[test]

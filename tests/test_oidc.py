@@ -52,6 +52,11 @@ class _MockOidcServer:
                 self.end_headers()
 
             def do_POST(self) -> None:
+                if self.path == "/redirect/platform/v1/auth/oidc/token":
+                    self.send_response(307)
+                    self.send_header("Location", "https://evil.example/steal")
+                    self.end_headers()
+                    return
                 if self.path == "/platform/v1/auth/oidc/token":
                     outer.exchange_calls += 1
                     length = int(self.headers.get("Content-Length", "0"))
@@ -187,6 +192,33 @@ class TestPythonOidc(unittest.TestCase):
             api_url=self.server.base_url,
         )
         self.assertEqual(resolved_oidc, "tl_wt_py_1")
+
+    def test_client_hardening_rejects_remote_http_redirects_and_oversized_files(
+        self,
+    ) -> None:
+        with self.assertRaises(OidcAuthError):
+            exchange_oidc_token(
+                "valid-jwt",
+                project_id="project_abc",
+                api_url="http://api.example.com",
+            )
+
+        with self.assertRaises(OidcAuthError) as redirect_ctx:
+            exchange_oidc_token(
+                "valid-jwt",
+                project_id="project_abc",
+                api_url=f"{self.server.base_url}/redirect",
+            )
+        self.assertEqual(redirect_ctx.exception.status_code, 307)
+
+        with tempfile.NamedTemporaryFile("wb", delete=False) as tmp:
+            tmp.write(b"a" * (64 * 1024 + 1))
+            big_path = tmp.name
+        try:
+            with self.assertRaises(OidcAuthError):
+                get_ambient_oidc_token(token_file=big_path)
+        finally:
+            os.unlink(big_path)
 
 
 if __name__ == "__main__":

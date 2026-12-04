@@ -27,6 +27,8 @@ DEFAULT_API_URL: str = "https://api.tensorlake.ai"
 DEFAULT_OIDC_AUDIENCE: str = "https://api.tensorlake.ai"
 _REFRESH_MARGIN_SECS: float = 60.0
 _DEFAULT_TIMEOUT_SECS: float = 15.0
+_MAX_TOKEN_FILE_BYTES: int = 64 * 1024
+_MAX_ERROR_BODY_CHARS: int = 512
 
 ENV_API_KEY = "TENSORLAKE_API_KEY"
 ENV_OIDC_TOKEN = "TENSORLAKE_OIDC_TOKEN"
@@ -69,16 +71,58 @@ def _non_empty_env(name: str) -> str | None:
     return stripped or None
 
 
+class _NoRedirectHandler(urllib_request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise OidcAuthError(
+            f"Refused unexpected HTTP redirect (HTTP {code}) during OIDC authentication",
+            status_code=code,
+        )
+
+
+_NO_REDIRECT_OPENER = urllib_request.build_opener(_NoRedirectHandler())
+
+
 def _is_localhost_url(url: str) -> bool:
     host = urllib_parse.urlparse(url).hostname
     return host in ("localhost", "127.0.0.1", "::1")
 
 
+def _validate_oidc_http_url(url: str, label: str) -> urllib_parse.SplitResult:
+    parsed = urllib_parse.urlsplit(url)
+    if parsed.scheme == "https" and parsed.netloc:
+        return parsed
+    if parsed.scheme == "http" and _is_localhost_url(url):
+        return parsed
+    if parsed.scheme == "http":
+        raise OidcAuthError(
+            f"{label} must use https:// (http:// is only permitted for localhost)"
+        )
+    raise OidcAuthError(f"{label} must be a valid https:// URL")
+
+
+def _truncate_error_body(body: str) -> str:
+    stripped = body.strip()
+    if len(stripped) <= _MAX_ERROR_BODY_CHARS:
+        return stripped
+    return f"{stripped[:_MAX_ERROR_BODY_CHARS]}…"
+
+
 def _read_token_file(path: str | os.PathLike[str]) -> str:
     try:
-        content = Path(path).read_text(encoding="utf-8").strip()
+        with Path(path).open("rb") as fh:
+            raw = fh.read(_MAX_TOKEN_FILE_BYTES + 1)
     except OSError as exc:
         raise OidcAuthError(f"Failed to read OIDC token file {path}: {exc}") from exc
+    if len(raw) > _MAX_TOKEN_FILE_BYTES:
+        raise OidcAuthError(
+            f"OIDC token file {path} exceeds maximum allowed size of {_MAX_TOKEN_FILE_BYTES} bytes"
+        )
+    try:
+        content = raw.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise OidcAuthError(
+            f"OIDC token file {path} is not valid UTF-8: {exc}"
+        ) from exc
     if not content:
         raise OidcAuthError(f"OIDC token file {path} is empty")
     return content
@@ -90,7 +134,7 @@ def _fetch_github_actions_oidc_token(
     audience: str,
     timeout: float,
 ) -> str:
-    parsed = urllib_parse.urlsplit(request_url)
+    parsed = _validate_oidc_http_url(request_url, "ACTIONS_ID_TOKEN_REQUEST_URL")
     query_pairs = urllib_parse.parse_qsl(parsed.query, keep_blank_values=True)
     query_pairs.append(("audience", audience))
     full_url = urllib_parse.urlunsplit(
@@ -112,10 +156,12 @@ def _fetch_github_actions_oidc_token(
         },
     )
     try:
-        with urllib_request.urlopen(req, timeout=timeout) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8")
+    except OidcAuthError:
+        raise
     except urllib_error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
+        err_body = _truncate_error_body(exc.read().decode("utf-8", errors="replace"))
         raise OidcAuthError(
             f"Failed to request GitHub Actions OIDC token (HTTP {exc.code}): {err_body}",
             status_code=exc.code,
@@ -225,6 +271,7 @@ def exchange_oidc_token(
         "/"
     )
     endpoint = f"{base_url}/platform/v1/auth/oidc/token"
+    _validate_oidc_http_url(endpoint, "OIDC exchange API URL")
     payload: dict[str, str] = {"token": external_jwt}
     if resolved_project_id:
         payload["projectId"] = resolved_project_id
@@ -242,15 +289,21 @@ def exchange_oidc_token(
         },
     )
     try:
-        with urllib_request.urlopen(req, timeout=timeout) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
             raw_body = resp.read().decode("utf-8")
+    except OidcAuthError:
+        raise
     except urllib_error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
-        message = err_body
+        message = _truncate_error_body(err_body)
         try:
             err_json = json.loads(err_body)
             if isinstance(err_json, dict):
-                message = err_json.get("message") or err_json.get("error") or err_body
+                message = (
+                    err_json.get("message")
+                    or err_json.get("error")
+                    or _truncate_error_body(err_body)
+                )
         except ValueError:
             pass
         raise OidcAuthError(

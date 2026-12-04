@@ -36,6 +36,13 @@ describe("TypeScript SDK OIDC workload authentication", () => {
         return;
       }
 
+      if (req.method === "POST" && url === "/redirect/platform/v1/auth/oidc/token") {
+        res
+          .writeHead(307, { location: "https://evil.example/steal" })
+          .end();
+        return;
+      }
+
       if (req.method === "POST" && url === "/platform/v1/auth/oidc/token") {
         exchangeCalls += 1;
         const chunks: Buffer[] = [];
@@ -171,5 +178,31 @@ describe("TypeScript SDK OIDC workload authentication", () => {
       apiUrl: baseUrl,
     });
     expect(oidcKey).toBe("tl_wt_ts_1");
+  });
+
+  it("rejects remote http URLs, HTTP redirects, and oversized token files", async () => {
+    await expect(
+      exchangeOidcToken({
+        token: "valid.oidc.jwt",
+        projectId: "project_abc",
+        apiUrl: "http://api.example.com",
+      }),
+    ).rejects.toThrow(/https:\/\//);
+
+    await expect(
+      exchangeOidcToken({
+        token: "valid.oidc.jwt",
+        projectId: "project_abc",
+        apiUrl: `${baseUrl}/redirect`,
+      }),
+    ).rejects.toThrow(/redirect/i);
+
+    const dir = mkdtempSync(join(tmpdir(), "tl-oidc-big-"));
+    tempDirs.push(dir);
+    const bigFile = join(dir, "big-token");
+    writeFileSync(bigFile, "a".repeat(64 * 1024 + 1));
+    await expect(
+      getAmbientOidcToken({ tokenFile: bigFile }),
+    ).rejects.toThrow(/maximum allowed size/i);
   });
 });
