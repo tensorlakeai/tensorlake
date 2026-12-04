@@ -56,8 +56,8 @@ Match host tl-web exec "'/usr/local/bin/tl' sbx ssh-cert <id>"
 Each sandbox has its own certificate file, so parallel connections to
 different sandboxes work with one key.
 
-Both hidden commands use your current `tl` login and never prompt. Run
-`tl login` first if `ssh` reports that you are not logged in.
+Both hidden commands use your saved `tl` login and stop with an error when it
+is missing. Run `tl login` first if `ssh` reports that you are not logged in.
 
 ## Older sandbox images
 

@@ -78,8 +78,8 @@ fn certificate_path(identity: &Path, sandbox_id: &str) -> PathBuf {
     identity.with_file_name(name)
 }
 
-/// Fails instead of starting a login or init prompt: ssh runs these commands with stdin
-/// on the SSH stream or on /dev/null.
+/// Returns an error when the login or the project is missing. ssh runs these commands with
+/// stdin on the SSH stream or on /dev/null, so they cannot ask the user anything.
 pub async fn ensure_auth_without_prompts(ctx: &mut CliContext) -> Result<()> {
     if !ctx.has_authentication() {
         return Err(CliError::auth(
@@ -233,9 +233,9 @@ pub async fn config(
     let name = sandbox.name.filter(|name| !name.is_empty());
 
     let program = std::env::current_exe()?.display().to_string();
-    let identity_file = identity
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_identity);
+    // ssh runs `ssh-cert` from any directory, so a relative key path becomes absolute.
+    let identity = identity.map(std::path::absolute).transpose()?;
+    let identity_file = identity.clone().unwrap_or_else(default_identity);
     let identity_override = identity.map(|path| path.display().to_string());
     let global_args = global_args(ctx);
     let block = native_ssh::format_certificate_ssh_config(&native_ssh::CertificateSshConfig {
