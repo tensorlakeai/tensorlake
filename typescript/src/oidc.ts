@@ -262,7 +262,10 @@ export async function exchangeOidcToken(
     );
   }
 
-  const apiUrl = (options?.apiUrl ?? defaults.API_URL).replace(/\/+$/, "");
+  let apiUrl = options?.apiUrl ?? defaults.API_URL;
+  while (apiUrl.endsWith("/")) {
+    apiUrl = apiUrl.slice(0, -1);
+  }
   const endpoint = `${apiUrl}/platform/v1/auth/oidc/token`;
   validateOidcHttpUrl(endpoint, "OIDC exchange API URL");
   const payload: Record<string, string> = { token: externalToken };
