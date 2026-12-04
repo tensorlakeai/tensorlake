@@ -334,3 +334,50 @@ async fn ssh_keys_setup_refuses_a_private_key_before_any_request() {
     assert!(stderr.contains("private key"), "{stderr}");
     assert!(requests.is_empty());
 }
+
+#[tokio::test]
+async fn ssh_keys_setup_without_a_terminal_requires_a_key_choice() {
+    let home = tempfile::tempdir().unwrap();
+    let args: Vec<OsString> = vec!["ssh".into(), "keys".into(), "setup".into()];
+    let (output, requests) = run_helper(home.path(), args, vec![]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("--identity <path.pub>"), "{stderr}");
+    assert!(stderr.contains("--generate [--path <file>]"), "{stderr}");
+    assert!(requests.is_empty());
+    assert!(
+        !home
+            .path()
+            .join(".config/tensorlake/ssh/id_ed25519")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn ssh_keys_setup_generate_keeps_an_existing_file_without_force() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("mykey");
+    std::fs::write(&path, "keep").unwrap();
+    let mut args: Vec<OsString> = vec!["ssh".into(), "keys".into(), "setup".into()];
+    args.extend(["--generate".into(), "--path".into()]);
+    args.push(path.clone().into());
+    let (output, requests) = run_helper(home.path(), args, vec![]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("pass --force"), "{stderr}");
+    assert!(requests.is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+}
+
+#[tokio::test]
+async fn ssh_keys_setup_force_requires_generate() {
+    let home = tempfile::tempdir().unwrap();
+    let identity = write_identity(home.path());
+    let mut args = setup_args(&identity);
+    args.push("--force".into());
+    let (output, requests) = run_helper(home.path(), args, vec![]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("--force"), "{stderr}");
+    assert!(requests.is_empty());
+}

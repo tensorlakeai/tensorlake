@@ -106,6 +106,8 @@ pub async fn certificate(
         let _lock = SshDirLock::acquire()?;
         if !path_exists(&identity) {
             generate_ed25519(&identity, false, "tensorlake")?;
+            // stderr: under `Match exec`, ssh owns stdout.
+            eprintln!("tl: created SSH key {}", identity.display());
         }
         read_public_key(&identity)?.openssh_line()
     };

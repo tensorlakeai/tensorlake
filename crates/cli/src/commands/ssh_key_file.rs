@@ -221,6 +221,11 @@ impl PublicKey {
         })
     }
 
+    /// The key type, such as `ssh-ed25519`.
+    pub fn key_type(&self) -> &str {
+        &self.key_type
+    }
+
     /// `<type> <base64>`, without a comment.
     pub fn openssh_line(&self) -> String {
         format!("{} {}", self.key_type, STANDARD.encode(&self.blob))

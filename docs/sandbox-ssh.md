@@ -71,19 +71,30 @@ this sandbox runs an older image; use ssh.tensorlake.ai or restart the sandbox
 ## Register a key for ssh.tensorlake.ai
 
 The `ssh.tensorlake.ai` gateway accepts the public keys registered to your
-account. One command creates a key and registers it:
+account. One command picks or creates a key and registers it:
 
 ```bash
 tl sbx ssh keys setup
 ```
 
-- With no flags it creates `~/.config/tensorlake/ssh/id_ed25519` (mode 0600,
-  directory 0700), or reuses the key already there. `--force` replaces that
-  key with a new one.
-- `--identity <path>` registers an existing key. `tl` reads only its `.pub`
-  file and accepts ssh-ed25519, ecdsa-sha2-nistp256/384/521 and ssh-rsa with
-  at least 3072 bits. Private keys and certificates are refused.
-- `--name <label>` names the key (default `<host name>-<date>`).
+On a terminal, `tl` lists the public keys it finds (`~/.ssh/*.pub` and
+`~/.config/tensorlake/ssh/id_ed25519.pub`) with their type, SHA256
+fingerprint, comment and whether each is already registered, plus
+"Generate a new ed25519 key". It registers only the key you choose. When the
+new key's path already exists, `tl` asks for another path or for a yes to
+replace the file.
+
+Without a terminal (scripts, CI), choose with a flag:
+
+- `--identity <path.pub>` registers an existing key. `tl` reads only the
+  `.pub` file and accepts ssh-ed25519, ecdsa-sha2-nistp256/384/521 and
+  ssh-rsa with at least 3072 bits. Private keys and certificates are refused.
+- `--generate [--path <file>]` creates an ed25519 key, by default at
+  `~/.config/tensorlake/ssh/id_ed25519`. The private key gets mode 0600 in a
+  0700 directory. An existing file at the path stops the command; add
+  `--force` to replace it.
+
+`--name <label>` names the key (default `<host name>-<date>`).
 
 Only `<type> <base64>` and the name are sent, over the API with your login.
 `tl` prints the SHA256 fingerprint the server stored and fails if it differs

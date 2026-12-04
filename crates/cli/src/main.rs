@@ -498,19 +498,25 @@ enum SshKeysCommands {
         #[arg(required = true)]
         keys: Vec<String>,
     },
-    /// Create an ed25519 key on this machine and register its public key in one step.
-    /// The key goes to ~/.config/tensorlake/ssh/id_ed25519 (an existing key there is reused);
-    /// only the public key is sent.
+    /// Register an SSH key for ssh.tensorlake.ai in one step: pick one of your public keys
+    /// or create a new ed25519 key. On a terminal it asks which key; otherwise pass
+    /// --identity or --generate. Only the public key is sent.
     Setup {
-        /// Register this existing key instead; only its `.pub` file is read
-        #[arg(long, conflicts_with = "force")]
+        /// Register this existing public key; only the `.pub` file is read
+        #[arg(long, conflicts_with_all = ["generate", "path", "force"])]
         identity: Option<PathBuf>,
+        /// Create a new ed25519 key (default path: ~/.config/tensorlake/ssh/id_ed25519)
+        #[arg(long)]
+        generate: bool,
+        /// Where --generate writes the private key; the public key goes to <file>.pub
+        #[arg(long, requires = "generate")]
+        path: Option<PathBuf>,
+        /// Let --generate replace a file that already exists at its path
+        #[arg(long, requires = "generate")]
+        force: bool,
         /// Label for the key (default: <host name>-<date>)
         #[arg(short, long)]
         name: Option<String>,
-        /// Replace the existing default key with a new one
-        #[arg(long)]
-        force: bool,
     },
 }
 
@@ -3449,9 +3455,23 @@ async fn run_ssh_keys_command(ctx: &CliContext, subcmd: SshKeysCommands) -> erro
         SshKeysCommands::Rm { keys } => commands::ssh_keys::remove(ctx, &keys).await,
         SshKeysCommands::Setup {
             identity,
-            name,
+            generate,
+            path,
             force,
-        } => commands::ssh_keys::setup(ctx, identity.as_deref(), name.as_deref(), force).await,
+            name,
+        } => {
+            commands::ssh_keys::setup(
+                ctx,
+                commands::ssh_keys::SetupOptions {
+                    identity: identity.as_deref(),
+                    generate,
+                    path: path.as_deref(),
+                    force,
+                    name: name.as_deref(),
+                },
+            )
+            .await
+        }
     }
 }
 
