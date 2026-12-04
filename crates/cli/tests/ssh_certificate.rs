@@ -162,14 +162,12 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
     assert_eq!(enable.body, "{}");
     let issue = &requests[2];
     assert!(
-        certificate
-            .head
-            .starts_with("POST /_tensorlake/ssh/certificate "),
+        issue.head.starts_with("POST /_tensorlake/ssh/certificate "),
         "{}",
         issue.head
     );
     assert!(
-        certificate
+        issue
             .head
             .to_ascii_lowercase()
             .contains("authorization: bearer test-key"),
