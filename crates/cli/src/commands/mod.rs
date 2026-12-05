@@ -8,7 +8,7 @@ pub mod git;
 pub mod init;
 pub mod login;
 pub mod sbx;
-pub mod ssh_keys;
+pub mod ssh_key_file;
 pub mod usage;
 pub mod whoami;
 

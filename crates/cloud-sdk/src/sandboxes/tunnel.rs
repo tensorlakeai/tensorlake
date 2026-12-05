@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use reqwest::header::HeaderMap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 use tokio_tungstenite::{
@@ -60,33 +60,7 @@ impl TcpTunnel {
         options: TcpTunnelOptions,
         connector: Option<Connector>,
     ) -> Result<Self, SdkError> {
-        if options.remote_port == 0 {
-            return Err(SdkError::ClientError(
-                "remote port must be between 1 and 65535".into(),
-            ));
-        }
-        let mut url = Url::parse(&options.base_url)
-            .map_err(|_| SdkError::ClientError("invalid sandbox proxy URL".into()))?;
-        let scheme = match url.scheme() {
-            "https" | "wss" => "wss",
-            "http" | "ws" => "ws",
-            _ => {
-                return Err(SdkError::ClientError(
-                    "sandbox proxy URL must use HTTP or WebSocket".into(),
-                ));
-            }
-        };
-        url.set_scheme(scheme)
-            .map_err(|_| SdkError::ClientError("invalid sandbox proxy URL".into()))?;
-        url.set_path("/api/v1/tunnels/tcp");
-        url.set_query(Some(&format!("port={}", options.remote_port)));
-        url.set_fragment(None);
-        let mut request = url.as_str().into_client_request().map_err(ws_error)?;
-        for (name, value) in &options.headers {
-            request.headers_mut().insert(name, value.clone());
-        }
-        // Also support constructing a tunnel before any HTTP client exists.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let request = tunnel_request(&options.base_url, &options.headers, options.remote_port)?;
         let listener = TcpListener::bind((options.local_host.as_str(), options.local_port))
             .await
             .map_err(|error| {
@@ -120,14 +94,8 @@ impl TcpTunnel {
                                 let errors = task_errors.clone();
                                 connections.spawn(async move {
                                     let _ = stream.set_nodelay(true);
-                                    let connect = tokio_tungstenite::connect_async_tls_with_config(
-                                        request, None, true, connector,
-                                    );
-                                    let result = match tokio::time::timeout(options.connect_timeout, connect).await {
-                                        Ok(Ok((ws, _))) => relay_connection(stream, ws).await,
-                                        Ok(Err(error)) => Err(ws_error(error)),
-                                        Err(_) => Err(SdkError::ClientError("tunnel websocket connection timed out".into())),
-                                    };
+                                    let (read, write) = stream.into_split();
+                                    let result = relay_one(request, options.connect_timeout, connector, read, write).await;
                                     // A failed connection closes only its own local socket.
                                     if let Err(error) = result {
                                         let _ = errors.send(TunnelConnectionError { peer_addr, message: error.to_string() });
@@ -159,6 +127,25 @@ impl TcpTunnel {
             done,
             errors,
         })
+    }
+
+    /// Relay one tunnel connection over this process's stdin and stdout until either side
+    /// closes. An SSH `ProxyCommand` runs this.
+    pub async fn stdio(
+        base_url: &str,
+        headers: &HeaderMap,
+        remote_port: u16,
+        connect_timeout: Duration,
+    ) -> Result<(), SdkError> {
+        let request = tunnel_request(base_url, headers, remote_port)?;
+        relay_one(
+            request,
+            connect_timeout,
+            None,
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+        )
+        .await
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -194,14 +181,75 @@ impl Drop for TcpTunnel {
     }
 }
 
-async fn relay_connection<S>(
-    stream: TcpStream,
+/// The tunnel WebSocket request for `remote_port` behind the sandbox proxy.
+fn tunnel_request(
+    base_url: &str,
+    headers: &HeaderMap,
+    remote_port: u16,
+) -> Result<tungstenite::handshake::client::Request, SdkError> {
+    if remote_port == 0 {
+        return Err(SdkError::ClientError(
+            "remote port must be between 1 and 65535".into(),
+        ));
+    }
+    let mut url = Url::parse(base_url)
+        .map_err(|_| SdkError::ClientError("invalid sandbox proxy URL".into()))?;
+    let scheme = match url.scheme() {
+        "https" | "wss" => "wss",
+        "http" | "ws" => "ws",
+        _ => {
+            return Err(SdkError::ClientError(
+                "sandbox proxy URL must use HTTP or WebSocket".into(),
+            ));
+        }
+    };
+    url.set_scheme(scheme)
+        .map_err(|_| SdkError::ClientError("invalid sandbox proxy URL".into()))?;
+    url.set_path("/api/v1/tunnels/tcp");
+    url.set_query(Some(&format!("port={remote_port}")));
+    url.set_fragment(None);
+    let mut request = url.as_str().into_client_request().map_err(ws_error)?;
+    for (name, value) in headers {
+        request.headers_mut().insert(name, value.clone());
+    }
+    // Also support opening a tunnel before any HTTP client exists.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Ok(request)
+}
+
+/// Open one tunnel WebSocket and relay it to `local_read` and `local_write` until either
+/// side closes.
+async fn relay_one<R, W>(
+    request: tungstenite::handshake::client::Request,
+    connect_timeout: Duration,
+    connector: Option<Connector>,
+    local_read: R,
+    local_write: W,
+) -> Result<(), SdkError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let connect = tokio_tungstenite::connect_async_tls_with_config(request, None, true, connector);
+    match tokio::time::timeout(connect_timeout, connect).await {
+        Ok(Ok((websocket, _))) => relay(local_read, local_write, websocket).await,
+        Ok(Err(error)) => Err(ws_error(error)),
+        Err(_) => Err(SdkError::ClientError(
+            "tunnel websocket connection timed out".into(),
+        )),
+    }
+}
+
+async fn relay<R, W, S>(
+    mut tcp_read: R,
+    mut tcp_write: W,
     websocket: WebSocketStream<S>,
 ) -> Result<(), SdkError>
 where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut tcp_read, mut tcp_write) = stream.into_split();
     // futures' split serializes access to the one WebSocket/TLS state machine.
     // No independent native or language threads can enter the TLS engine.
     let (mut ws_write, mut ws_read) = websocket.split();
@@ -231,7 +279,11 @@ where
         let incoming = async {
             while let Some(message) = ws_read.next().await {
                 match message {
-                    Ok(Message::Binary(data)) => tcp_write.write_all(&data).await?,
+                    Ok(Message::Binary(data)) => {
+                        tcp_write.write_all(&data).await?;
+                        // Stdout buffers writes; each frame must reach the reader now.
+                        tcp_write.flush().await?;
+                    }
                     Ok(Message::Text(_)) => {
                         return Err(SdkError::ClientError(
                             "received unexpected text frame from tunnel".into(),

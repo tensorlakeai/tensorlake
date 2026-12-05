@@ -49,7 +49,10 @@ pub async fn run(
     Ok(())
 }
 
-fn build_proxy_headers(ctx: &CliContext, target: &ResolvedSandboxProxyTarget) -> Result<HeaderMap> {
+pub(crate) fn build_proxy_headers(
+    ctx: &CliContext,
+    target: &ResolvedSandboxProxyTarget,
+) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     headers.insert(
         AUTHORIZATION,

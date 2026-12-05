@@ -220,7 +220,7 @@ async fn describe_preserves_legacy_fields_and_timestamp_formats() {
 }
 
 #[tokio::test]
-async fn describe_running_sandbox_still_prints_ssh_config() {
+async fn describe_running_sandbox_prints_the_certificate_ssh_config() {
     let output = run_cli(
         &["describe", "sbx-running"],
         vec![(
@@ -235,12 +235,17 @@ async fn describe_running_sandbox_still_prints_ssh_config() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}\n{stderr}");
-    assert!(stdout.contains("SSH Config:"), "{stdout}");
     assert!(
-        stdout.contains("HostName sbx-running.example.com"),
+        stdout.contains("SSH Config:\nHost tl-sbx-running\n"),
         "{stdout}"
     );
-    assert!(stdout.contains("User sbx-running"), "{stdout}");
+    assert!(stdout.contains("    User tl-user\n"), "{stdout}");
+    assert!(stdout.contains("sbx ssh-proxy sbx-running\n"), "{stdout}");
+    assert!(
+        stdout.contains("    HostKeyAlias sbx-running\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("sbx ssh-cert sbx-running\""), "{stdout}");
     assert!(!stdout.contains("Error details:"), "{stdout}");
 }
 

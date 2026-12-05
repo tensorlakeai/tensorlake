@@ -106,6 +106,9 @@ tl sbx cp ./my_script.py <sandbox-id>:/tmp/my_script.py
 # Open an interactive terminal
 tl sbx ssh <sandbox-id>
 
+# Use your own ssh client (see docs/sandbox-ssh.md)
+tl sbx ssh-config <sandbox-id> >> ~/.ssh/config
+
 # Block all outbound internet access on a running sandbox
 tl sbx update <sandbox-id> --no-internet
 
