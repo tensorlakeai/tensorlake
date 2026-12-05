@@ -10,7 +10,7 @@ use tokio::{
 };
 
 const OLDER_IMAGE: &str =
-    "this sandbox runs an older image; use ssh.tensorlake.ai or restart the sandbox";
+    "this sandbox was created before SSH certificate support; create a new sandbox to use SSH";
 
 struct Recorded {
     head: String,

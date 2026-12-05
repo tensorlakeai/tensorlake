@@ -29,7 +29,7 @@ use crate::error::{CliError, Result};
 const SSH_PORT: u16 = 22;
 const DEFAULT_API_URL: &str = "https://api.tensorlake.ai";
 pub(crate) const OLDER_IMAGE_MESSAGE: &str =
-    "this sandbox runs an older image; use ssh.tensorlake.ai or restart the sandbox";
+    "this sandbox was created before SSH certificate support; create a new sandbox to use SSH";
 pub(crate) const NO_HOST_KEY_MESSAGE: &str = "this sandbox has no verified SSH host key yet; it \
      runs on a host without its own identity or an older image";
 

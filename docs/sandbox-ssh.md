@@ -73,11 +73,12 @@ different sandboxes work with one key.
 Both hidden commands use your saved `tl` login and stop with an error when it
 is missing. Run `tl login` first if `ssh` reports that you are not logged in.
 
-## Older sandbox images
+## Sandboxes created before certificate support
 
-Certificate login needs a sandbox image whose daemon supports it. On an older
-image, `tl sbx ssh-cert` stops with:
+Certificate login needs a sandbox daemon that supports it. Suspending and
+resuming a sandbox keeps its daemon, so on a sandbox created before that
+support `tl sbx ssh-cert` stops with:
 
 ```
-this sandbox runs an older image; use ssh.tensorlake.ai or restart the sandbox
+this sandbox was created before SSH certificate support; create a new sandbox to use SSH
 ```
