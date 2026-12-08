@@ -18,6 +18,7 @@ pub mod snapshot;
 pub mod snapshot_ls;
 pub mod snapshot_rm;
 pub mod ssh;
+pub mod ssh_cert;
 pub mod suspend;
 pub mod terminate;
 pub mod tunnel;
@@ -312,18 +313,41 @@ pub async fn resolve_sandbox_proxy_target(
     identifier: &str,
 ) -> Result<ResolvedSandboxProxyTarget> {
     if is_localhost(&ctx.api_url) {
-        let proxy_url = resolve_default_sandbox_proxy_url(&ctx.api_url);
-        let target = resolve_core_proxy_target(&proxy_url, identifier)?;
-        return Ok(ResolvedSandboxProxyTarget {
-            sandbox_id: identifier.to_string(),
-            proxy_base: target.base_url,
-            host_override: target.host_override,
-            routing_hint: None,
-            ingress_endpoint: None,
-            sandbox_url: None,
-        });
+        return local_proxy_target(ctx, identifier);
     }
+    let info = fetch_sandbox_info(ctx, identifier).await?;
+    proxy_target_from_info(ctx, identifier, &info)
+}
 
+/// The proxy target and the sandbox read API response from one `GET` of the sandbox.
+/// A local API answers the read; the target is the local proxy.
+pub async fn resolve_sandbox_proxy_target_with_info(
+    ctx: &CliContext,
+    identifier: &str,
+) -> Result<(ResolvedSandboxProxyTarget, serde_json::Value)> {
+    let info = fetch_sandbox_info(ctx, identifier).await?;
+    let target = if is_localhost(&ctx.api_url) {
+        local_proxy_target(ctx, identifier)?
+    } else {
+        proxy_target_from_info(ctx, identifier, &info)?
+    };
+    Ok((target, info))
+}
+
+fn local_proxy_target(ctx: &CliContext, identifier: &str) -> Result<ResolvedSandboxProxyTarget> {
+    let proxy_url = resolve_default_sandbox_proxy_url(&ctx.api_url);
+    let target = resolve_core_proxy_target(&proxy_url, identifier)?;
+    Ok(ResolvedSandboxProxyTarget {
+        sandbox_id: identifier.to_string(),
+        proxy_base: target.base_url,
+        host_override: target.host_override,
+        routing_hint: None,
+        ingress_endpoint: None,
+        sandbox_url: None,
+    })
+}
+
+async fn fetch_sandbox_info(ctx: &CliContext, identifier: &str) -> Result<serde_json::Value> {
     let client = ctx.client()?;
     let resp = client
         .get(sandbox_endpoint(ctx, &format!("sandboxes/{identifier}")))
@@ -342,7 +366,14 @@ pub async fn resolve_sandbox_proxy_target(
         )));
     }
 
-    let info: serde_json::Value = resp.json().await.map_err(CliError::Http)?;
+    resp.json().await.map_err(CliError::Http)
+}
+
+fn proxy_target_from_info(
+    ctx: &CliContext,
+    identifier: &str,
+    info: &serde_json::Value,
+) -> Result<ResolvedSandboxProxyTarget> {
     let sandbox_id = info
         .get("sandbox_id")
         .or_else(|| info.get("id"))
