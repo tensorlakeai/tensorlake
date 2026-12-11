@@ -302,8 +302,9 @@ pub async fn run(ctx: &CliContext, args: CreateArgs<'_>) -> Result<()> {
         snapshot_id,
         image_name,
     );
-    body["capabilities"] =
-        serde_json::to_value((!capabilities.is_empty()).then_some(capabilities))?;
+    if !capabilities.is_empty() {
+        body["capabilities"] = serde_json::to_value(capabilities)?;
+    }
     if let Some(n) = name {
         body["name"] = serde_json::Value::String(n.to_string());
     }

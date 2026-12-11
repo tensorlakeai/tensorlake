@@ -119,7 +119,7 @@ async fn create_queue_sends_wait_false_and_prints_the_id() {
     let sent = body(create);
     assert_eq!(sent["wait"], false);
     assert_eq!(sent["max_pending_secs"], 1800);
-    assert_eq!(sent.get("capabilities"), Some(&serde_json::Value::Null));
+    assert!(sent.get("capabilities").is_none());
 }
 
 #[tokio::test]

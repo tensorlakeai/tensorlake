@@ -202,7 +202,7 @@ export enum SandboxCapability {
 }
 
 export interface CreateSandboxOptions {
-  capabilities?: SandboxCapability[] | null;
+  capabilities?: SandboxCapability[];
   /** Allow proxy traffic to wake a suspended sandbox (default true). False requires a named sandbox. */
   autoResume?: boolean;
   /** Optional sandbox image name. GPU sandboxes require a CAS image; when omitted with a GPU request, Tensorlake uses the server's configured GPU default. */
@@ -552,7 +552,7 @@ export interface SandboxProcessLogFiltersResponse {
 // --- Pools ---
 
 export interface CreatePoolOptions {
-  capabilities?: SandboxCapability[] | null;
+  capabilities?: SandboxCapability[];
   /** Sandbox image name, such as `tensorlake/ubuntu-minimal` or a registered Sandbox Image. */
   image: string;
   cpus?: number;

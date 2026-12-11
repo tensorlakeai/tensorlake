@@ -355,8 +355,8 @@ impl std::str::FromStr for SandboxCapability {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateSandboxRequest {
-    /// None is serialized as null to select the server's create default.
-    #[serde(default)]
+    /// Omit the field when unset to select the server's create default.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<SandboxCapability>>,
     /// Whether proxy traffic may wake a suspended sandbox. False requires a name.
     /// Omitted on create defaults to true.
@@ -518,6 +518,7 @@ impl Serialize for CreateSandboxPoolRequest {
             image: Option<&'a str>,
             resources: &'a CreateSandboxResources,
             timeout_secs: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
             capabilities: Option<&'a [SandboxCapability]>,
             #[serde(skip_serializing_if = "Option::is_none")]
             entrypoint: Option<&'a Vec<String>>,
@@ -1418,7 +1419,7 @@ mod tests {
         assert!(request.resources.is_empty());
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
-            serde_json::json!({"snapshot_id": "snap-memory", "capabilities": null})
+            serde_json::json!({"snapshot_id": "snap-memory"})
         );
 
         let cpu_override: CreateSandboxRequest = serde_json::from_value(serde_json::json!({

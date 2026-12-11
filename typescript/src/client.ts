@@ -580,7 +580,8 @@ export class SandboxClient {
       ...(options?.diskMb != null ? { disk_mb: options.diskMb } : {}),
       ...(gpuResources != null ? { gpus: gpuResources } : {}),
     };
-    const body: Record<string, unknown> = { capabilities: options?.capabilities ?? null };
+    const body: Record<string, unknown> = {};
+    if (options?.capabilities != null) body.capabilities = options.capabilities;
     if (Object.keys(resources).length > 0) body.resources = resources;
 
     if (options?.image != null) body.image = options.image;
@@ -1189,7 +1190,6 @@ export class SandboxClient {
     const gpus = gpuRequest(options.gpu, options.gpus, options.gpuModel);
     const body: Record<string, unknown> = {
       image: options.image,
-      capabilities: options.capabilities ?? null,
       resources: {
         cpus: options.cpus ?? 1.0,
         memory_mb: options.memoryMb ?? 1024,
@@ -1199,6 +1199,7 @@ export class SandboxClient {
       timeout_secs: options.timeoutSecs ?? 0,
     };
 
+    if (options.capabilities != null) body.capabilities = options.capabilities;
     if (options.entrypoint != null) body.entrypoint = options.entrypoint;
     if (options.maxContainers != null)
       body.max_containers = options.maxContainers;

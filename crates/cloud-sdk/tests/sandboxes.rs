@@ -640,6 +640,7 @@ fn create_pool_wire_round_trips_with_arbitrary_precision() {
     let encoded = serde_json::to_string(&request).expect("encode create pool");
     let value: serde_json::Value =
         serde_json::from_str(&encoded).expect("decode create pool JSON value");
+    assert!(value.get("capabilities").is_none());
     assert_eq!(value["resources"]["cpus"], serde_json::json!(1.5));
     assert_eq!(value["resources"]["disk_mb"], serde_json::json!(2048));
     assert!(value["resources"].get("ephemeral_disk_mb").is_none());
@@ -874,7 +875,7 @@ async fn create_no_wait_sends_wait_false_and_returns_the_acknowledgement() {
         "POST /v1/namespaces/default/sandboxes HTTP/1.1"
     );
     let body: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
-    assert_eq!(body.get("capabilities"), Some(&serde_json::Value::Null));
+    assert!(body.get("capabilities").is_none());
     assert_eq!(body["wait"], false);
     assert_eq!(body["max_pending_secs"], 1800);
     assert_eq!(body["name"], "coreauto-run-17");
@@ -992,7 +993,7 @@ async fn blocking_create_omits_wait_and_an_unset_bound() {
     sandboxes.create(&request).await.expect("create");
     let requests = server.await.expect("server join");
     let body = request_body(&requests[0]);
-    assert!(body.contains("\"capabilities\":null"), "{body}");
+    assert!(!body.contains("\"capabilities\""), "{body}");
     assert!(!body.contains("\"wait\""), "{body}");
     assert!(!body.contains("max_pending_secs"), "{body}");
     assert!(!body.contains("allow_unauthenticated_access"), "{body}");

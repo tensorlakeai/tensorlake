@@ -127,7 +127,6 @@ describe("SandboxClient", () => {
         });
         expect(JSON.parse(stub.client.createSandbox.mock.calls[0][0])).toEqual({
           snapshot_id: "snap-ports",
-          capabilities: null,
           exposed_ports: [],
           allow_unauthenticated_access: false,
         });
@@ -226,7 +225,7 @@ describe("SandboxClient", () => {
 
     it("inherits snapshot resources when no overrides are provided", async () => {
       const createSandbox = vi.fn(async (body: string) => {
-        expect(JSON.parse(body)).toEqual({ snapshot_id: "snap-memory", capabilities: null });
+        expect(JSON.parse(body)).toEqual({ snapshot_id: "snap-memory" });
         return {
           traceId: "t",
           json: JSON.stringify({
@@ -2512,6 +2511,7 @@ describe("SandboxClient", () => {
             const body = JSON.parse(json);
             expect(body.image).toBe("node:20");
             expect(body.max_containers).toBe(5);
+            expect(body).not.toHaveProperty("capabilities");
             expect(body.resources.disk_mb).toBe(25 * 1024);
             expect(body.resources.ephemeral_disk_mb).toBeUndefined();
             expect(body.network).toEqual({
