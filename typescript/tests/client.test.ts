@@ -9,7 +9,7 @@ import {
 import { SandboxClient } from "../src/client.js";
 import { PendingSandbox } from "../src/pending-sandbox.js";
 import { Sandbox } from "../src/sandbox.js";
-import { type GpuModel, SandboxStatus, SnapshotStatus } from "../src/models.js";
+import { type GpuModel, SandboxCapability, SandboxStatus, SnapshotStatus } from "../src/models.js";
 import { clearNativeStub, installNativeStub } from "./native-stub.js";
 
 /** Build the native error a non-2xx HTTP response now surfaces from Rust. */
@@ -38,6 +38,38 @@ describe("SandboxClient", () => {
       expect(client).toBeInstanceOf(SandboxClient);
       client.close();
     });
+  });
+
+  it("maps unrecognized capability names from native responses", async () => {
+    const capabilities = ["nested-virt", "future-cap"];
+    const response = (extra: object) => ({
+      traceId: "t",
+      json: JSON.stringify({ ...extra, capabilities }),
+    });
+    installNativeStub({
+      client: {
+        createSandbox: vi.fn(async () => response({ sandbox_id: "sbx", status: "running" })),
+        getSandbox: vi.fn(async () => response({ id: "sbx", status: "running" })),
+        getPool: vi.fn(async () => response({ id: "pool" })),
+        getSnapshot: vi.fn(async () => response({ id: "snap", status: "completed" })),
+        listSandboxes: vi.fn(async () => response({
+          sandboxes: [{ id: "sbx", status: "running", capabilities }],
+        })),
+        listPools: vi.fn(async () => response({ pools: [{ id: "pool", capabilities }] })),
+      },
+    });
+    const client = SandboxClient.forLocalhost();
+    try {
+      const expected = [SandboxCapability.NESTED_VIRT, SandboxCapability.UNKNOWN];
+      expect((await client.create()).capabilities).toEqual(expected);
+      expect((await client.get("sbx")).capabilities).toEqual(expected);
+      expect((await client.list())[0].capabilities).toEqual(expected);
+      expect((await client.getPool("pool")).capabilities).toEqual(expected);
+      expect((await client.listPools())[0].capabilities).toEqual(expected);
+      expect((await client.getSnapshot("snap")).capabilities).toEqual(expected);
+    } finally {
+      client.close();
+    }
   });
 
   describe("create", () => {
@@ -1275,22 +1307,27 @@ describe("SandboxClient", () => {
   });
 
   describe("copy", () => {
-    it("live-copies a sandbox and maps partial failures", async () => {
+    it("live-copies a sandbox and maps capabilities and partial failures", async () => {
       const copySandbox = vi.fn(async (sandboxId: string, times: number) => {
         expect(sandboxId).toBe("sbx-1");
-        expect(times).toBe(2);
+        expect(times).toBe(3);
         return {
           traceId: "trace-copy",
           json: JSON.stringify({
             source_sandbox_id: "sbx-1",
             sandboxes: [
-              { sandbox_id: "copy-1", status: "running" },
+              {
+                sandbox_id: "copy-1",
+                status: "running",
+                capabilities: ["nested-virt", "future-cap"],
+              },
               {
                 sandbox_id: "copy-2",
                 status: "failed",
                 reason: "ConfigurationError",
                 error_details: "Cannot mount /tools: conflicting registration",
               },
+              { sandbox_id: "copy-3", status: "running", capabilities: [] },
             ],
           }),
         };
@@ -1301,19 +1338,25 @@ describe("SandboxClient", () => {
 
       const client = SandboxClient.forLocalhost();
       const response = await client.copy("sbx-1", {
-        times: 2,
+        times: 3,
         requestTimeout: 12,
       });
 
       expect(response.sourceSandboxId).toBe("sbx-1");
       expect(response.sandboxes[0].sandboxId).toBe("copy-1");
       expect(response.sandboxes[0].status).toBe("running");
+      expect(response.sandboxes[0].capabilities).toEqual([
+        SandboxCapability.NESTED_VIRT,
+        SandboxCapability.UNKNOWN,
+      ]);
       expect(response.sandboxes[1].sandboxId).toBe("copy-2");
       expect(response.sandboxes[1].status).toBe("failed");
       expect(response.sandboxes[1].reason).toBe("ConfigurationError");
       expect(response.sandboxes[1].errorDetails).toBe(
         "Cannot mount /tools: conflicting registration",
       );
+      expect(response.sandboxes[1].capabilities).toBeUndefined();
+      expect(response.sandboxes[2].capabilities).toEqual([]);
       expect(response.traceId).toBeDefined();
       client.close();
     });
@@ -2468,6 +2511,7 @@ describe("SandboxClient", () => {
             const body = JSON.parse(json);
             expect(body.image).toBe("node:20");
             expect(body.max_containers).toBe(5);
+            expect(body).not.toHaveProperty("capabilities");
             expect(body.resources.disk_mb).toBe(25 * 1024);
             expect(body.resources.ephemeral_disk_mb).toBeUndefined();
             expect(body.network).toEqual({

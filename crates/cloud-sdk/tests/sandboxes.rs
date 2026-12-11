@@ -7,7 +7,7 @@ use tensorlake::{
         models::{
             ClaimSandboxRequest, CreateSandboxPoolRequest, CreateSandboxRequest,
             CreateSandboxResources, FileSystemMount, GpuModel, GpuRequest, NetworkConfig,
-            NetworkPolicyUpdate, SandboxPoolRequest, UpdateSandboxPoolRequest,
+            NetworkPolicyUpdate, SandboxCapability, SandboxPoolRequest, UpdateSandboxPoolRequest,
             UpdateSandboxRequest,
         },
     },
@@ -372,6 +372,7 @@ async fn pool_network_policy_is_sent_and_preserved_on_update() {
 
     sandboxes
         .create_pool_with_network(&CreateSandboxPoolRequest {
+            capabilities: None,
             pool: SandboxPoolRequest {
                 image: Some("alpine".to_string()),
                 resources: CreateSandboxResources {
@@ -615,6 +616,7 @@ fn network_policy_update_wire_shapes() {
 #[test]
 fn create_pool_wire_round_trips_with_arbitrary_precision() {
     let request = CreateSandboxPoolRequest {
+        capabilities: None,
         pool: SandboxPoolRequest {
             image: Some("alpine".to_string()),
             resources: CreateSandboxResources {
@@ -638,6 +640,7 @@ fn create_pool_wire_round_trips_with_arbitrary_precision() {
     let encoded = serde_json::to_string(&request).expect("encode create pool");
     let value: serde_json::Value =
         serde_json::from_str(&encoded).expect("decode create pool JSON value");
+    assert!(value.get("capabilities").is_none());
     assert_eq!(value["resources"]["cpus"], serde_json::json!(1.5));
     assert_eq!(value["resources"]["disk_mb"], serde_json::json!(2048));
     assert!(value["resources"].get("ephemeral_disk_mb").is_none());
@@ -823,6 +826,7 @@ fn request_body(request: &str) -> &str {
 
 fn create_request() -> CreateSandboxRequest {
     CreateSandboxRequest {
+        capabilities: None,
         auto_resume: None,
         image: Some("tensorlake/ubuntu-minimal".to_string()),
         resources: CreateSandboxResources::default(),
@@ -871,9 +875,109 @@ async fn create_no_wait_sends_wait_false_and_returns_the_acknowledgement() {
         "POST /v1/namespaces/default/sandboxes HTTP/1.1"
     );
     let body: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+    assert!(body.get("capabilities").is_none());
     assert_eq!(body["wait"], false);
     assert_eq!(body["max_pending_secs"], 1800);
     assert_eq!(body["name"], "coreauto-run-17");
+}
+
+#[tokio::test]
+async fn queued_create_forwards_explicit_capability_arrays() {
+    let (url, server) = scripted_server(vec![
+        (
+            202,
+            r#"{"sandbox_id":"sbx-1","state":"pending","capabilities":["nested-virt","future-capability"]}"#,
+        ),
+        (
+            400,
+            r#"{"message":"capabilities cannot be set with a full snapshot"}"#,
+        ),
+    ])
+    .await;
+    let client = ClientBuilder::new(&url).build().expect("build client");
+    let sandboxes = SandboxesClient::new(client, "default", true);
+
+    let create = serde_json::from_str(
+        r#"{"image":"nested-virt","capabilities":["nested-virt"],"wait":true}"#,
+    )
+    .expect("create payload");
+    let accepted = sandboxes
+        .create_no_wait(&create)
+        .await
+        .expect("queued create is acknowledged");
+    assert_eq!(
+        accepted.capabilities,
+        Some(vec![
+            SandboxCapability::NestedVirt,
+            SandboxCapability::Unknown
+        ])
+    );
+    let restore = serde_json::from_str(r#"{"snapshot_id":"snap-1","capabilities":[]}"#)
+        .expect("restore payload");
+    let error = sandboxes
+        .create_no_wait(&restore)
+        .await
+        .expect_err("full snapshot rejects an explicit capability set");
+    assert!(
+        matches!(error, SdkError::ServerError { status, .. } if status == reqwest::StatusCode::BAD_REQUEST),
+        "{error:?}"
+    );
+
+    let requests = server.await.expect("server join");
+    assert_eq!(requests.len(), 2);
+    for (request, expected) in requests
+        .iter()
+        .zip([serde_json::json!(["nested-virt"]), serde_json::json!([])])
+    {
+        let body: serde_json::Value =
+            serde_json::from_str(request_body(request)).expect("HTTP body");
+        assert_eq!(body["wait"], false);
+        assert_eq!(body["capabilities"], expected);
+    }
+}
+
+#[test]
+fn sandbox_capability_responses_map_future_values_to_unknown() {
+    let body = r#"{"id":"sbx-1","namespace":"default","status":"running","resources":{"cpus":1,"memory_mb":512,"disk_mb":1024},"capabilities":["nested-virt","future-cap"]}"#;
+    let info: tensorlake::sandboxes::models::SandboxInfo =
+        serde_json::from_str(body).expect("sandbox info with a future capability");
+    assert_eq!(
+        info.capabilities,
+        Some(vec![
+            SandboxCapability::NestedVirt,
+            SandboxCapability::Unknown
+        ])
+    );
+    let serialized = serde_json::to_value(info).unwrap();
+    assert_eq!(
+        serialized["capabilities"],
+        serde_json::json!(["nested-virt", "unknown"])
+    );
+    assert!("unknown".parse::<SandboxCapability>().is_err());
+    assert!("future-cap".parse::<SandboxCapability>().is_err());
+}
+
+#[tokio::test]
+async fn sandbox_and_pool_create_reject_unknown_capabilities_before_sending() {
+    let client = ClientBuilder::new("http://127.0.0.1:9").build().unwrap();
+    let sandboxes = SandboxesClient::new(client, "default", true);
+    let request = serde_json::from_str(r#"{"image":"test","capabilities":["unknown"]}"#).unwrap();
+    let pool: CreateSandboxPoolRequest = serde_json::from_str(
+        r#"{"image":"test","capabilities":["future-cap"],"resources":{"cpus":1,"memory_mb":512,"disk_mb":1024}}"#,
+    )
+    .unwrap();
+    let errors = [
+        sandboxes.create(&request).await.unwrap_err(),
+        sandboxes.create_and_wait(&request).await.unwrap_err(),
+        sandboxes.create_no_wait(&request).await.unwrap_err(),
+        sandboxes.create_pool_with_network(&pool).await.unwrap_err(),
+    ];
+    for error in errors {
+        assert!(
+            matches!(error, SdkError::ClientError(ref message) if message.contains("unknown cannot be requested")),
+            "{error:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -889,6 +993,7 @@ async fn blocking_create_omits_wait_and_an_unset_bound() {
     sandboxes.create(&request).await.expect("create");
     let requests = server.await.expect("server join");
     let body = request_body(&requests[0]);
+    assert!(!body.contains("\"capabilities\""), "{body}");
     assert!(!body.contains("\"wait\""), "{body}");
     assert!(!body.contains("max_pending_secs"), "{body}");
     assert!(!body.contains("allow_unauthenticated_access"), "{body}");

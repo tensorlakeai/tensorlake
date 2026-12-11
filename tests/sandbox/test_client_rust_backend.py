@@ -11,10 +11,12 @@ from tensorlake.sandbox import (
     PendingSandbox,
     PoolInUseError,
     Sandbox,
+    SandboxCapability,
     SandboxInfo,
     SandboxNotFoundError,
     SandboxNotRoutableError,
     SandboxPending,
+    SandboxPoolInfo,
     SandboxStatus,
     SnapshotStatus,
     SnapshotType,
@@ -2361,6 +2363,21 @@ class TestSandboxClientRustBackend(unittest.TestCase):
             ):
                 client.snapshot_and_wait("sbx-1", poll_interval=0)
             get.assert_not_called()
+
+
+class TestSandboxCapabilityCompatibility(unittest.TestCase):
+    def test_future_capabilities_decode_to_unknown(self):
+        scope = {"namespace": "default", "capabilities": ["nested-virt", "future-cap"]}
+        resources = {"cpus": 1.0, "memory_mb": 1024, "disk_mb": 10240}
+        for model, payload in (
+            (SandboxInfo, {"id": "sbx", "status": "running", "resources": resources}),
+            (SandboxPoolInfo, {"id": "pool", "image": "test", "resources": resources}),
+            (SnapshotInfo, {"id": "snap", "sandbox_id": "sbx", "status": "completed"}),
+        ):
+            with self.subTest(model=model.__name__):
+                info = model.model_validate_json(json.dumps({**scope, **payload}))
+                self.assertIs(info.capabilities[0], SandboxCapability.NESTED_VIRT)
+                self.assertIs(info.capabilities[1], SandboxCapability.UNKNOWN)
 
 
 class TestSnapshotStatusCompatibility(unittest.TestCase):

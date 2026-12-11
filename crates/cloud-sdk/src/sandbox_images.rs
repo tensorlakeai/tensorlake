@@ -839,6 +839,7 @@ where
     )));
     let created = sandboxes
         .create(&CreateSandboxRequest {
+            capabilities: None,
             auto_resume: None,
             image: Some(prepared.builder.image.clone()),
             resources,

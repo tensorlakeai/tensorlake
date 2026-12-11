@@ -47,6 +47,7 @@ from .models import (
     NetworkConfig,
     PendingSandbox,
     ResizeErrorReason,
+    SandboxCapability,
     SandboxInfo,
     SandboxLogLevel,
     SandboxLogsResponse,
@@ -291,6 +292,7 @@ def _build_create_request(
     file_systems: list[FileSystemMount] | None,
     gpu: GpuRequest | None,
     max_pending_secs: int | None,
+    capabilities: list[SandboxCapability] | None = None,
     wait: bool | None = None,
     auto_resume: bool | None = None,
     allow_unauthenticated_access: bool | None = None,
@@ -345,6 +347,7 @@ def _build_create_request(
         file_systems=file_systems,
         wait=False if wait is False else None,
         max_pending_secs=max_pending_secs,
+        capabilities=capabilities,
         auto_resume=auto_resume,
     )
 
@@ -575,6 +578,7 @@ class SandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         wait: Literal[True] = True,
         auto_resume: bool | None = None,
         *,
@@ -601,6 +605,7 @@ class SandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         *,
         wait: Literal[False],
         auto_resume: bool | None = None,
@@ -626,6 +631,7 @@ class SandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         wait: bool = True,
         auto_resume: bool | None = None,
         *,
@@ -738,6 +744,7 @@ class SandboxClient:
                 file_systems=file_systems,
                 gpu=gpu,
                 max_pending_secs=max_pending_secs,
+                capabilities=capabilities,
                 auto_resume=auto_resume,
             )
         request_model = _build_create_request(
@@ -759,6 +766,7 @@ class SandboxClient:
             file_systems=file_systems,
             gpu=gpu,
             max_pending_secs=max_pending_secs,
+            capabilities=capabilities,
             auto_resume=auto_resume,
         )
         try:
@@ -809,6 +817,7 @@ class SandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         proxy_url: str | None = None,
         request_timeout: float | None = None,
         owns_sandbox: bool = False,
@@ -838,6 +847,7 @@ class SandboxClient:
             file_systems=file_systems,
             gpu=gpu,
             max_pending_secs=max_pending_secs,
+            capabilities=capabilities,
             auto_resume=auto_resume,
             wait=False,
         )
@@ -1863,6 +1873,7 @@ class SandboxClient:
         gpus: int | None = None,
         gpu_model: GpuModel | str | None = None,
         gpu: GpuRequest | None = None,
+        capabilities: list[SandboxCapability] | None = None,
     ) -> Traced[CreateSandboxPoolResponse]:
         """Create a new sandbox pool.
 
@@ -1898,6 +1909,7 @@ class SandboxClient:
             )
 
         request_model = SandboxPoolRequest(
+            capabilities=capabilities,
             image=image,
             resources=CreateSandboxResources(
                 cpus=cpus,
@@ -2214,6 +2226,7 @@ class SandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         cancel_on_timeout: bool = False,
         poll_interval: float = DEFAULT_WAIT_POLL_INTERVAL_SEC,
         auto_resume: bool | None = None,
@@ -2331,6 +2344,8 @@ class SandboxClient:
 
         # claim() never sends `name` to the server, so only the create() path
         # may fall back to the requested name when caching info locally.
+        if pool_id is not None and capabilities is not None:
+            raise SandboxError("capabilities cannot be set when claiming from a pool")
         if pool_id is not None and auto_resume is not None:
             raise SandboxError("auto_resume cannot be set when claiming from a pool")
         requested_name = None if pool_id is not None else name
@@ -2359,6 +2374,7 @@ class SandboxClient:
                 file_systems=file_systems,
                 gpu=gpu,
                 max_pending_secs=max_pending_secs,
+                capabilities=capabilities,
                 auto_resume=auto_resume,
             )
         if result.status == SandboxStatus.RUNNING:

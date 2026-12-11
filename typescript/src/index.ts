@@ -147,6 +147,7 @@ export {
   ResizeStatus,
   ResizeErrorReason,
   SandboxStatus,
+  SandboxCapability,
   SandboxPendingReason,
   SnapshotStatus,
   ProcessStatus,

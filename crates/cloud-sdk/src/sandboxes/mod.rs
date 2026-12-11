@@ -99,9 +99,9 @@ use models::{
     ListArchivedSandboxesParams, ListArchivedSandboxesResponse, ListDirectoryResponse,
     ListProcessesResponse, ListSandboxPoolsResponse, ListSandboxesResponse, ListSnapshotsResponse,
     NetworkPolicyUpdate, OutputEvent, OutputResponse, ProcessInfo, RunProcessEvent,
-    SandboxAccepted, SandboxInfo, SandboxLogsResponse, SandboxPoolInfo, SandboxPoolRequest,
-    SandboxProcessLogFiltersResponse, SendSignalResponse, SignBlobRequest, SnapshotInfo,
-    SnapshotType, UpdateSandboxPoolRequest, UpdateSandboxRequest,
+    SandboxAccepted, SandboxCapability, SandboxInfo, SandboxLogsResponse, SandboxPoolInfo,
+    SandboxPoolRequest, SandboxProcessLogFiltersResponse, SendSignalResponse, SignBlobRequest,
+    SnapshotInfo, SnapshotType, UpdateSandboxPoolRequest, UpdateSandboxRequest,
 };
 
 pub const DEFAULT_SANDBOX_PROXY_URL: &str = "https://sandbox.tensorlake.ai";
@@ -131,6 +131,17 @@ fn validate_mount_snapshot_pins(mounts: &[FileSystemMount]) -> Result<(), SdkErr
                 mount.file_system_id, mount.mount_path
             )));
         }
+    }
+    Ok(())
+}
+
+fn validate_requested_capabilities(
+    capabilities: Option<&[SandboxCapability]>,
+) -> Result<(), SdkError> {
+    if capabilities.is_some_and(|values| values.contains(&SandboxCapability::Unknown)) {
+        return Err(SdkError::ClientError(
+            "unknown cannot be requested as a sandbox capability".into(),
+        ));
     }
     Ok(())
 }
@@ -457,6 +468,7 @@ impl SandboxesClient {
         &self,
         request: &CreateSandboxRequest,
     ) -> Result<Traced<CreateSandboxResponse>, SdkError> {
+        validate_requested_capabilities(request.capabilities.as_deref())?;
         validate_mount_snapshot_pins(&request.file_systems)?;
         validate_mount_owners(&request.file_systems)?;
         let uri = self.endpoint("sandboxes");
@@ -478,6 +490,7 @@ impl SandboxesClient {
         &self,
         request: &CreateSandboxRequest,
     ) -> Result<Traced<CreateSandboxResponse>, SdkError> {
+        validate_requested_capabilities(request.capabilities.as_deref())?;
         validate_mount_snapshot_pins(&request.file_systems)?;
         validate_mount_owners(&request.file_systems)?;
         let uri = self.endpoint("sandboxes");
@@ -516,6 +529,7 @@ impl SandboxesClient {
         &self,
         request: &CreateSandboxRequest,
     ) -> Result<Traced<SandboxAccepted>, SdkError> {
+        validate_requested_capabilities(request.capabilities.as_deref())?;
         validate_mount_snapshot_pins(&request.file_systems)?;
         validate_mount_owners(&request.file_systems)?;
         let request = CreateSandboxRequest {
@@ -1043,6 +1057,7 @@ impl SandboxesClient {
         request: &SandboxPoolRequest,
     ) -> Result<Traced<CreateSandboxPoolResponse>, SdkError> {
         self.create_pool_with_network(&CreateSandboxPoolRequest {
+            capabilities: None,
             pool: request.clone(),
             network: None,
         })
@@ -1054,6 +1069,7 @@ impl SandboxesClient {
         &self,
         request: &CreateSandboxPoolRequest,
     ) -> Result<Traced<CreateSandboxPoolResponse>, SdkError> {
+        validate_requested_capabilities(request.capabilities.as_deref())?;
         let uri = self.endpoint("sandbox-pools");
         let req = self
             .client
