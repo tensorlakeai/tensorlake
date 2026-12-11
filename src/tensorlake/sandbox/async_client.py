@@ -49,7 +49,6 @@ from .exceptions import (
     SandboxPending,
 )
 from .models import (
-    SandboxCapability,
     CLEAR_NETWORK_POLICY,
     ArchivedSandboxInfo,
     AsyncPendingSandbox,
@@ -68,6 +67,7 @@ from .models import (
     ListSandboxPoolsResponse,
     ListSnapshotsResponse,
     NetworkConfig,
+    SandboxCapability,
     SandboxInfo,
     SandboxLogLevel,
     SandboxLogsResponse,

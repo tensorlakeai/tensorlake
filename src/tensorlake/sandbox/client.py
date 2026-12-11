@@ -27,7 +27,6 @@ from .exceptions import (
     _format_error_details,
 )
 from .models import (
-    SandboxCapability,
     CLEAR_NETWORK_POLICY,
     ArchivedSandboxInfo,
     ClaimSandboxRequest,
@@ -48,6 +47,7 @@ from .models import (
     NetworkConfig,
     PendingSandbox,
     ResizeErrorReason,
+    SandboxCapability,
     SandboxInfo,
     SandboxLogLevel,
     SandboxLogsResponse,

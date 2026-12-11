@@ -24,7 +24,6 @@ from .exceptions import (
     SandboxPending,
 )
 from .models import (
-    SandboxCapability,
     CheckpointType,
     ClearNetworkPolicy,
     CommandExitReason,
@@ -48,6 +47,7 @@ from .models import (
     ProcessUser,
     ProcessUserSpec,
     RestartPolicyConfig,
+    SandboxCapability,
     SandboxInfo,
     SandboxLogLevel,
     SandboxLogsResponse,
