@@ -119,6 +119,28 @@ async fn create_queue_sends_wait_false_and_prints_the_id() {
     let sent = body(create);
     assert_eq!(sent["wait"], false);
     assert_eq!(sent["max_pending_secs"], 1800);
+    assert_eq!(sent.get("capabilities"), Some(&serde_json::Value::Null));
+}
+
+#[tokio::test]
+async fn create_forwards_explicit_capabilities_with_a_snapshot() {
+    let run = run_cli(
+        &[
+            "create",
+            "--snapshot",
+            "snap-1",
+            "--capability",
+            "nested-virt",
+            "--queue",
+        ],
+        vec![(202, accepted("sbx-queued"))],
+    )
+    .await;
+    assert!(run.output.status.success());
+    assert_eq!(run.requests.len(), 1);
+    let sent = body(&run.requests[0]);
+    assert_eq!(sent["snapshot_id"], "snap-1");
+    assert_eq!(sent["capabilities"], serde_json::json!(["nested-virt"]));
 }
 
 #[tokio::test]

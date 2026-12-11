@@ -568,7 +568,7 @@ export class SandboxClient {
       ...(options?.diskMb != null ? { disk_mb: options.diskMb } : {}),
       ...(gpuResources != null ? { gpus: gpuResources } : {}),
     };
-    const body: Record<string, unknown> = {};
+    const body: Record<string, unknown> = { capabilities: options?.capabilities ?? null };
     if (Object.keys(resources).length > 0) body.resources = resources;
 
     if (options?.image != null) body.image = options.image;
@@ -1167,6 +1167,7 @@ export class SandboxClient {
     const gpus = gpuRequest(options.gpu, options.gpus, options.gpuModel);
     const body: Record<string, unknown> = {
       image: options.image,
+      capabilities: options.capabilities ?? null,
       resources: {
         cpus: options.cpus ?? 1.0,
         memory_mb: options.memoryMb ?? 1024,
@@ -1335,6 +1336,9 @@ export class SandboxClient {
       options?.poolId != null ? null : (options?.name ?? null);
     const createStart = nowMs();
     let result: Traced<CreateSandboxResponse>;
+    if (options?.poolId != null && options.capabilities != null) {
+      throw new SandboxError("capabilities cannot be set when claiming from a pool");
+    }
     if (options?.poolId != null && options.autoResume != null) {
       throw new SandboxError("autoResume cannot be set when claiming from a pool");
     }

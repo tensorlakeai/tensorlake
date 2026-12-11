@@ -161,6 +161,7 @@ fn format_create_error(status: reqwest::StatusCode, body: &str) -> String {
 }
 
 pub struct CreateArgs<'a> {
+    pub capabilities: &'a [tensorlake::sandboxes::models::SandboxCapability],
     pub name: Option<&'a str>,
     pub cpus: Option<f64>,
     pub memory: Option<i64>,
@@ -265,6 +266,7 @@ fn parse_file_system_mounts(raw: &[String]) -> Result<Vec<serde_json::Value>> {
 
 pub async fn run(ctx: &CliContext, args: CreateArgs<'_>) -> Result<()> {
     let CreateArgs {
+        capabilities,
         name,
         cpus,
         memory,
@@ -300,6 +302,8 @@ pub async fn run(ctx: &CliContext, args: CreateArgs<'_>) -> Result<()> {
         snapshot_id,
         image_name,
     );
+    body["capabilities"] =
+        serde_json::to_value((!capabilities.is_empty()).then_some(capabilities))?;
     if let Some(n) = name {
         body["name"] = serde_json::Value::String(n.to_string());
     }

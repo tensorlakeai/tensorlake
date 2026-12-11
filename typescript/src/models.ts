@@ -195,7 +195,10 @@ export interface ClaimSandboxOptions {
 
 // --- Sandbox lifecycle ---
 
+export type SandboxCapability = "nested-virt";
+
 export interface CreateSandboxOptions {
+  capabilities?: SandboxCapability[] | null;
   /** Allow proxy traffic to wake a suspended sandbox (default true). False requires a named sandbox. */
   autoResume?: boolean;
   /** Optional sandbox image name. GPU sandboxes require a CAS image; when omitted with a GPU request, Tensorlake uses the server's configured GPU default. */
@@ -311,6 +314,7 @@ export interface UpdateSandboxOptions extends ResourceResizeWaitOptions {
  * `create({ wait: false })` for a `PendingSandbox` handle.
  */
 export interface CreateSandboxResponse {
+  capabilities?: SandboxCapability[];
   sandboxId: string;
   status: SandboxStatus;
   reason?: string;
@@ -331,6 +335,7 @@ export interface CreateSandboxResponse {
  * create's shape instead, so `state` may already be `running`.
  */
 export interface PendingSandboxRecord {
+  capabilities?: SandboxCapability[];
   sandboxId: string;
   name?: string;
   state: SandboxStatus;
@@ -382,6 +387,7 @@ export interface CopySandboxResponse {
 }
 
 export interface SandboxInfo {
+  capabilities?: SandboxCapability[];
   /** Whether proxy traffic may wake this sandbox; defaults to true on older servers. */
   autoResume: boolean;
   /**
@@ -456,6 +462,7 @@ export interface CreateSnapshotResponse {
 }
 
 export interface SnapshotInfo {
+  capabilities?: SandboxCapability[];
   snapshotId: string;
   namespace: string;
   sandboxId: string;
@@ -540,6 +547,7 @@ export interface SandboxProcessLogFiltersResponse {
 // --- Pools ---
 
 export interface CreatePoolOptions {
+  capabilities?: SandboxCapability[] | null;
   /** Sandbox image name, such as `tensorlake/ubuntu-minimal` or a registered Sandbox Image. */
   image: string;
   cpus?: number;
@@ -598,6 +606,7 @@ export interface PoolContainerInfo {
 }
 
 export interface SandboxPoolInfo {
+  capabilities?: SandboxCapability[];
   poolId: string;
   namespace: string;
   /** Sandbox image name backing the pool. */

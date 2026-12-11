@@ -440,9 +440,13 @@ class FileSystem(BaseModel):
 
 # --- Request models ---
 
+SandboxCapability = Literal["nested-virt"]
+
 
 class CreateSandboxRequest(BaseModel):
     """Request payload for creating a sandbox."""
+
+    capabilities: list[SandboxCapability] | None = None
 
     auto_resume: bool | None = None
 
@@ -534,6 +538,8 @@ class UpdateSandboxRequest(BaseModel):
 class SandboxPoolRequest(BaseModel):
     """Request payload for creating or updating a sandbox pool."""
 
+    capabilities: list[SandboxCapability] | None = None
+
     image: str
     resources: CreateSandboxResources
     timeout_secs: int = 0
@@ -558,6 +564,8 @@ class PendingSandbox(BaseModel):
     A server that predates ``wait=False`` answers the blocking create's
     shape instead, so ``state`` may already be ``running``.
     """
+
+    capabilities: list[SandboxCapability] | None = None
 
     sandbox_id: str
     name: str | None = None
@@ -698,6 +706,8 @@ class CreateSandboxResponse(BaseModel):
     sandbox, or ``create(..., wait=False)`` for a :class:`PendingSandbox`.
     """
 
+    capabilities: list[SandboxCapability] | None = None
+
     sandbox_id: str
     status: SandboxStatus = Field(validation_alias=AliasChoices("status", "state"))
     reason: str | None = None
@@ -719,6 +729,8 @@ class CopiedSandboxResponse(BaseModel):
     as a raw server string instead of the normal ``SandboxStatus`` enum.
     """
 
+    capabilities: list[SandboxCapability] | None = None
+
     sandbox_id: str
     status: str
     reason: str | None = None
@@ -739,6 +751,8 @@ class CopySandboxResponse(BaseModel):
 
 class SandboxInfo(BaseModel):
     """Full sandbox information."""
+
+    capabilities: list[SandboxCapability] | None = None
 
     auto_resume: bool = True
 
@@ -868,6 +882,8 @@ class SandboxPoolInfo(BaseModel):
     from ``list_pools`` or ``update_pool``.
     """
 
+    capabilities: list[SandboxCapability] | None = None
+
     pool_id: str = Field(alias="id")
     namespace: str
     image: str
@@ -934,6 +950,8 @@ class CreateSnapshotResponse(_SnapshotResponse):
 
 class SnapshotInfo(_SnapshotResponse):
     """Full snapshot information."""
+
+    capabilities: list[SandboxCapability] | None = None
 
     snapshot_id: str = Field(alias="id")
     namespace: str

@@ -372,6 +372,7 @@ async fn pool_network_policy_is_sent_and_preserved_on_update() {
 
     sandboxes
         .create_pool_with_network(&CreateSandboxPoolRequest {
+            capabilities: None,
             pool: SandboxPoolRequest {
                 image: Some("alpine".to_string()),
                 resources: CreateSandboxResources {
@@ -615,6 +616,7 @@ fn network_policy_update_wire_shapes() {
 #[test]
 fn create_pool_wire_round_trips_with_arbitrary_precision() {
     let request = CreateSandboxPoolRequest {
+        capabilities: None,
         pool: SandboxPoolRequest {
             image: Some("alpine".to_string()),
             resources: CreateSandboxResources {
@@ -823,6 +825,7 @@ fn request_body(request: &str) -> &str {
 
 fn create_request() -> CreateSandboxRequest {
     CreateSandboxRequest {
+        capabilities: None,
         auto_resume: None,
         image: Some("tensorlake/ubuntu-minimal".to_string()),
         resources: CreateSandboxResources::default(),
@@ -889,6 +892,7 @@ async fn blocking_create_omits_wait_and_an_unset_bound() {
     sandboxes.create(&request).await.expect("create");
     let requests = server.await.expect("server join");
     let body = request_body(&requests[0]);
+    assert!(body.contains("\"capabilities\":null"), "{body}");
     assert!(!body.contains("\"wait\""), "{body}");
     assert!(!body.contains("max_pending_secs"), "{body}");
     assert!(!body.contains("allow_unauthenticated_access"), "{body}");

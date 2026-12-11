@@ -191,6 +191,7 @@ export type {
   CreateSandboxResponse,
   PendingSandboxRecord,
   ReadyOptions,
+  SandboxCapability,
   SandboxInfo,
   SandboxPortAccess,
   ArchivedSandboxInfo,

@@ -519,6 +519,7 @@ impl SandboxesClient {
         validate_mount_snapshot_pins(&request.file_systems)?;
         validate_mount_owners(&request.file_systems)?;
         let request = CreateSandboxRequest {
+            capabilities: None,
             wait: Some(false),
             ..request.clone()
         };
@@ -1043,6 +1044,7 @@ impl SandboxesClient {
         request: &SandboxPoolRequest,
     ) -> Result<Traced<CreateSandboxPoolResponse>, SdkError> {
         self.create_pool_with_network(&CreateSandboxPoolRequest {
+            capabilities: None,
             pool: request.clone(),
             network: None,
         })

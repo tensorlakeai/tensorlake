@@ -332,8 +332,29 @@ pub struct FileSystemMount {
     pub owner: Option<String>,
 }
 
+/// A guest capability selected when a sandbox is created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxCapability {
+    NestedVirt,
+}
+
+impl std::str::FromStr for SandboxCapability {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "nested-virt" => Ok(Self::NestedVirt),
+            _ => Err("supported sandbox capability: nested-virt"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateSandboxRequest {
+    /// None is serialized as null to select the server's create default.
+    #[serde(default)]
+    pub capabilities: Option<Vec<SandboxCapability>>,
     /// Whether proxy traffic may wake a suspended sandbox. False requires a name.
     /// Omitted on create defaults to true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -473,6 +494,7 @@ pub struct SandboxPoolRequest {
 /// A pool creation request with an optional container network policy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateSandboxPoolRequest {
+    pub capabilities: Option<Vec<SandboxCapability>>,
     pub pool: SandboxPoolRequest,
     pub network: Option<NetworkConfig>,
 }
@@ -493,6 +515,7 @@ impl Serialize for CreateSandboxPoolRequest {
             image: Option<&'a str>,
             resources: &'a CreateSandboxResources,
             timeout_secs: i64,
+            capabilities: Option<&'a [SandboxCapability]>,
             #[serde(skip_serializing_if = "Option::is_none")]
             entrypoint: Option<&'a Vec<String>>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -507,6 +530,7 @@ impl Serialize for CreateSandboxPoolRequest {
             image: self.pool.image.as_deref(),
             resources: &self.pool.resources,
             timeout_secs: self.pool.timeout_secs,
+            capabilities: self.capabilities.as_deref(),
             entrypoint: self.pool.entrypoint.as_ref(),
             max_containers: self.pool.max_containers,
             warm_containers: self.pool.warm_containers,
@@ -527,6 +551,7 @@ impl<'de> Deserialize<'de> for CreateSandboxPoolRequest {
             resources: CreateSandboxResources,
             #[serde(default)]
             timeout_secs: i64,
+            capabilities: Option<Vec<SandboxCapability>>,
             entrypoint: Option<Vec<String>>,
             max_containers: Option<i64>,
             warm_containers: Option<i64>,
@@ -544,6 +569,7 @@ impl<'de> Deserialize<'de> for CreateSandboxPoolRequest {
                 warm_containers: wire.warm_containers,
             },
             network: wire.network,
+            capabilities: wire.capabilities,
         })
     }
 }
@@ -678,6 +704,8 @@ impl<'de> Deserialize<'de> for UpdateSandboxPoolRequest {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateSandboxResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<SandboxCapability>>,
     pub sandbox_id: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -715,6 +743,8 @@ fn default_pending_state() -> String {
 /// `state` and the routing fields are kept when present.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SandboxAccepted {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<SandboxCapability>>,
     pub sandbox_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -744,6 +774,8 @@ fn default_auto_resume() -> bool {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SandboxInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<SandboxCapability>>,
     /// Whether proxy traffic may wake this sandbox. Older servers default to true.
     #[serde(default = "default_auto_resume")]
     pub auto_resume: bool,
@@ -864,6 +896,8 @@ pub struct PoolContainerInfo {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SandboxPoolInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<SandboxCapability>>,
     #[serde(alias = "id", alias = "pool_id")]
     pub pool_id: String,
     pub namespace: String,
@@ -913,6 +947,8 @@ pub struct CreateSnapshotResponse {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<SandboxCapability>>,
     #[serde(alias = "id", alias = "snapshot_id")]
     pub snapshot_id: String,
     pub namespace: String,

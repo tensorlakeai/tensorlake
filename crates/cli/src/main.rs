@@ -1011,6 +1011,10 @@ enum SbxCommands {
         /// characters are rejected (ambiguous with sandbox IDs).
         name: Option<String>,
 
+        /// Guest capability to enable. Repeat for each capability.
+        #[arg(long = "capability")]
+        capabilities: Vec<tensorlake::sandboxes::models::SandboxCapability>,
+
         /// Number of CPUs (default: 1.0 for new sandboxes, inherited for snapshot restores)
         #[arg(short, long)]
         cpus: Option<f64>,
@@ -2428,6 +2432,7 @@ async fn run_command(
                         commands::sbx::terminate::run(ctx, &sandbox_ids).await
                     }
                     SbxCommands::Create {
+                        capabilities,
                         name,
                         cpus,
                         memory,
@@ -2462,6 +2467,7 @@ async fn run_command(
                         commands::sbx::create::run(
                             ctx,
                             commands::sbx::create::CreateArgs {
+                                capabilities: &capabilities,
                                 name: name.as_deref(),
                                 cpus,
                                 memory,
