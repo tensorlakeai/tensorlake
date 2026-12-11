@@ -1308,22 +1308,27 @@ describe("SandboxClient", () => {
   });
 
   describe("copy", () => {
-    it("live-copies a sandbox and maps partial failures", async () => {
+    it("live-copies a sandbox and maps capabilities and partial failures", async () => {
       const copySandbox = vi.fn(async (sandboxId: string, times: number) => {
         expect(sandboxId).toBe("sbx-1");
-        expect(times).toBe(2);
+        expect(times).toBe(3);
         return {
           traceId: "trace-copy",
           json: JSON.stringify({
             source_sandbox_id: "sbx-1",
             sandboxes: [
-              { sandbox_id: "copy-1", status: "running" },
+              {
+                sandbox_id: "copy-1",
+                status: "running",
+                capabilities: ["nested-virt", "future-cap"],
+              },
               {
                 sandbox_id: "copy-2",
                 status: "failed",
                 reason: "ConfigurationError",
                 error_details: "Cannot mount /tools: conflicting registration",
               },
+              { sandbox_id: "copy-3", status: "running", capabilities: [] },
             ],
           }),
         };
@@ -1334,19 +1339,25 @@ describe("SandboxClient", () => {
 
       const client = SandboxClient.forLocalhost();
       const response = await client.copy("sbx-1", {
-        times: 2,
+        times: 3,
         requestTimeout: 12,
       });
 
       expect(response.sourceSandboxId).toBe("sbx-1");
       expect(response.sandboxes[0].sandboxId).toBe("copy-1");
       expect(response.sandboxes[0].status).toBe("running");
+      expect(response.sandboxes[0].capabilities).toEqual([
+        SandboxCapability.NESTED_VIRT,
+        SandboxCapability.UNKNOWN,
+      ]);
       expect(response.sandboxes[1].sandboxId).toBe("copy-2");
       expect(response.sandboxes[1].status).toBe("failed");
       expect(response.sandboxes[1].reason).toBe("ConfigurationError");
       expect(response.sandboxes[1].errorDetails).toBe(
         "Cannot mount /tools: conflicting registration",
       );
+      expect(response.sandboxes[1].capabilities).toBeUndefined();
+      expect(response.sandboxes[2].capabilities).toEqual([]);
       expect(response.traceId).toBeDefined();
       client.close();
     });

@@ -374,6 +374,7 @@ export interface CopySandboxOptions {
 
 export interface CopiedSandboxResponse {
   sandboxId: string;
+  capabilities?: SandboxCapability[];
   /** Raw server status. Partial copy responses can include statuses such as `"failed"`. */
   status: string;
   reason?: string;

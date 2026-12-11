@@ -19,6 +19,7 @@ import {
 import {
   type ArchivedSandboxInfo,
   type AttachFileSystemOptions,
+  type CopiedSandboxResponse,
   type CopySandboxOptions,
   type CopySandboxResponse,
   type ClaimSandboxOptions,
@@ -1068,11 +1069,21 @@ export class SandboxClient {
       throw new SandboxError("times must be a positive integer");
     }
     const client = this.withRequestTimeout(options?.requestTimeout);
-    return client.tracedJson<CopySandboxResponse>(
+    const { traceId, json } = await callNative(
       () => client.native.copySandbox(sandboxId, times),
-      "sandboxId",
       { sandboxId, notFoundKind: "sandbox" },
     );
+    const parsed = JSON.parse(json) as {
+      source_sandbox_id: string;
+      sandboxes: unknown[];
+    };
+    return {
+      sourceSandboxId: parsed.source_sandbox_id,
+      sandboxes: parsed.sandboxes.map((sandbox) =>
+        parseResponse<CopiedSandboxResponse>(sandbox, "sandboxId"),
+      ),
+      traceId,
+    };
   }
 
   // --- Snapshots ---
