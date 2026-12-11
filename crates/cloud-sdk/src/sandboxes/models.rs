@@ -1415,7 +1415,7 @@ mod tests {
         assert!(request.resources.is_empty());
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
-            serde_json::json!({"snapshot_id": "snap-memory"})
+            serde_json::json!({"snapshot_id": "snap-memory", "capabilities": null})
         );
 
         let cpu_override: CreateSandboxRequest = serde_json::from_value(serde_json::json!({
