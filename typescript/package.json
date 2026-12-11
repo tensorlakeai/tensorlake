@@ -1,6 +1,6 @@
 {
   "name": "@tensorlakeai/tensorlake",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "TensorLake SDK for sandboxes and cloud services",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -77,12 +77,12 @@
     "ws": "^8.20.0"
   },
   "optionalDependencies": {
-    "@tensorlakeai/native-darwin-arm64": "0.6.1",
-    "@tensorlakeai/native-linux-arm64-gnu": "0.6.1",
-    "@tensorlakeai/native-linux-arm64-musl": "0.6.1",
-    "@tensorlakeai/native-linux-x64-gnu": "0.6.1",
-    "@tensorlakeai/native-linux-x64-musl": "0.6.1",
-    "@tensorlakeai/native-win32-x64": "0.6.1"
+    "@tensorlakeai/native-darwin-arm64": "0.6.2",
+    "@tensorlakeai/native-linux-arm64-gnu": "0.6.2",
+    "@tensorlakeai/native-linux-arm64-musl": "0.6.2",
+    "@tensorlakeai/native-linux-x64-gnu": "0.6.2",
+    "@tensorlakeai/native-linux-x64-musl": "0.6.2",
+    "@tensorlakeai/native-win32-x64": "0.6.2"
   },
   "overrides": {
     "minimatch@>=7 <11.0.1": "^11.0.1",
