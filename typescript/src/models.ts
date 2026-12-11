@@ -314,7 +314,7 @@ export interface UpdateSandboxOptions extends ResourceResizeWaitOptions {
  * `create({ wait: false })` for a `PendingSandbox` handle.
  */
 export interface CreateSandboxResponse {
-  capabilities?: SandboxCapability[];
+  capabilities?: string[];
   sandboxId: string;
   status: SandboxStatus;
   reason?: string;
@@ -335,7 +335,7 @@ export interface CreateSandboxResponse {
  * create's shape instead, so `state` may already be `running`.
  */
 export interface PendingSandboxRecord {
-  capabilities?: SandboxCapability[];
+  capabilities?: string[];
   sandboxId: string;
   name?: string;
   state: SandboxStatus;
@@ -387,7 +387,7 @@ export interface CopySandboxResponse {
 }
 
 export interface SandboxInfo {
-  capabilities?: SandboxCapability[];
+  capabilities?: string[];
   /** Whether proxy traffic may wake this sandbox; defaults to true on older servers. */
   autoResume: boolean;
   /**
@@ -462,7 +462,7 @@ export interface CreateSnapshotResponse {
 }
 
 export interface SnapshotInfo {
-  capabilities?: SandboxCapability[];
+  capabilities?: string[];
   snapshotId: string;
   namespace: string;
   sandboxId: string;
@@ -606,7 +606,7 @@ export interface PoolContainerInfo {
 }
 
 export interface SandboxPoolInfo {
-  capabilities?: SandboxCapability[];
+  capabilities?: string[];
   poolId: string;
   namespace: string;
   /** Sandbox image name backing the pool. */

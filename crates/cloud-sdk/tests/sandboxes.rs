@@ -883,7 +883,10 @@ async fn create_no_wait_sends_wait_false_and_returns_the_acknowledgement() {
 #[tokio::test]
 async fn queued_create_forwards_explicit_capability_arrays() {
     let (url, server) = scripted_server(vec![
-        (202, r#"{"sandbox_id":"sbx-1","state":"pending"}"#),
+        (
+            202,
+            r#"{"sandbox_id":"sbx-1","state":"pending","capabilities":["nested-virt","future-capability"]}"#,
+        ),
         (
             400,
             r#"{"message":"capabilities cannot be set with a full snapshot"}"#,
@@ -897,10 +900,17 @@ async fn queued_create_forwards_explicit_capability_arrays() {
         r#"{"image":"nested-virt","capabilities":["nested-virt"],"wait":true}"#,
     )
     .expect("create payload");
-    sandboxes
+    let accepted = sandboxes
         .create_no_wait(&create)
         .await
         .expect("queued create is acknowledged");
+    assert_eq!(
+        accepted.capabilities,
+        Some(vec![
+            "nested-virt".to_owned(),
+            "future-capability".to_owned()
+        ])
+    );
     let restore = serde_json::from_str(r#"{"snapshot_id":"snap-1","capabilities":[]}"#)
         .expect("restore payload");
     let error = sandboxes
@@ -923,6 +933,20 @@ async fn queued_create_forwards_explicit_capability_arrays() {
         assert_eq!(body["wait"], false);
         assert_eq!(body["capabilities"], expected);
     }
+}
+
+#[test]
+fn sandbox_capability_names_survive_responses_and_requests_stay_strict() {
+    let body = r#"{"id":"sbx-1","namespace":"default","status":"running","resources":{"cpus":1,"memory_mb":512,"disk_mb":1024},"capabilities":["future-capability"]}"#;
+    let info: tensorlake::sandboxes::models::SandboxInfo =
+        serde_json::from_str(body).expect("sandbox info with a future capability");
+    assert_eq!(info.capabilities, Some(vec!["future-capability".into()]));
+    assert!(
+        serde_json::from_str::<CreateSandboxRequest>(
+            r#"{"image":"test","capabilities":["future-capability"]}"#
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
