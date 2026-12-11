@@ -42,6 +42,7 @@ import {
   type SandboxPoolInfo,
   type SandboxProcessLogFiltersResponse,
   SandboxStatus,
+  SandboxCapability,
   isSandboxPending,
   type SnapshotAndWaitOptions,
   type SnapshotInfo,
@@ -63,6 +64,16 @@ import { explicitProxyUrlOverride } from "./url.js";
 /** Seconds between `GET /sandboxes/{id}` polls while waiting for a sandbox to run (ADR 0086). */
 export const DEFAULT_WAIT_POLL_INTERVAL_SEC = 2;
 
+function parseResponse<T>(raw: unknown, idField?: string): T {
+  const response = fromSnakeKeys(raw, idField) as Record<string, unknown> | null;
+  if (Array.isArray(response?.capabilities)) {
+    response.capabilities = response.capabilities.map((value) =>
+      enumValue(SandboxCapability, value),
+    );
+  }
+  return response as T;
+}
+
 function parseSnapshot<T extends CreateSnapshotResponse>(raw: Record<string, unknown>): T {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     throw new SandboxError("Invalid snapshot response: expected an object");
@@ -71,7 +82,7 @@ function parseSnapshot<T extends CreateSnapshotResponse>(raw: Record<string, unk
     throw new SandboxError("Invalid snapshot response: missing status");
   }
   return withRaw({
-    ...fromSnakeKeys(raw, "snapshotId") as Record<string, unknown>,
+    ...parseResponse<Record<string, unknown>>(raw, "snapshotId"),
     status: enumValue(SnapshotStatus, raw.status),
   } as T, raw);
 }
@@ -320,7 +331,7 @@ export class SandboxClient {
     context?: NativeErrorContext,
   ): Promise<Traced<T>> {
     const { traceId, json } = await callNative(fn, context);
-    return Object.assign(fromSnakeKeys(JSON.parse(json), idField) as T, {
+    return Object.assign(parseResponse<T>(JSON.parse(json), idField), {
       traceId,
     }) as Traced<T>;
   }
@@ -332,7 +343,7 @@ export class SandboxClient {
     context?: NativeErrorContext,
   ): Promise<T> {
     const { json } = await callNative(fn, context);
-    return fromSnakeKeys(JSON.parse(json), idField) as T;
+    return parseResponse<T>(JSON.parse(json), idField);
   }
 
   // --- Sandbox CRUD ---
@@ -630,7 +641,7 @@ export class SandboxClient {
       sandboxes?: Record<string, unknown>[];
     };
     const sandboxes = (parsed.sandboxes ?? []).map(
-      (s) => fromSnakeKeys(s, "sandboxId") as SandboxInfo,
+      (s) => parseResponse<SandboxInfo>(s, "sandboxId"),
     );
     return Object.assign(sandboxes, { traceId });
   }
@@ -657,7 +668,7 @@ export class SandboxClient {
       next_cursor?: string;
     };
     const sandboxes = (parsed.sandboxes ?? []).map(
-      (s) => fromSnakeKeys(s, "sandboxId") as ArchivedSandboxInfo,
+      (s) => parseResponse<ArchivedSandboxInfo>(s, "sandboxId"),
     );
     const response: ListArchivedSandboxesResponse = {
       sandboxes,
@@ -1204,7 +1215,7 @@ export class SandboxClient {
     const { traceId, json } = await callNative(() => this.native.listPools());
     const parsed = JSON.parse(json) as { pools?: Record<string, unknown>[] };
     const pools = (parsed.pools ?? []).map(
-      (p) => fromSnakeKeys(p, "poolId") as SandboxPoolInfo,
+      (p) => parseResponse<SandboxPoolInfo>(p, "poolId"),
     );
     return Object.assign(pools, { traceId });
   }

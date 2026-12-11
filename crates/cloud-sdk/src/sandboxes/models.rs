@@ -337,6 +337,9 @@ pub struct FileSystemMount {
 #[serde(rename_all = "kebab-case")]
 pub enum SandboxCapability {
     NestedVirt,
+    /// A capability this SDK version does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 impl std::str::FromStr for SandboxCapability {
@@ -705,7 +708,7 @@ impl<'de> Deserialize<'de> for UpdateSandboxPoolRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateSandboxResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<Vec<String>>,
+    pub capabilities: Option<Vec<SandboxCapability>>,
     pub sandbox_id: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -744,7 +747,7 @@ fn default_pending_state() -> String {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SandboxAccepted {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<Vec<String>>,
+    pub capabilities: Option<Vec<SandboxCapability>>,
     pub sandbox_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -775,7 +778,7 @@ fn default_auto_resume() -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SandboxInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<Vec<String>>,
+    pub capabilities: Option<Vec<SandboxCapability>>,
     /// Whether proxy traffic may wake this sandbox. Older servers default to true.
     #[serde(default = "default_auto_resume")]
     pub auto_resume: bool,
@@ -897,7 +900,7 @@ pub struct PoolContainerInfo {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SandboxPoolInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<Vec<String>>,
+    pub capabilities: Option<Vec<SandboxCapability>>,
     #[serde(alias = "id", alias = "pool_id")]
     pub pool_id: String,
     pub namespace: String,
@@ -948,7 +951,7 @@ pub struct CreateSnapshotResponse {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<Vec<String>>,
+    pub capabilities: Option<Vec<SandboxCapability>>,
     #[serde(alias = "id", alias = "snapshot_id")]
     pub snapshot_id: String,
     pub namespace: String,

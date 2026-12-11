@@ -9,7 +9,7 @@ import {
 import { SandboxClient } from "../src/client.js";
 import { PendingSandbox } from "../src/pending-sandbox.js";
 import { Sandbox } from "../src/sandbox.js";
-import { type GpuModel, SandboxStatus, SnapshotStatus } from "../src/models.js";
+import { type GpuModel, SandboxCapability, SandboxStatus, SnapshotStatus } from "../src/models.js";
 import { clearNativeStub, installNativeStub } from "./native-stub.js";
 
 /** Build the native error a non-2xx HTTP response now surfaces from Rust. */
@@ -38,6 +38,38 @@ describe("SandboxClient", () => {
       expect(client).toBeInstanceOf(SandboxClient);
       client.close();
     });
+  });
+
+  it("maps unrecognized capability names from native responses", async () => {
+    const capabilities = ["nested-virt", "future-cap"];
+    const response = (extra: object) => ({
+      traceId: "t",
+      json: JSON.stringify({ ...extra, capabilities }),
+    });
+    installNativeStub({
+      client: {
+        createSandbox: vi.fn(async () => response({ sandbox_id: "sbx", status: "running" })),
+        getSandbox: vi.fn(async () => response({ id: "sbx", status: "running" })),
+        getPool: vi.fn(async () => response({ id: "pool" })),
+        getSnapshot: vi.fn(async () => response({ id: "snap", status: "completed" })),
+        listSandboxes: vi.fn(async () => response({
+          sandboxes: [{ id: "sbx", status: "running", capabilities }],
+        })),
+        listPools: vi.fn(async () => response({ pools: [{ id: "pool", capabilities }] })),
+      },
+    });
+    const client = SandboxClient.forLocalhost();
+    try {
+      const expected = [SandboxCapability.NESTED_VIRT, SandboxCapability.UNKNOWN];
+      expect((await client.create()).capabilities).toEqual(expected);
+      expect((await client.get("sbx")).capabilities).toEqual(expected);
+      expect((await client.list())[0].capabilities).toEqual(expected);
+      expect((await client.getPool("pool")).capabilities).toEqual(expected);
+      expect((await client.listPools())[0].capabilities).toEqual(expected);
+      expect((await client.getSnapshot("snap")).capabilities).toEqual(expected);
+    } finally {
+      client.close();
+    }
   });
 
   describe("create", () => {

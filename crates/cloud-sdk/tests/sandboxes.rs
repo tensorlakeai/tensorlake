@@ -7,7 +7,7 @@ use tensorlake::{
         models::{
             ClaimSandboxRequest, CreateSandboxPoolRequest, CreateSandboxRequest,
             CreateSandboxResources, FileSystemMount, GpuModel, GpuRequest, NetworkConfig,
-            NetworkPolicyUpdate, SandboxPoolRequest, UpdateSandboxPoolRequest,
+            NetworkPolicyUpdate, SandboxCapability, SandboxPoolRequest, UpdateSandboxPoolRequest,
             UpdateSandboxRequest,
         },
     },
@@ -907,8 +907,8 @@ async fn queued_create_forwards_explicit_capability_arrays() {
     assert_eq!(
         accepted.capabilities,
         Some(vec![
-            "nested-virt".to_owned(),
-            "future-capability".to_owned()
+            SandboxCapability::NestedVirt,
+            SandboxCapability::Unknown
         ])
     );
     let restore = serde_json::from_str(r#"{"snapshot_id":"snap-1","capabilities":[]}"#)
@@ -936,17 +936,47 @@ async fn queued_create_forwards_explicit_capability_arrays() {
 }
 
 #[test]
-fn sandbox_capability_names_survive_responses_and_requests_stay_strict() {
-    let body = r#"{"id":"sbx-1","namespace":"default","status":"running","resources":{"cpus":1,"memory_mb":512,"disk_mb":1024},"capabilities":["future-capability"]}"#;
+fn sandbox_capability_responses_map_future_values_to_unknown() {
+    let body = r#"{"id":"sbx-1","namespace":"default","status":"running","resources":{"cpus":1,"memory_mb":512,"disk_mb":1024},"capabilities":["nested-virt","future-cap"]}"#;
     let info: tensorlake::sandboxes::models::SandboxInfo =
         serde_json::from_str(body).expect("sandbox info with a future capability");
-    assert_eq!(info.capabilities, Some(vec!["future-capability".into()]));
-    assert!(
-        serde_json::from_str::<CreateSandboxRequest>(
-            r#"{"image":"test","capabilities":["future-capability"]}"#
-        )
-        .is_err()
+    assert_eq!(
+        info.capabilities,
+        Some(vec![
+            SandboxCapability::NestedVirt,
+            SandboxCapability::Unknown
+        ])
     );
+    let serialized = serde_json::to_value(info).unwrap();
+    assert_eq!(
+        serialized["capabilities"],
+        serde_json::json!(["nested-virt", "unknown"])
+    );
+    assert!("unknown".parse::<SandboxCapability>().is_err());
+    assert!("future-cap".parse::<SandboxCapability>().is_err());
+}
+
+#[tokio::test]
+async fn sandbox_and_pool_create_reject_unknown_capabilities_before_sending() {
+    let client = ClientBuilder::new("http://127.0.0.1:9").build().unwrap();
+    let sandboxes = SandboxesClient::new(client, "default", true);
+    let request = serde_json::from_str(r#"{"image":"test","capabilities":["unknown"]}"#).unwrap();
+    let pool: CreateSandboxPoolRequest = serde_json::from_str(
+        r#"{"image":"test","capabilities":["future-cap"],"resources":{"cpus":1,"memory_mb":512,"disk_mb":1024}}"#,
+    )
+    .unwrap();
+    let errors = [
+        sandboxes.create(&request).await.unwrap_err(),
+        sandboxes.create_and_wait(&request).await.unwrap_err(),
+        sandboxes.create_no_wait(&request).await.unwrap_err(),
+        sandboxes.create_pool_with_network(&pool).await.unwrap_err(),
+    ];
+    for error in errors {
+        assert!(
+            matches!(error, SdkError::ClientError(ref message) if message.contains("unknown cannot be requested")),
+            "{error:?}"
+        );
+    }
 }
 
 #[tokio::test]

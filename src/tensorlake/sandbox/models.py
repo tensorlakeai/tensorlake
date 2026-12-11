@@ -440,7 +440,22 @@ class FileSystem(BaseModel):
 
 # --- Request models ---
 
-SandboxCapability = Literal["nested-virt"]
+
+class SandboxCapability(ResponseEnum):
+    NESTED_VIRT = "nested-virt"
+    UNKNOWN = "unknown"
+    """A capability this SDK version does not know."""
+
+
+def _capabilities(value: object) -> object:
+    if isinstance(value, list):
+        return [SandboxCapability.from_response(item) for item in value]
+    return value
+
+
+ResponseCapabilities = Annotated[
+    list[SandboxCapability] | None, BeforeValidator(_capabilities)
+]
 
 
 class CreateSandboxRequest(BaseModel):
@@ -565,7 +580,7 @@ class PendingSandbox(BaseModel):
     shape instead, so ``state`` may already be ``running``.
     """
 
-    capabilities: list[str] | None = None
+    capabilities: ResponseCapabilities = None
 
     sandbox_id: str
     name: str | None = None
@@ -706,7 +721,7 @@ class CreateSandboxResponse(BaseModel):
     sandbox, or ``create(..., wait=False)`` for a :class:`PendingSandbox`.
     """
 
-    capabilities: list[str] | None = None
+    capabilities: ResponseCapabilities = None
 
     sandbox_id: str
     status: SandboxStatus = Field(validation_alias=AliasChoices("status", "state"))
@@ -729,7 +744,7 @@ class CopiedSandboxResponse(BaseModel):
     as a raw server string instead of the normal ``SandboxStatus`` enum.
     """
 
-    capabilities: list[str] | None = None
+    capabilities: ResponseCapabilities = None
 
     sandbox_id: str
     status: str
@@ -752,7 +767,7 @@ class CopySandboxResponse(BaseModel):
 class SandboxInfo(BaseModel):
     """Full sandbox information."""
 
-    capabilities: list[str] | None = None
+    capabilities: ResponseCapabilities = None
 
     auto_resume: bool = True
 
@@ -882,7 +897,7 @@ class SandboxPoolInfo(BaseModel):
     from ``list_pools`` or ``update_pool``.
     """
 
-    capabilities: list[str] | None = None
+    capabilities: ResponseCapabilities = None
 
     pool_id: str = Field(alias="id")
     namespace: str
@@ -951,7 +966,7 @@ class CreateSnapshotResponse(_SnapshotResponse):
 class SnapshotInfo(_SnapshotResponse):
     """Full snapshot information."""
 
-    capabilities: list[str] | None = None
+    capabilities: ResponseCapabilities = None
 
     snapshot_id: str = Field(alias="id")
     namespace: str

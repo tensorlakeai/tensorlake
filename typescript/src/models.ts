@@ -195,7 +195,11 @@ export interface ClaimSandboxOptions {
 
 // --- Sandbox lifecycle ---
 
-export type SandboxCapability = "nested-virt";
+export enum SandboxCapability {
+  NESTED_VIRT = "nested-virt",
+  /** A capability this SDK version does not know. */
+  UNKNOWN = "unknown",
+}
 
 export interface CreateSandboxOptions {
   capabilities?: SandboxCapability[] | null;
@@ -314,7 +318,7 @@ export interface UpdateSandboxOptions extends ResourceResizeWaitOptions {
  * `create({ wait: false })` for a `PendingSandbox` handle.
  */
 export interface CreateSandboxResponse {
-  capabilities?: string[];
+  capabilities?: SandboxCapability[];
   sandboxId: string;
   status: SandboxStatus;
   reason?: string;
@@ -335,7 +339,7 @@ export interface CreateSandboxResponse {
  * create's shape instead, so `state` may already be `running`.
  */
 export interface PendingSandboxRecord {
-  capabilities?: string[];
+  capabilities?: SandboxCapability[];
   sandboxId: string;
   name?: string;
   state: SandboxStatus;
@@ -387,7 +391,7 @@ export interface CopySandboxResponse {
 }
 
 export interface SandboxInfo {
-  capabilities?: string[];
+  capabilities?: SandboxCapability[];
   /** Whether proxy traffic may wake this sandbox; defaults to true on older servers. */
   autoResume: boolean;
   /**
@@ -462,7 +466,7 @@ export interface CreateSnapshotResponse {
 }
 
 export interface SnapshotInfo {
-  capabilities?: string[];
+  capabilities?: SandboxCapability[];
   snapshotId: string;
   namespace: string;
   sandboxId: string;
@@ -606,7 +610,7 @@ export interface PoolContainerInfo {
 }
 
 export interface SandboxPoolInfo {
-  capabilities?: string[];
+  capabilities?: SandboxCapability[];
   poolId: string;
   namespace: string;
   /** Sandbox image name backing the pool. */
