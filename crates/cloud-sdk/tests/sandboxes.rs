@@ -874,9 +874,55 @@ async fn create_no_wait_sends_wait_false_and_returns_the_acknowledgement() {
         "POST /v1/namespaces/default/sandboxes HTTP/1.1"
     );
     let body: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+    assert_eq!(body.get("capabilities"), Some(&serde_json::Value::Null));
     assert_eq!(body["wait"], false);
     assert_eq!(body["max_pending_secs"], 1800);
     assert_eq!(body["name"], "coreauto-run-17");
+}
+
+#[tokio::test]
+async fn queued_create_forwards_explicit_capability_arrays() {
+    let (url, server) = scripted_server(vec![
+        (202, r#"{"sandbox_id":"sbx-1","state":"pending"}"#),
+        (
+            400,
+            r#"{"message":"capabilities cannot be set with a full snapshot"}"#,
+        ),
+    ])
+    .await;
+    let client = ClientBuilder::new(&url).build().expect("build client");
+    let sandboxes = SandboxesClient::new(client, "default", true);
+
+    let create = serde_json::from_str(
+        r#"{"image":"nested-virt","capabilities":["nested-virt"],"wait":true}"#,
+    )
+    .expect("create payload");
+    sandboxes
+        .create_no_wait(&create)
+        .await
+        .expect("queued create is acknowledged");
+    let restore = serde_json::from_str(r#"{"snapshot_id":"snap-1","capabilities":[]}"#)
+        .expect("restore payload");
+    let error = sandboxes
+        .create_no_wait(&restore)
+        .await
+        .expect_err("full snapshot rejects an explicit capability set");
+    assert!(
+        matches!(error, SdkError::ServerError { status, .. } if status == reqwest::StatusCode::BAD_REQUEST),
+        "{error:?}"
+    );
+
+    let requests = server.await.expect("server join");
+    assert_eq!(requests.len(), 2);
+    for (request, expected) in requests
+        .iter()
+        .zip([serde_json::json!(["nested-virt"]), serde_json::json!([])])
+    {
+        let body: serde_json::Value =
+            serde_json::from_str(request_body(request)).expect("HTTP body");
+        assert_eq!(body["wait"], false);
+        assert_eq!(body["capabilities"], expected);
+    }
 }
 
 #[tokio::test]

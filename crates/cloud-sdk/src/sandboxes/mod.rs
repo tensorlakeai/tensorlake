@@ -519,7 +519,6 @@ impl SandboxesClient {
         validate_mount_snapshot_pins(&request.file_systems)?;
         validate_mount_owners(&request.file_systems)?;
         let request = CreateSandboxRequest {
-            capabilities: None,
             wait: Some(false),
             ..request.clone()
         };
