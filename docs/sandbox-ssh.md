@@ -50,12 +50,15 @@ line, so `>>` works on a config file without a final newline.
 
 1. ssh reads `CertificateFile` before it starts `ProxyCommand`, so the
    `Match ... exec` line runs `tl sbx ssh-cert <id>` first. It:
-   - reads the sandbox's SSH host key (`ssh_host_public_key`) from the
-     Tensorlake API, in the same request that finds the sandbox. Host keys
-     reported through the sandbox proxy are ignored. A sandbox without one
-     stops here with "this sandbox has no verified SSH host key yet; it runs
-     on a host without its own identity or an older image";
-   - calls `POST /api/v1/ssh/enable` in the sandbox, which starts sshd;
+   - calls `POST /api/v1/ssh/setup` through the sandbox proxy. The sandbox's
+     host starts sshd in the sandbox with the sandbox's own identity and
+     reports the sandbox's SSH host key to the Tensorlake API. A refused
+     setup stops here with the host's reason;
+   - reads that host key (`ssh_host_public_key`) from the Tensorlake API,
+     waiting up to 10 seconds for it. Host keys reported through the sandbox
+     proxy are ignored. Without one it stops with "this sandbox has no
+     verified SSH host key yet; it runs on a host without its own identity or
+     an older image";
    - asks the sandbox proxy for a user certificate for the public key
      (`POST /_tensorlake/ssh/certificate`). The certificate names the sandbox
      and is valid for 120 seconds;

@@ -25,8 +25,6 @@ fn introspection() -> (u16, Value) {
     )
 }
 
-const NO_HOST_KEY: &str = "this sandbox has no verified SSH host key yet";
-
 /// The sandbox read API response, with the host key the control plane verified.
 fn sandbox_record() -> (u16, Value) {
     (
@@ -34,6 +32,27 @@ fn sandbox_record() -> (u16, Value) {
         json!({
             "sandbox_id": "sbx-1", "status": "running",
             "ssh_host_public_key": "ssh-ed25519 AAAAAPIHOSTKEY root@sandbox",
+        }),
+    )
+}
+
+/// A freshly booted sandbox: no host key until a setup reports one.
+fn sandbox_record_without_key() -> (u16, Value) {
+    (200, json!({"sandbox_id": "sbx-1", "status": "running"}))
+}
+
+/// The executor's answer to a finished on-demand setup.
+fn setup_done() -> (u16, Value) {
+    (200, json!({"auth": "certificate"}))
+}
+
+fn certificate() -> (u16, Value) {
+    (
+        200,
+        json!({
+            "certificate": "ssh-ed25519-cert-v01@openssh.com AAAACERT",
+            "valid_before": 1_900_000_000u64,
+            "key_id": "user=u prj=p",
         }),
     )
 }
@@ -140,28 +159,18 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
     )
     .unwrap();
 
+    // A fresh sandbox: setup on demand, then poll the read API until the
+    // reported host key arrives (here on the second read).
     let (output, requests) = run_helper(
         home.path(),
         ssh_cert_args(&identity),
         vec![
             introspection(),
+            sandbox_record_without_key(),
+            setup_done(),
+            sandbox_record_without_key(),
             sandbox_record(),
-            (
-                200,
-                json!({
-                    "auth": "certificate",
-                    // Passed through sandbox-proxy, so `tl` ignores it.
-                    "host_public_key": "ssh-ed25519 AAAAPROXYHOSTKEY root@sandbox",
-                }),
-            ),
-            (
-                200,
-                json!({
-                    "certificate": "ssh-ed25519-cert-v01@openssh.com AAAACERT",
-                    "valid_before": 1_900_000_000u64,
-                    "key_id": "user=u prj=p",
-                }),
-            ),
+            certificate(),
         ],
     )
     .await;
@@ -169,28 +178,30 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
     assert!(output.status.success(), "{stderr}");
     assert!(output.stdout.is_empty());
 
-    assert_eq!(requests.len(), 4, "{stderr}");
+    assert_eq!(requests.len(), 6, "{stderr}");
+    for read in [1, 3, 4] {
+        assert!(
+            requests[read].head.starts_with("GET /v1/namespaces/"),
+            "{}",
+            requests[read].head
+        );
+    }
+    let setup = &requests[2];
     assert!(
-        requests[1].head.starts_with("GET /v1/namespaces/"),
+        setup.head.starts_with("POST /api/v1/ssh/setup "),
         "{}",
-        requests[1].head
-    );
-    let enable = &requests[2];
-    assert!(
-        enable.head.starts_with("POST /api/v1/ssh/enable "),
-        "{}",
-        enable.head
+        setup.head
     );
     assert!(
-        enable
+        setup
             .head
             .to_ascii_lowercase()
             .contains("host: sbx-1.local"),
         "{}",
-        enable.head
+        setup.head
     );
-    assert_eq!(enable.body, "{}");
-    let issue = &requests[3];
+    assert_eq!(setup.body, "{}");
+    let issue = &requests[5];
     assert!(
         issue.head.starts_with("POST /_tensorlake/ssh/certificate "),
         "{}",
@@ -214,6 +225,7 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
         std::fs::read_to_string(home.path().join("key-sbx-1-cert.pub")).unwrap(),
         "ssh-ed25519-cert-v01@openssh.com AAAACERT\n"
     );
+    // The pin comes from the read API, never from sandbox-proxy.
     assert_eq!(
         std::fs::read_to_string(known_hosts(home.path())).unwrap(),
         "sbx-2 ssh-ed25519 KEEPKEY\nsbx-1 ssh-ed25519 AAAAAPIHOSTKEY\n"
@@ -221,30 +233,87 @@ async fn ssh_cert_writes_the_certificate_and_replaces_the_host_key() {
 }
 
 #[tokio::test]
-async fn ssh_cert_names_the_older_image_for_a_daemon_without_certificates() {
-    for enable in [
-        (422, json!({"error": "missing field `proxy_pubkey`"})),
-        (
-            200,
-            json!({"auth": "authorized_key", "host_public_key": "ssh-ed25519 AAAAHOSTKEY"}),
-        ),
+async fn ssh_cert_stops_on_any_other_404_from_setup() {
+    for answer in [
+        json!({
+            "error": "Sandbox 'sbx-1' not found or not running.",
+            "code": "SANDBOX_NOT_FOUND",
+        }),
+        json!({"error": "not found", "code": "PATH_NOT_FOUND"}),
     ] {
         let home = tempfile::tempdir().unwrap();
         let identity = write_identity(home.path());
         let (output, requests) = run_helper(
             home.path(),
             ssh_cert_args(&identity),
-            vec![introspection(), sandbox_record(), enable],
+            vec![introspection(), sandbox_record(), (404, answer.clone())],
         )
         .await;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stderr}");
-        assert!(stderr.contains(OLDER_IMAGE), "{stderr}");
-        // No certificate is requested and no file is written.
+        assert!(stderr.contains("HTTP 404"), "{stderr}");
+        assert!(
+            stderr.contains(answer["error"].as_str().unwrap()),
+            "{stderr}"
+        );
+        // No other request, no certificate, no file.
         assert_eq!(requests.len(), 3, "{stderr}");
         assert!(!home.path().join("key-sbx-1-cert.pub").exists());
         assert!(!known_hosts(home.path()).exists());
     }
+}
+
+#[tokio::test]
+async fn ssh_cert_stops_on_a_host_that_does_not_offer_ssh() {
+    let home = tempfile::tempdir().unwrap();
+    let identity = write_identity(home.path());
+    let (output, requests) = run_helper(
+        home.path(),
+        ssh_cert_args(&identity),
+        vec![
+            introspection(),
+            sandbox_record(),
+            (
+                404,
+                json!({
+                    "error": "This sandbox's host does not offer SSH.",
+                    "code": "SSH_NOT_OFFERED",
+                }),
+            ),
+        ],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("does not offer SSH"), "{stderr}");
+    // No certificate, no file.
+    assert_eq!(requests.len(), 3, "{stderr}");
+    assert!(!home.path().join("key-sbx-1-cert.pub").exists());
+    assert!(!known_hosts(home.path()).exists());
+}
+
+#[tokio::test]
+async fn ssh_cert_names_the_older_image_for_a_daemon_without_certificates() {
+    // A current executor whose sandbox runs a daemon without `ConfigureSsh`.
+    let home = tempfile::tempdir().unwrap();
+    let identity = write_identity(home.path());
+    let (output, requests) = run_helper(
+        home.path(),
+        ssh_cert_args(&identity),
+        vec![
+            introspection(),
+            sandbox_record(),
+            (
+                422,
+                json!({"error": "old daemon", "code": "SSH_SETUP_UNSUPPORTED"}),
+            ),
+        ],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains(OLDER_IMAGE), "{stderr}");
+    assert_eq!(requests.len(), 3, "{stderr}");
 }
 
 #[tokio::test]
@@ -263,10 +332,8 @@ async fn ssh_cert_uses_a_lone_public_key_and_creates_no_key() {
         vec![
             introspection(),
             sandbox_record(),
-            (
-                200,
-                json!({"auth": "certificate", "host_public_key": "ssh-ed25519 AAAAHOSTKEY"}),
-            ),
+            setup_done(),
+            sandbox_record(),
             (
                 200,
                 json!({"certificate": "ssh-ed25519-cert-v01@openssh.com AAAACERT"}),
@@ -276,7 +343,7 @@ async fn ssh_cert_uses_a_lone_public_key_and_creates_no_key() {
     .await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     assert!(!identity.exists());
     assert!(home.path().join("work-sbx-1-cert.pub").exists());
 }
@@ -335,28 +402,4 @@ async fn ssh_cert_and_ssh_config_refuse_a_public_key_identity() {
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("pass the private key path"), "{stderr}");
     assert_eq!(requests.len(), 1);
-}
-
-#[tokio::test]
-async fn ssh_cert_refuses_a_sandbox_without_a_verified_host_key() {
-    for record in [
-        json!({"sandbox_id": "sbx-1", "status": "running"}),
-        json!({"sandbox_id": "sbx-1", "status": "running", "ssh_host_public_key": ""}),
-    ] {
-        let home = tempfile::tempdir().unwrap();
-        let identity = write_identity(home.path());
-        let (output, requests) = run_helper(
-            home.path(),
-            ssh_cert_args(&identity),
-            vec![introspection(), (200, record)],
-        )
-        .await;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{stderr}");
-        assert!(stderr.contains(NO_HOST_KEY), "{stderr}");
-        // Nothing reaches sandbox-proxy and no file is written.
-        assert_eq!(requests.len(), 2, "{stderr}");
-        assert!(!home.path().join("key-sbx-1-cert.pub").exists());
-        assert!(!known_hosts(home.path()).exists());
-    }
 }

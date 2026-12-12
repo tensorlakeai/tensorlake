@@ -1,8 +1,9 @@
 //! OpenSSH access to a sandbox with short-lived user certificates.
 //!
 //! `tl sbx ssh-config` prints a config block. ssh then runs two hidden commands:
-//! `tl sbx ssh-cert` before each connection, which writes a fresh certificate and the
-//! sandbox's host key, and `tl sbx ssh-proxy` as the `ProxyCommand`, which carries the SSH
+//! `tl sbx ssh-cert` before each connection, which asks the executor to set SSH up
+//! (`POST /api/v1/ssh/setup`), then writes a fresh certificate and the sandbox's host key from
+//! the sandbox read API, and `tl sbx ssh-proxy` as the `ProxyCommand`, which carries the SSH
 //! stream to the sandbox's port 22 over a tunnel.
 
 use std::fs;
@@ -43,14 +44,48 @@ struct CertificateResponse {
     certificate: String,
 }
 
-/// `POST /api/v1/ssh/enable` takes no field in certificate mode.
+/// `POST /api/v1/ssh/setup` takes no field.
 #[derive(Serialize)]
-struct EnableRequest {}
+struct SetupRequest {}
 
-/// The daemon's reply. Its host key is ignored: it passes through sandbox-proxy.
-#[derive(Deserialize)]
-struct EnableResponse {
-    auth: Option<String>,
+/// The executor's answer to a setup it refused.
+#[derive(Deserialize, Default)]
+struct SetupError {
+    error: Option<String>,
+    code: Option<String>,
+}
+
+/// The executor sets up certificate SSH on demand: it configures the guest with the sandbox's
+/// identity from its own record and reports the guest's host key to the control plane.
+const SETUP_PATH: &str = "/api/v1/ssh/setup";
+/// How long `ssh-cert` waits for the host key a setup reported to reach the sandbox read API.
+const HOST_KEY_WAIT: Duration = Duration::from_secs(10);
+const HOST_KEY_POLL: Duration = Duration::from_millis(500);
+
+/// Ok when the executor set SSH up; otherwise the executor's or sandbox-proxy's reason.
+fn check_setup_answer(status: reqwest::StatusCode, body: &str, sandbox_id: &str) -> Result<()> {
+    if status.is_success() {
+        return Ok(());
+    }
+    let answer: SetupError = serde_json::from_str(body).unwrap_or_default();
+    if answer.code.as_deref() == Some("SSH_NOT_OFFERED") {
+        let message = answer
+            .error
+            .unwrap_or_else(|| "this sandbox's host does not offer SSH".to_string());
+        return Err(CliError::Other(anyhow::anyhow!(
+            "cannot SSH into sandbox {sandbox_id}: {message}"
+        )));
+    }
+    let message = answer.error.unwrap_or_else(|| body.to_string());
+    match answer.code.as_deref() {
+        Some("SSH_SETUP_UNSUPPORTED") => Err(CliError::Other(anyhow::anyhow!(OLDER_IMAGE_MESSAGE))),
+        Some("SSH_PREREQUISITE_MISSING") => Err(CliError::Other(anyhow::anyhow!(
+            "the image of sandbox {sandbox_id} cannot run SSH: {message}"
+        ))),
+        _ => Err(CliError::Other(anyhow::anyhow!(
+            "failed to set up SSH in sandbox {sandbox_id} (HTTP {status}): {message}"
+        ))),
+    }
 }
 
 /// The sandbox's SSH host key from the sandbox read API.
@@ -107,19 +142,10 @@ pub async fn certificate(
     sandbox_id: &str,
     identity: Option<&Path>,
 ) -> Result<()> {
-    let (target, info) = resolve_sandbox_proxy_target_with_info(ctx, sandbox_id).await?;
+    // The same read as `wait_for_host_key`, also against a local API.
+    let (target, _) = resolve_sandbox_proxy_target_with_info(ctx, sandbox_id).await?;
     let sandbox_id = target.sandbox_id.as_str();
     native_ssh::validate_sandbox_id(sandbox_id)?;
-    // The host key comes from the control plane's sandbox record, never through
-    // sandbox-proxy. Without one, the connection stops here.
-    let host_key = serde_json::from_value::<SandboxHostKey>(info)
-        .map_err(CliError::Json)?
-        .ssh_host_public_key
-        .filter(|line| !line.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!(NO_HOST_KEY_MESSAGE))?;
-    let host_key = parse_public_key_line(&host_key).ok_or_else(|| {
-        anyhow::anyhow!("the API returned an invalid SSH host key for sandbox {sandbox_id}")
-    })?;
     let identity = identity
         .map(Path::to_path_buf)
         .unwrap_or_else(default_identity);
@@ -136,30 +162,24 @@ pub async fn certificate(
     };
     let client = ctx.client()?;
 
-    let enable = with_sandbox_headers(
+    let setup = with_sandbox_headers(
         client
-            .post(format!("{}/api/v1/ssh/enable", target.proxy_base))
-            .json(&EnableRequest {}),
+            .post(format!("{}{SETUP_PATH}", target.proxy_base))
+            .json(&SetupRequest {}),
         &target,
     )
     .send()
     .await
     .map_err(CliError::Http)?;
-    // A daemon without certificate mode requires the gateway's `proxy_pubkey`.
-    if enable.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-        return Err(CliError::Other(anyhow::anyhow!(OLDER_IMAGE_MESSAGE)));
-    }
-    if !enable.status().is_success() {
-        let status = enable.status();
-        let body = enable.text().await.unwrap_or_default();
-        return Err(CliError::Other(anyhow::anyhow!(
-            "failed to enable SSH in sandbox {sandbox_id} (HTTP {status}): {body}"
-        )));
-    }
-    let enable: EnableResponse = enable.json().await.map_err(CliError::Http)?;
-    if enable.auth.as_deref() != Some("certificate") {
-        return Err(CliError::Other(anyhow::anyhow!(OLDER_IMAGE_MESSAGE)));
-    }
+    let status = setup.status();
+    let body = setup.text().await.unwrap_or_default();
+    // The host key comes from the control plane's sandbox record, never through
+    // sandbox-proxy. Without one, the connection stops here.
+    check_setup_answer(status, &body, sandbox_id)?;
+    let host_key = wait_for_host_key(ctx, sandbox_id).await?;
+    let host_key = parse_public_key_line(&host_key).ok_or_else(|| {
+        anyhow::anyhow!("the API returned an invalid SSH host key for sandbox {sandbox_id}")
+    })?;
 
     let response = with_sandbox_headers(
         client
@@ -199,6 +219,30 @@ pub async fn certificate(
     let updated = upsert_known_host(&existing, sandbox_id, &host_key);
     write_file_atomically(&path, updated.as_bytes(), Some(0o644))?;
     Ok(())
+}
+
+/// The host key in a sandbox read API response, if the placed host reported one.
+fn reported_host_key(info: serde_json::Value) -> Result<Option<String>> {
+    Ok(serde_json::from_value::<SandboxHostKey>(info)
+        .map_err(CliError::Json)?
+        .ssh_host_public_key
+        .filter(|line| !line.trim().is_empty()))
+}
+
+/// The host key a setup just reported, read from the sandbox read API for up to
+/// [`HOST_KEY_WAIT`].
+async fn wait_for_host_key(ctx: &CliContext, sandbox_id: &str) -> Result<String> {
+    let deadline = tokio::time::Instant::now() + HOST_KEY_WAIT;
+    loop {
+        let (_, info) = resolve_sandbox_proxy_target_with_info(ctx, sandbox_id).await?;
+        if let Some(key) = reported_host_key(info)? {
+            return Ok(key);
+        }
+        if tokio::time::Instant::now() + HOST_KEY_POLL > deadline {
+            return Err(CliError::Other(anyhow::anyhow!(NO_HOST_KEY_MESSAGE)));
+        }
+        tokio::time::sleep(HOST_KEY_POLL).await;
+    }
 }
 
 /// `tl sbx ssh-proxy`: carry stdin and stdout to the sandbox's port 22.
@@ -498,6 +542,50 @@ mod tests {
     fn ssh_cert_refuses_a_public_key_identity() {
         let error = require_private_key_path(Path::new("/home/u/.ssh/work.pub")).unwrap_err();
         assert!(error.to_string().contains("pass the private key path"));
+    }
+
+    #[test]
+    fn setup_answers_pass_or_explain_the_refusal() {
+        use reqwest::StatusCode;
+        check_setup_answer(StatusCode::OK, r#"{"auth":"certificate"}"#, "sb").unwrap();
+        // An executor without CA keys: the host's reason.
+        let not_offered = check_setup_answer(
+            StatusCode::NOT_FOUND,
+            r#"{"error":"This sandbox's host does not offer SSH.","code":"SSH_NOT_OFFERED"}"#,
+            "sb",
+        )
+        .unwrap_err();
+        assert!(not_offered.to_string().contains("does not offer SSH"));
+        let bare = check_setup_answer(StatusCode::NOT_FOUND, r#"{"code":"SSH_NOT_OFFERED"}"#, "sb")
+            .unwrap_err();
+        assert!(bare.to_string().contains("does not offer SSH"));
+        // Any other 404 is an error with the server's own message, never a fallback.
+        let not_found = check_setup_answer(
+            StatusCode::NOT_FOUND,
+            r#"{"error":"Sandbox 'sb' not found or not running.","code":"SANDBOX_NOT_FOUND"}"#,
+            "sb",
+        )
+        .unwrap_err();
+        assert!(not_found.to_string().contains("HTTP 404"));
+        assert!(not_found.to_string().contains("not found or not running"));
+        let plain = check_setup_answer(StatusCode::NOT_FOUND, "Not Found", "sb").unwrap_err();
+        assert!(plain.to_string().contains("HTTP 404"));
+        let old_daemon = check_setup_answer(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"error":"old","code":"SSH_SETUP_UNSUPPORTED"}"#,
+            "sb",
+        )
+        .unwrap_err();
+        assert!(old_daemon.to_string().contains(OLDER_IMAGE_MESSAGE));
+        let missing = check_setup_answer(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"error":"the image has no sshd","code":"SSH_PREREQUISITE_MISSING"}"#,
+            "sb",
+        )
+        .unwrap_err();
+        assert!(missing.to_string().contains("the image has no sshd"));
+        let busy = check_setup_answer(StatusCode::SERVICE_UNAVAILABLE, "busy", "sb").unwrap_err();
+        assert!(busy.to_string().contains("HTTP 503"));
     }
 
     #[test]
