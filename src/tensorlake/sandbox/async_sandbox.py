@@ -124,6 +124,7 @@ class AsyncSandbox:
         self._identifier = sandbox_identifier
         self._sandbox_id: str | None = None
         self._bind_outcome: GetOrCreateOutcome | None = None
+        self._bind_info: SandboxInfo | None = None
         self._trace_id: str | None = None
         self._cached_info: SandboxInfo | None = None
         self._owns_sandbox: bool = False
@@ -561,8 +562,11 @@ class AsyncSandbox:
         the full semantics. In short: connect by name; create when the name
         is free; on a lost create race (HTTP 409), attach to the winner;
         wait for a still-starting sandbox to reach ``Running``; resume a
-        suspended sandbox unless ``resume=False``. The returned handle
-        records what the call did in :attr:`bind_outcome`.
+        suspended sandbox unless ``resume=False``. With ``resume=False``,
+        proxy traffic wakes a suspended sandbox when ``auto_resume`` is
+        enabled; otherwise call ``resume()`` first. The returned handle
+        records what the call did in :attr:`bind_outcome` and keeps the
+        bind-time info in :attr:`bind_info`.
         """
         connect_kwargs: dict[str, Any] = {
             "proxy_url": proxy_url,
@@ -602,12 +606,13 @@ class AsyncSandbox:
                         # The starting sandbox disappeared or terminated;
                         # the name may be free again.
                         continue
-                # With an explicit proxy_url, connect skips resolution and
-                # cannot see that the name is free; this info() call is then
-                # the existence check that routes a free name to the create
-                # step below. Otherwise connect already cached the info, so
-                # this adds no request.
-                status = (await sandbox.info()).status
+                # connect() caches the info it fetched to set up routing. With
+                # an explicit proxy_url, connect() skips resolution and leaves
+                # _cached_info unset; fetch info() to verify the name exists.
+                info = sandbox._cached_info
+                if info is None:
+                    info = await sandbox.info()
+                status = info.status
             except SandboxNotFoundError:
                 try:
                     created = await cls.create(
@@ -650,16 +655,19 @@ class AsyncSandbox:
                     last_conflict = e
                     continue
                 created._bind_outcome = "created"
+                created._bind_info = None
                 return created
             if status == SandboxStatus.PENDING:
                 # Another caller's create is still starting this sandbox.
-                # Match create(): block until Running, then pick up fresh
-                # proxy routing before handing the sandbox out.
+                # Block until Running and refresh proxy routing before returning.
                 info = await sandbox._fresh_running_info_for_rebind(
                     asyncio.get_running_loop().time() + wait_timeout,
                     poll_interval=0.5,
                 )
                 sandbox._rebind_proxy(info)
+                sandbox._bind_outcome = "attached"
+                sandbox._bind_info = info
+                return sandbox
             elif resume and status in (
                 SandboxStatus.SUSPENDING,
                 SandboxStatus.SUSPENDED,
@@ -669,24 +677,24 @@ class AsyncSandbox:
                     # progress; wait for the suspend to settle first.
                     status = await cls._wait_out_suspending(sandbox, wait_timeout, name)
                 if status == SandboxStatus.SUSPENDED:
-                    await sandbox.resume(timeout=wait_timeout)
+                    info = await sandbox._resume_and_rebind(timeout=wait_timeout)
                 elif status == SandboxStatus.TERMINATED:
                     # The sandbox died while suspending; the name may be
                     # free again.
                     continue
                 else:
-                    # Another caller resumed it first. The resumed sandbox
-                    # may live elsewhere, so this handle's routing from
-                    # before the suspend is stale. Match the PENDING
-                    # branch: block until Running with fresh proxy routing.
+                    # Another caller resumed it first. Wait until Running and
+                    # refresh proxy routing from the server response.
                     info = await sandbox._fresh_running_info_for_rebind(
                         asyncio.get_running_loop().time() + wait_timeout,
                         poll_interval=0.5,
                     )
                     sandbox._rebind_proxy(info)
                 sandbox._bind_outcome = "resumed"
+                sandbox._bind_info = info
                 return sandbox
             sandbox._bind_outcome = "attached"
+            sandbox._bind_info = info
             return sandbox
         raise SandboxError(
             f"get_or_create({name!r}): the name is claimed, but its sandbox "
@@ -708,8 +716,7 @@ class AsyncSandbox:
         deadline = loop.time() + wait_timeout
         while loop.time() < deadline:
             await asyncio.sleep(0.5)
-            # info() serves the cached SUSPENDING info from connect(); the
-            # status method always fetches fresh state from the server.
+            # Read status from the server on each poll.
             status = await sandbox.status()
             if status != SandboxStatus.SUSPENDING:
                 return status
@@ -770,6 +777,26 @@ class AsyncSandbox:
             poll_interval=poll_interval,
         )
 
+    async def _resume_and_rebind(
+        self,
+        timeout: float = 300,
+        poll_interval: float = 1.0,
+    ) -> SandboxInfo:
+        """Resume this sandbox, wait until Running, rebind proxy routing, and return the info."""
+        self._require_lifecycle_client("resume")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        remaining = max(0.0, deadline - loop.time())
+        await self._lifecycle_client.resume(
+            self._lifecycle_identifier(),
+            wait=True,
+            timeout=remaining,
+            poll_interval=poll_interval,
+        )
+        info = await self._fresh_running_info_for_rebind(deadline, poll_interval)
+        self._rebind_proxy(info)
+        return info
+
     async def resume(
         self,
         wait: bool = True,
@@ -788,19 +815,16 @@ class AsyncSandbox:
         sandbox is running and reconnect to get fresh routing before issuing
         process/file/PTY operations.
         """
-        self._require_lifecycle_client("resume")
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        remaining = max(0.0, deadline - loop.time())
-        await self._lifecycle_client.resume(
-            self._lifecycle_identifier(),
-            wait=wait,
-            timeout=remaining,
-            poll_interval=poll_interval,
-        )
-        if wait:
-            info = await self._fresh_running_info_for_rebind(deadline, poll_interval)
-            self._rebind_proxy(info)
+        if not wait:
+            self._require_lifecycle_client("resume")
+            await self._lifecycle_client.resume(
+                self._lifecycle_identifier(),
+                wait=False,
+                timeout=max(0.0, timeout),
+                poll_interval=poll_interval,
+            )
+            return
+        await self._resume_and_rebind(timeout=timeout, poll_interval=poll_interval)
 
     async def attach_file_system(
         self,
@@ -998,6 +1022,20 @@ class AsyncSandbox:
         handles from :meth:`create` or :meth:`connect`.
         """
         return self._bind_outcome
+
+    @property
+    def bind_info(self) -> SandboxInfo | None:
+        """Snapshot of the sandbox info that :meth:`get_or_create` used for routing.
+
+        - ``"attached"``: the info from :meth:`connect`, or from the poll that
+          saw ``running`` when the sandbox was ``pending``.
+        - ``"resumed"``: the info from the poll that saw ``running``.
+        - ``"created"``, :meth:`create`, or :meth:`connect`: ``None``.
+
+        This value stays fixed after bind time. Call :meth:`info` to fetch
+        live data from the server.
+        """
+        return self._bind_info
 
     @property
     def trace_id(self) -> str | None:
