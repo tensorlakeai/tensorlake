@@ -1,23 +1,61 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Sandbox } from "../src/sandbox.js";
-import { SandboxStatus } from "../src/models.js";
+import { type SandboxInfo, SandboxStatus } from "../src/models.js";
+import { type Traced } from "../src/traced.js";
 import {
   RemoteAPIError,
   SandboxNotFoundError,
 } from "../src/errors.js";
 
-// Sandbox.getOrCreate composes the static create/connect factories and the
-// status/resume instance methods; spy on those, so no native binding or
-// server is needed.
+// Sandbox.getOrCreate composes the static create/connect factories and
+// instance lifecycle helpers. Spy on them so tests need no native binding.
 
 const NAME = "agent-session-123";
 
-function sandboxMock(status: SandboxStatus): Sandbox {
+function makeInfo(
+  status: SandboxStatus,
+  overrides: Partial<SandboxInfo> = {},
+): Traced<SandboxInfo> {
+  return Object.assign(
+    {
+      autoResume: true,
+      sandboxId: "sbx-uuid-1",
+      namespace: "default",
+      status,
+      image: "my-agent:v1",
+      resources: { cpus: 1, memoryMb: 1024, diskMb: 1024 },
+      sandboxUrl: "https://sbx-uuid-1.sandbox.tensorlake.ai",
+      routingHint: status === SandboxStatus.RUNNING ? "hint-running" : undefined,
+      name: NAME,
+    },
+    overrides,
+    { traceId: "trace-1" },
+  );
+}
+
+interface MockSandbox extends Sandbox {
+  info: ReturnType<typeof vi.fn>;
+  seedProxyFromInfo: ReturnType<typeof vi.fn>;
+  resumeAndRefresh: ReturnType<typeof vi.fn>;
+  refreshRoutingWhenRunning: ReturnType<typeof vi.fn>;
+  _initialInfo: Traced<SandboxInfo>;
+  _runningInfo: Traced<SandboxInfo>;
+}
+
+function sandboxMock(status: SandboxStatus): MockSandbox {
+  const initialInfo = makeInfo(status);
+  const runningInfo = makeInfo(SandboxStatus.RUNNING, {
+    routingHint: "hint-after-running",
+  });
   return {
     sandboxId: "sbx-uuid-1",
-    status: vi.fn(async () => status),
-    resume: vi.fn(async () => undefined),
-  } as unknown as Sandbox;
+    info: vi.fn(async () => initialInfo),
+    seedProxyFromInfo: vi.fn(async () => undefined),
+    resumeAndRefresh: vi.fn(async () => runningInfo),
+    refreshRoutingWhenRunning: vi.fn(async () => runningInfo),
+    _initialInfo: initialInfo,
+    _runningInfo: runningInfo,
+  } as unknown as MockSandbox;
 }
 
 describe("Sandbox.getOrCreate", () => {
@@ -35,10 +73,14 @@ describe("Sandbox.getOrCreate", () => {
 
     expect(result).toBe(existing);
     expect(result.bindOutcome).toBe("attached");
+    expect(result.bindInfo).toBe(existing._initialInfo);
     expect(connect).toHaveBeenCalledTimes(1);
     expect(connect).toHaveBeenCalledWith({ sandboxId: NAME });
+    expect(existing.info).toHaveBeenCalledTimes(1);
+    expect(existing.seedProxyFromInfo).toHaveBeenCalledTimes(1);
+    expect(existing.seedProxyFromInfo).toHaveBeenCalledWith(existing._initialInfo);
     expect(create).not.toHaveBeenCalled();
-    expect(existing.resume).not.toHaveBeenCalled();
+    expect(existing.resumeAndRefresh).not.toHaveBeenCalled();
   });
 
   it("resumes an existing suspended sandbox", async () => {
@@ -49,7 +91,10 @@ describe("Sandbox.getOrCreate", () => {
 
     expect(result).toBe(existing);
     expect(result.bindOutcome).toBe("resumed");
-    expect(existing.resume).toHaveBeenCalledTimes(1);
+    expect(result.bindInfo).toBe(existing._runningInfo);
+    expect(result.bindInfo?.status).toBe(SandboxStatus.RUNNING);
+    expect(existing.resumeAndRefresh).toHaveBeenCalledTimes(1);
+    expect(existing.seedProxyFromInfo).not.toHaveBeenCalled();
   });
 
   it("skips resume but still checks existence when resume is false", async () => {
@@ -62,10 +107,14 @@ describe("Sandbox.getOrCreate", () => {
     // No resume happened, so the outcome is a plain attach even though the
     // sandbox is suspended.
     expect(result.bindOutcome).toBe("attached");
-    // The status fetch stays: connect returns a lazy handle, so it is the
-    // only proof the name exists.
-    expect(existing.status).toHaveBeenCalledTimes(1);
-    expect(existing.resume).not.toHaveBeenCalled();
+    expect(result.bindInfo).toBe(existing._initialInfo);
+    expect(result.bindInfo?.status).toBe(SandboxStatus.SUSPENDED);
+    // connect returns a lazy handle, so info() checks existence and provides
+    // the routing data for seeding.
+    expect(existing.info).toHaveBeenCalledTimes(1);
+    expect(existing.seedProxyFromInfo).toHaveBeenCalledTimes(1);
+    expect(existing.seedProxyFromInfo).toHaveBeenCalledWith(existing._initialInfo);
+    expect(existing.resumeAndRefresh).not.toHaveBeenCalled();
   });
 
   it("creates the sandbox when the lazy connect handle finds nothing", async () => {
@@ -73,10 +122,11 @@ describe("Sandbox.getOrCreate", () => {
     // a lazy handle, and the 404 surfaces on the first request. getOrCreate
     // must treat that late SandboxNotFoundError as "name is free".
     const dead = {
-      status: vi.fn(async () => {
+      info: vi.fn(async () => {
         throw new SandboxNotFoundError(NAME);
       }),
-      resume: vi.fn(),
+      resumeAndRefresh: vi.fn(),
+      seedProxyFromInfo: vi.fn(),
     } as unknown as Sandbox;
     const created = sandboxMock(SandboxStatus.RUNNING);
     vi.spyOn(Sandbox, "connect").mockResolvedValue(dead);
@@ -85,6 +135,8 @@ describe("Sandbox.getOrCreate", () => {
     const result = await Sandbox.getOrCreate(NAME, { resume: false });
 
     expect(result).toBe(created);
+    expect(result.bindOutcome).toBe("created");
+    expect(result.bindInfo).toBeNull();
     expect(create).toHaveBeenCalledWith({ name: NAME });
   });
 
@@ -99,10 +151,12 @@ describe("Sandbox.getOrCreate", () => {
 
     expect(result).toBe(created);
     expect(result.bindOutcome).toBe("created");
+    expect(result.bindInfo).toBeNull();
     expect(create).toHaveBeenCalledWith({ image: "my-agent", name: NAME });
-    // A fresh create is already running; no status/resume round-trip.
-    expect(created.status).not.toHaveBeenCalled();
-    expect(created.resume).not.toHaveBeenCalled();
+    // A fresh create is already running; no info/resume round-trip.
+    expect(created.info).not.toHaveBeenCalled();
+    expect(created.resumeAndRefresh).not.toHaveBeenCalled();
+    expect(created.seedProxyFromInfo).not.toHaveBeenCalled();
   });
 
   it("attaches to the winner after losing a create race", async () => {
@@ -121,6 +175,8 @@ describe("Sandbox.getOrCreate", () => {
     const result = await pending;
 
     expect(result).toBe(winner);
+    expect(result.bindOutcome).toBe("attached");
+    expect(result.bindInfo).toBe(winner._initialInfo);
     expect(connect).toHaveBeenCalledTimes(2);
   });
 
@@ -139,18 +195,27 @@ describe("Sandbox.getOrCreate", () => {
     const result = await pending;
 
     expect(result).toBe(winner);
-    expect(winner.resume).toHaveBeenCalledTimes(1);
+    expect(result.bindOutcome).toBe("resumed");
+    expect(result.bindInfo).toBe(winner._runningInfo);
+    expect(winner.resumeAndRefresh).toHaveBeenCalledTimes(1);
   });
 
   it("waits for a suspending sandbox to settle before resume", async () => {
     // The server rejects resume while a suspend is still in progress, so
-    // getOrCreate must wait until the sandbox is Suspended before resume().
+    // getOrCreate must wait until the sandbox is Suspended before resuming.
+    const suspendingInfo = makeInfo(SandboxStatus.SUSPENDING);
+    const runningInfo = makeInfo(SandboxStatus.RUNNING, {
+      routingHint: "hint-resumed",
+    });
     const settle = vi.fn(async () => SandboxStatus.SUSPENDED);
+    const resumeAndRefresh = vi.fn(async () => runningInfo);
+    const seed = vi.fn(async () => undefined);
     const winner = {
       sandboxId: "sbx-uuid-1",
-      status: vi.fn(async () => SandboxStatus.SUSPENDING),
-      resume: vi.fn(async () => undefined),
+      info: vi.fn(async () => suspendingInfo),
+      resumeAndRefresh,
       waitOutSuspending: settle,
+      seedProxyFromInfo: seed,
     } as unknown as Sandbox;
     vi.spyOn(Sandbox, "connect").mockResolvedValue(winner);
     const create = vi.spyOn(Sandbox, "create");
@@ -159,8 +224,10 @@ describe("Sandbox.getOrCreate", () => {
 
     expect(result).toBe(winner);
     expect(result.bindOutcome).toBe("resumed");
+    expect(result.bindInfo).toBe(runningInfo);
     expect(settle).toHaveBeenCalledTimes(1);
-    expect(winner.resume).toHaveBeenCalledTimes(1);
+    expect(resumeAndRefresh).toHaveBeenCalledTimes(1);
+    expect(seed).not.toHaveBeenCalled();
     expect(create).not.toHaveBeenCalled();
   });
 
@@ -168,13 +235,20 @@ describe("Sandbox.getOrCreate", () => {
     // The sandbox was suspended when found and is running on return; the
     // outcome describes what happened to the sandbox, not who sent the
     // resume request.
-    const refresh = vi.fn(async () => undefined);
+    const suspendingInfo = makeInfo(SandboxStatus.SUSPENDING);
+    const runningInfo = makeInfo(SandboxStatus.RUNNING, {
+      routingHint: "hint-resumed-elsewhere",
+    });
+    const refresh = vi.fn(async () => runningInfo);
+    const resumeAndRefresh = vi.fn();
+    const seed = vi.fn(async () => undefined);
     const winner = {
       sandboxId: "sbx-uuid-1",
-      status: vi.fn(async () => SandboxStatus.SUSPENDING),
-      resume: vi.fn(async () => undefined),
+      info: vi.fn(async () => suspendingInfo),
+      resumeAndRefresh,
       waitOutSuspending: vi.fn(async () => SandboxStatus.RUNNING),
       refreshRoutingWhenRunning: refresh,
+      seedProxyFromInfo: seed,
     } as unknown as Sandbox;
     vi.spyOn(Sandbox, "connect").mockResolvedValue(winner);
 
@@ -182,20 +256,29 @@ describe("Sandbox.getOrCreate", () => {
 
     expect(result).toBe(winner);
     expect(result.bindOutcome).toBe("resumed");
-    expect(winner.resume).not.toHaveBeenCalled();
+    expect(result.bindInfo).toBe(runningInfo);
+    expect(resumeAndRefresh).not.toHaveBeenCalled();
     expect(refresh).toHaveBeenCalledTimes(1);
+    expect(seed).not.toHaveBeenCalled();
   });
 
   it("waits for a pending sandbox to become running", async () => {
     // Another caller claimed the name but its create is still starting:
     // getOrCreate must block until Running and refresh proxy routing
     // instead of returning an unusable pending handle.
-    const refresh = vi.fn(async () => undefined);
+    const pendingInfo = makeInfo(SandboxStatus.PENDING);
+    const runningInfo = makeInfo(SandboxStatus.RUNNING, {
+      routingHint: "hint-after-pending",
+    });
+    const refresh = vi.fn(async () => runningInfo);
+    const resumeAndRefresh = vi.fn();
+    const seed = vi.fn(async () => undefined);
     const pendingSandbox = {
       sandboxId: "sbx-uuid-1",
-      status: vi.fn(async () => SandboxStatus.PENDING),
-      resume: vi.fn(),
+      info: vi.fn(async () => pendingInfo),
+      resumeAndRefresh,
       refreshRoutingWhenRunning: refresh,
+      seedProxyFromInfo: seed,
     } as unknown as Sandbox;
     vi.spyOn(Sandbox, "connect").mockResolvedValue(pendingSandbox);
     const create = vi.spyOn(Sandbox, "create");
@@ -204,9 +287,11 @@ describe("Sandbox.getOrCreate", () => {
 
     expect(result).toBe(pendingSandbox);
     expect(result.bindOutcome).toBe("attached");
+    expect(result.bindInfo).toBe(runningInfo);
     expect(create).not.toHaveBeenCalled();
     expect(refresh).toHaveBeenCalledTimes(1);
-    expect(pendingSandbox.resume).not.toHaveBeenCalled();
+    expect(resumeAndRefresh).not.toHaveBeenCalled();
+    expect(seed).not.toHaveBeenCalled();
   });
 
   it("rethrows non-409 create errors", async () => {

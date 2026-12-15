@@ -168,6 +168,24 @@ class SandboxProxyConnection {
     return this.explicitProxyUrl != null;
   }
 
+  /**
+   * Seed proxy routing from an existing info response.
+   *
+   * Skips when the connection is closed, a proxy already exists, a lazy
+   * resolve is in flight, or the info has no usable proxy URL.
+   */
+  async seedFromInfo(info: Traced<SandboxInfo>): Promise<void> {
+    if (
+      this.closed ||
+      this.nativeProxy != null ||
+      this.resolvePromise != null ||
+      (!info.sandboxUrl?.trim() && !this.hasExplicitProxyUrl())
+    ) {
+      return;
+    }
+    await this.refreshFromInfo(info);
+  }
+
   async refreshFromInfo(info: Traced<SandboxInfo>): Promise<void> {
     if (this.closed) throw new SandboxError("Sandbox connection is closed");
     const generation = ++this.resolveGeneration;
@@ -570,9 +588,18 @@ function sendPtyFrame(socket: WebSocket, frame: Buffer): Promise<void> {
 const GET_OR_CREATE_ATTEMPTS = 4;
 const GET_OR_CREATE_RETRY_DELAY_MS = 500;
 
-// `bindOutcome` is read-only for callers; `getOrCreate` is the one writer.
-function markBindOutcome(sandbox: Sandbox, outcome: GetOrCreateOutcome): Sandbox {
-  (sandbox as { bindOutcome: GetOrCreateOutcome }).bindOutcome = outcome;
+// `bindOutcome` and `bindInfo` are read-only for callers. `getOrCreate` is the one writer.
+function markBindOutcome(
+  sandbox: Sandbox,
+  outcome: GetOrCreateOutcome,
+  info: Traced<SandboxInfo> | null,
+): Sandbox {
+  const mutable = sandbox as {
+    bindOutcome: GetOrCreateOutcome;
+    bindInfo: Traced<SandboxInfo> | null;
+  };
+  mutable.bindOutcome = outcome;
+  mutable.bindInfo = info;
   return sandbox;
 }
 
@@ -584,6 +611,19 @@ export class Sandbox {
    * `connect`.
    */
   readonly bindOutcome: GetOrCreateOutcome | null = null;
+  /**
+   * Snapshot of the sandbox info that {@link Sandbox.getOrCreate} used to
+   * route this handle.
+   *
+   * - `"attached"`: the info from the existence check, or from the poll that
+   *   saw `running` when the sandbox was `pending`.
+   * - `"resumed"`: the info from the poll that saw `running`.
+   * - `"created"`, `create`, or `connect`: `null`.
+   *
+   * This field stays fixed after bind time. Call `info()` to fetch live data
+   * from the server.
+   */
+  readonly bindInfo: Traced<SandboxInfo> | null = null;
   private readonly proxy: SandboxProxyConnection;
   private ownsSandbox = false;
   private lifecycleClient: SandboxClient | null = null;
@@ -740,16 +780,19 @@ export class Sandbox {
    *    flight), wait until it is `Running`, the same way `create` blocks
    *    for its own caller.
    * 5. When the sandbox is suspended, `resume()` it. Disable with
-   *    `resume: false`.
+   *    `resume: false`. When `resume` is `false`, proxy traffic wakes the
+   *    sandbox if `autoResume` is enabled. Otherwise call `resume()` first.
    *
    * Concurrent callers that use the same name all converge on the same
    * sandbox. The configuration options (`image`, `cpus`, ...) apply only
    * when the call creates a new sandbox; an existing sandbox is returned
    * as-is, with whatever configuration it already has.
    *
-   * The returned handle carries the canonical `sandboxId` (not the name)
-   * and records what the call did in `bindOutcome`: `"created"`,
-   * `"attached"`, or `"resumed"`. See {@link GetOrCreateOutcome}.
+   * The returned handle carries the canonical `sandboxId` (not the name).
+   * It records what the call did in `bindOutcome` (`"created"`, `"attached"`,
+   * or `"resumed"`) and keeps the bind-time info in `bindInfo`. For an
+   * existing sandbox, the handle routes proxy traffic from `bindInfo`. See
+   * {@link GetOrCreateOutcome}.
    *
    * For about a second after `terminate()`, the name still resolves and
    * the sandbox still reports `running`. A `getOrCreate` in that window
@@ -803,20 +846,20 @@ export class Sandbox {
           ...createOptions,
           sandboxId: name,
         });
-        // connect returns a lazy handle without checking that the name
-        // exists; this status fetch is the existence check that routes a
-        // free name to the create step below.
-        const status = await sandbox.status();
+        // connect returns a lazy handle without checking that the name exists.
+        // This info fetch checks existence and provides the routing data.
+        const info = await sandbox.info();
+        const status = info.status;
         if (status === SandboxStatus.PENDING) {
-          // Another caller's create is still starting this sandbox. Match
-          // create(): block until Running, then pick up fresh proxy
-          // routing before handing the sandbox out.
+          // Another caller's create is still starting this sandbox. Block
+          // until Running and refresh proxy routing before returning.
           const waitTimeout = createOptions.requestTimeout ?? 300;
-          await sandbox.refreshRoutingWhenRunning(
+          const running = await sandbox.refreshRoutingWhenRunning(
             Date.now() + waitTimeout * 1000,
             0.5,
             waitTimeout,
           );
+          return markBindOutcome(sandbox, "attached", running);
         } else if (
           resume &&
           (status === SandboxStatus.SUSPENDED ||
@@ -829,31 +872,31 @@ export class Sandbox {
             // progress; wait for the suspend to settle first.
             settled = await sandbox.waitOutSuspending(waitTimeout, name);
           }
+          let running: Traced<SandboxInfo>;
           if (settled === SandboxStatus.SUSPENDED) {
-            await sandbox.resume({ timeout: waitTimeout });
+            running = await sandbox.resumeAndRefresh({ timeout: waitTimeout });
           } else if (settled === SandboxStatus.TERMINATED) {
             // The sandbox died while suspending; the name may be free
             // again. Retry the loop.
             continue;
           } else {
-            // Another caller resumed it first. The resumed sandbox may
-            // live elsewhere, so this handle's routing from before the
-            // suspend is stale. Match the PENDING branch: block until
-            // Running with fresh proxy routing.
-            await sandbox.refreshRoutingWhenRunning(
+            // Another caller resumed it first. Wait until Running and refresh
+            // proxy routing from the server response.
+            running = await sandbox.refreshRoutingWhenRunning(
               Date.now() + waitTimeout * 1000,
               0.5,
               waitTimeout,
             );
           }
-          return markBindOutcome(sandbox, "resumed");
+          return markBindOutcome(sandbox, "resumed", running);
         }
-        return markBindOutcome(sandbox, "attached");
+        await sandbox.seedProxyFromInfo(info);
+        return markBindOutcome(sandbox, "attached", info);
       } catch (err) {
         if (!(err instanceof SandboxNotFoundError)) throw err;
         try {
           const created = await Sandbox.create({ ...createOptions, name });
-          return markBindOutcome(created, "created");
+          return markBindOutcome(created, "created", null);
         } catch (createErr) {
           if (
             createErr instanceof RemoteAPIError &&
@@ -1010,17 +1053,31 @@ export class Sandbox {
    * reconnect before issuing process/file/PTY operations.
    */
   async resume(options?: SuspendResumeOptions): Promise<void> {
+    if (options?.wait === false) {
+      const client = this.requireLifecycleClient("resume");
+      await client.resume(this.lifecycleIdentifier, options);
+      return;
+    }
+    await this.resumeAndRefresh(options);
+  }
+
+  private async resumeAndRefresh(
+    options?: Omit<SuspendResumeOptions, "wait">,
+  ): Promise<Traced<SandboxInfo>> {
     const client = this.requireLifecycleClient("resume");
-    const wait = options?.wait !== false;
     const timeout = options?.timeout ?? 300;
     const pollInterval = options?.pollInterval ?? 1;
     const deadline = Date.now() + timeout * 1000;
     await client.resume(this.lifecycleIdentifier, {
       ...options,
+      wait: true,
       timeout: Math.max(0, (deadline - Date.now()) / 1000),
     });
-    if (!wait) return;
-    await this.refreshRoutingWhenRunning(deadline, pollInterval, timeout);
+    return this.refreshRoutingWhenRunning(deadline, pollInterval, timeout);
+  }
+
+  private async seedProxyFromInfo(info: Traced<SandboxInfo>): Promise<void> {
+    await this.proxy.seedFromInfo(info);
   }
 
   /**
@@ -1055,7 +1112,7 @@ export class Sandbox {
     deadline: number,
     pollInterval: number,
     timeout: number,
-  ): Promise<void> {
+  ): Promise<Traced<SandboxInfo>> {
     const client = this.requireLifecycleClient("refresh proxy routing");
     let last: SandboxInfo | undefined;
     while (Date.now() < deadline) {
@@ -1065,7 +1122,7 @@ export class Sandbox {
         (info.sandboxUrl != null || this.proxy.hasExplicitProxyUrl())
       ) {
         await this.proxy.refreshFromInfo(info);
-        return;
+        return info;
       }
       if (info.status === SandboxStatus.TERMINATED) {
         throw new SandboxError(

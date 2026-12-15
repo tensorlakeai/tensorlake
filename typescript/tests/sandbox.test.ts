@@ -90,12 +90,39 @@ describe("Sandbox", () => {
       // answers; `create`/`connect` handles have no bind outcome.
       expect(sbx.sandboxId).toBe("demo-name");
       expect(sbx.bindOutcome).toBeNull();
+      expect(sbx.bindInfo).toBeNull();
 
       await sbx.status();
 
       expect(stub.client.getSandbox).toHaveBeenCalledWith("demo-name");
       expect(sbx.sandboxId).toBe("sbx-canonical");
       expect(sbx.name).toBe("demo-name");
+      sbx.close();
+    });
+
+    it("leaves bindOutcome and bindInfo null for create()", async () => {
+      installNativeStub({
+        client: {
+          createSandbox: vi.fn(async () => ({
+            traceId: "t",
+            json: JSON.stringify({
+              sandbox_id: "sbx-created",
+              status: "running",
+              sandbox_url: "https://sbx-created.sandbox.tensorlake.ai",
+              routing_hint: "hint-created",
+            }),
+          })),
+        },
+      });
+
+      const sbx = await Sandbox.create({
+        apiKey: "key",
+        apiUrl: "https://api.tensorlake.ai",
+      });
+
+      expect(sbx.sandboxId).toBe("sbx-created");
+      expect(sbx.bindOutcome).toBeNull();
+      expect(sbx.bindInfo).toBeNull();
       sbx.close();
     });
   });
@@ -1559,6 +1586,204 @@ describe("Sandbox", () => {
       const mounts = await sbx.listFileSystems();
       expect(mounts.map((m) => m.fileSystemId)).toEqual(["file_system_abc"]);
       expect(mounts[0].mountPath).toBe("/mnt/skills");
+      sbx.close();
+    });
+  });
+
+  describe("getOrCreate proxy seeding", () => {
+    it("sends one getSandbox request for a running sandbox across getOrCreate, bindInfo, and a proxy op", async () => {
+      const stub = installNativeStub({
+        client: {
+          getSandbox: vi.fn(async () => ({
+            traceId: "trace-running",
+            json: JSON.stringify({
+              id: "sbx-1",
+              name: "demo-name",
+              namespace: "default",
+              status: "running",
+              image: "agent:v2",
+              resources: { cpus: 1, memory_mb: 1024, disk_mb: 1024 },
+              sandbox_url: "https://sbx-1.sandbox.tensorlake.ai",
+              routing_hint: "hint-running",
+            }),
+          })),
+        },
+        proxy: {
+          health: vi.fn(async () => ({
+            traceId: "t",
+            json: JSON.stringify({ healthy: true }),
+          })),
+        },
+      });
+
+      const sbx = await Sandbox.getOrCreate("demo-name", {
+        apiKey: "key",
+        apiUrl: "https://api.tensorlake.ai",
+      });
+      const image = sbx.bindInfo?.image;
+      await sbx.health();
+
+      expect(sbx.bindOutcome).toBe("attached");
+      expect(image).toBe("agent:v2");
+      expect(sbx.bindInfo?.status).toBe(SandboxStatus.RUNNING);
+      expect(stub.client.getSandbox).toHaveBeenCalledTimes(1);
+      expect(stub.client.connectProxy).toHaveBeenCalledTimes(1);
+      expect(stub.client.connectProxy).toHaveBeenCalledWith(
+        "https://sbx-1.sandbox.tensorlake.ai",
+        "sbx-1",
+        "hint-running",
+        null,
+      );
+      sbx.close();
+    });
+
+    it("sends one getSandbox request for a suspended sandbox with resume=false", async () => {
+      const stub = installNativeStub({
+        client: {
+          getSandbox: vi.fn(async () => ({
+            traceId: "trace-suspended",
+            json: JSON.stringify({
+              id: "sbx-2",
+              name: "demo-suspended",
+              namespace: "default",
+              status: "suspended",
+              image: "agent:v1",
+              resources: { cpus: 1, memory_mb: 1024, disk_mb: 1024 },
+              sandbox_url: "https://sbx-2.sandbox.tensorlake.ai",
+            }),
+          })),
+        },
+        proxy: {
+          health: vi.fn(async () => ({
+            traceId: "t",
+            json: JSON.stringify({ healthy: true }),
+          })),
+        },
+      });
+
+      const sbx = await Sandbox.getOrCreate("demo-suspended", {
+        apiKey: "key",
+        apiUrl: "https://api.tensorlake.ai",
+        resume: false,
+      });
+      const status = sbx.bindInfo?.status;
+      await sbx.health();
+
+      expect(sbx.bindOutcome).toBe("attached");
+      expect(status).toBe(SandboxStatus.SUSPENDED);
+      expect(stub.client.getSandbox).toHaveBeenCalledTimes(1);
+      expect(stub.client.connectProxy).toHaveBeenCalledTimes(1);
+      expect(stub.client.connectProxy).toHaveBeenCalledWith(
+        "https://sbx-2.sandbox.tensorlake.ai",
+        "sbx-2",
+        null,
+        null,
+      );
+      sbx.close();
+    });
+
+    it.each([undefined, "   "])(
+      "skips seeding and resolves lazily when sandboxUrl is %j",
+      async (missingUrl) => {
+        const responses = [
+          JSON.stringify({
+            id: "sbx-3",
+            name: "demo-fallback",
+            namespace: "default",
+            status: "running",
+            resources: { cpus: 1, memory_mb: 1024, disk_mb: 1024 },
+            ...(missingUrl !== undefined ? { sandbox_url: missingUrl } : {}),
+          }),
+          JSON.stringify({
+            id: "sbx-3",
+            name: "demo-fallback",
+            namespace: "default",
+            status: "running",
+            resources: { cpus: 1, memory_mb: 1024, disk_mb: 1024 },
+            sandbox_url: "https://sbx-3.sandbox.tensorlake.ai",
+            routing_hint: "hint-lazy",
+          }),
+        ];
+        const stub = installNativeStub({
+          client: {
+            getSandbox: vi.fn(async () => ({
+              traceId: "t",
+              json: responses.shift()!,
+            })),
+          },
+          proxy: {
+            health: vi.fn(async () => ({
+              traceId: "t",
+              json: JSON.stringify({ healthy: true }),
+            })),
+          },
+        });
+
+        const sbx = await Sandbox.getOrCreate("demo-fallback", {
+          apiKey: "key",
+          apiUrl: "https://api.tensorlake.ai",
+        });
+
+        expect(sbx.bindOutcome).toBe("attached");
+        expect(sbx.bindInfo?.sandboxId).toBe("sbx-3");
+        expect(stub.client.getSandbox).toHaveBeenCalledTimes(1);
+        expect(stub.client.connectProxy).not.toHaveBeenCalled();
+
+        await sbx.health();
+
+        expect(stub.client.getSandbox).toHaveBeenCalledTimes(2);
+        expect(stub.client.connectProxy).toHaveBeenCalledTimes(1);
+        expect(stub.client.connectProxy).toHaveBeenCalledWith(
+          "https://sbx-3.sandbox.tensorlake.ai",
+          "sbx-3",
+          "hint-lazy",
+          null,
+        );
+        sbx.close();
+      },
+    );
+
+    it("does not replace an explicit proxyUrl during seeding", async () => {
+      const stub = installNativeStub({
+        client: {
+          getSandbox: vi.fn(async () => ({
+            traceId: "t",
+            json: JSON.stringify({
+              id: "sbx-4",
+              name: "demo-explicit",
+              namespace: "default",
+              status: "running",
+              resources: { cpus: 1, memory_mb: 1024, disk_mb: 1024 },
+              sandbox_url: "https://server.sandbox.tensorlake.ai",
+              routing_hint: "server-hint",
+            }),
+          })),
+        },
+        proxy: {
+          health: vi.fn(async () => ({
+            traceId: "t",
+            json: JSON.stringify({ healthy: true }),
+          })),
+        },
+      });
+
+      const sbx = await Sandbox.getOrCreate("demo-explicit", {
+        apiKey: "key",
+        apiUrl: "https://api.tensorlake.ai",
+        proxyUrl: "https://caller-proxy.example.com",
+      });
+      await sbx.health();
+
+      expect(sbx.bindOutcome).toBe("attached");
+      expect(sbx.bindInfo?.sandboxId).toBe("sbx-4");
+      expect(stub.client.getSandbox).toHaveBeenCalledTimes(1);
+      expect(stub.client.connectProxy).toHaveBeenCalledTimes(1);
+      expect(stub.client.connectProxy).toHaveBeenCalledWith(
+        "https://caller-proxy.example.com",
+        "demo-explicit",
+        null,
+        null,
+      );
       sbx.close();
     });
   });
