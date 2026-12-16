@@ -11,7 +11,8 @@
   "preferUnplugged": true,
   "main": "tensorlake-node.node",
   "files": [
-    "tensorlake-node.node"
+    "tensorlake-node.node",
+    "THIRD_PARTY_NOTICES.txt"
   ],
   "engines": {
     "node": ">=22.0.0"

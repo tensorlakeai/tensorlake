@@ -32,6 +32,7 @@ module-name = "tensorlake._cloud_sdk"
 python-source = "src"
 include = [
     { path = "LICENSE", format = "sdist" },
+    { path = "src/tensorlake/THIRD_PARTY_NOTICES.txt", format = "wheel" },
 ]
 
 [tool.black]
