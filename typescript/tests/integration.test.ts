@@ -108,23 +108,34 @@ async function createAndConnectWithStartupRetry(
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
+function isRunningContainer(container: PoolContainerInfo): boolean {
+  return container.state.toLowerCase() === "running";
+}
+
 async function pollPoolContainers(
   client: SandboxClient,
   poolId: string,
   minCount: number,
   timeoutSec = SANDBOX_POOL_TIMEOUT_SEC,
   intervalMs = 1000,
+  requireRunning = false,
 ): Promise<PoolContainerInfo[]> {
   const deadline = Date.now() + timeoutSec * 1000;
   let containers: PoolContainerInfo[] = [];
   while (Date.now() < deadline) {
     const detail = await client.getPool(poolId);
     containers = detail.containers ?? [];
-    if (containers.length >= minCount) return containers;
+    const ready = requireRunning
+      ? containers.filter(isRunningContainer)
+      : containers;
+    if (ready.length >= minCount) return containers;
     await sleep(intervalMs);
   }
+  const summary = containers
+    .map((c) => `${c.id}:${c.state}:${c.sandboxId ?? "none"}`)
+    .join(", ");
   throw new Error(
-    `Pool ${poolId} did not reach ${minCount} containers within ${timeoutSec}s (last: ${containers.length})`,
+    `Pool ${poolId} did not reach ${minCount} ${requireRunning ? "running " : ""}containers within ${timeoutSec}s (last: [${summary}])`,
   );
 }
 
@@ -929,8 +940,17 @@ describe(
     });
 
     it("warm container is created", async () => {
-      const containers = await pollPoolContainers(client, poolId, 1);
+      // Pool claims require a running warm container.
+      const containers = await pollPoolContainers(
+        client,
+        poolId,
+        1,
+        SANDBOX_POOL_TIMEOUT_SEC,
+        1000,
+        true,
+      );
       expect(containers).toHaveLength(1);
+      expect(isRunningContainer(containers[0])).toBe(true);
       expect(containers[0].sandboxId).toBeUndefined();
       warmContainerId = containers[0].id;
     });
@@ -1041,7 +1061,14 @@ describe(
     });
 
     it("claims sandbox from pool", async () => {
-      await pollPoolContainers(client, poolId, 1);
+      await pollPoolContainers(
+        client,
+        poolId,
+        1,
+        SANDBOX_POOL_TIMEOUT_SEC,
+        1000,
+        true,
+      );
       const resp = await client.claim(poolId);
       sandboxId = resp.sandboxId;
     });
