@@ -46,6 +46,14 @@ Install it with the install script:
 curl -fsSL https://tensorlake.ai/install | sh
 ```
 
+### Third-party notices
+
+In releases with bundled notices, run `tl --third-party-notices` or open
+`THIRD_PARTY_NOTICES.txt` in the CLI archive. Python wheels include the file
+under `tensorlake/`. Each native npm package includes it next to
+`tensorlake-node.node`. These files list dependency versions, source links,
+and license texts for the release target.
+
 ### Setup
 
 Sign up at [cloud.tensorlake.ai](https://cloud.tensorlake.ai/) and get your API key.

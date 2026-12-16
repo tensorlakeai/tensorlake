@@ -57,6 +57,11 @@ Contexts:
   Tokens go to the OS keychain; set TENSORLAKE_TOKEN_STORAGE=file to keep them in a file"
 )]
 struct Cli {
+    /// Print the third-party licenses and notices bundled with this release
+    #[cfg(bundled_notices)]
+    #[arg(long)]
+    third_party_notices: bool,
+
     /// Show detailed error information and stack traces
     #[arg(long, env = "TENSORLAKE_DEBUG")]
     debug: bool,
@@ -2090,6 +2095,12 @@ async fn main() {
         Ok(cli) => cli,
         Err(e) => e.exit(),
     };
+    #[cfg(bundled_notices)]
+    if cli.third_party_notices {
+        print!("{}", include_str!("../notices/THIRD_PARTY_NOTICES.txt"));
+        return;
+    }
+
     let command = match cli.command {
         Some(command) => command,
         None => {

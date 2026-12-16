@@ -170,3 +170,11 @@ cython_debug/
 .vscode
 .tensorlake/
 .worktrees/
+
+# Generated for the target selected by the release job
+/crates/cli/notices/THIRD_PARTY_NOTICES.txt
+/src/tensorlake/THIRD_PARTY_NOTICES.txt
+/typescript/npm/*/THIRD_PARTY_NOTICES.txt
+/typescript/npm/*/LICENSE
+/typescript/LICENSE
+/typescript/tensorlake-wrapper/LICENSE
