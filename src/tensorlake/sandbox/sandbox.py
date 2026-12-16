@@ -229,6 +229,7 @@ class Sandbox:
         self._identifier = sandbox_identifier
         self._sandbox_id: str | None = None
         self._bind_outcome: GetOrCreateOutcome | None = None
+        self._bind_info: SandboxInfo | None = None
         self._trace_id: str | None = None
         self._cached_info: SandboxInfo | None = None
         self._owns_sandbox: bool = False
@@ -785,7 +786,9 @@ class Sandbox:
            in flight), wait until it is ``Running``, the same way
            :meth:`create` blocks for its own caller.
         5. When the sandbox is suspended, ``resume()`` it. Disable with
-           ``resume=False``.
+           ``resume=False``. When ``resume`` is ``False``, proxy traffic
+           wakes the sandbox if ``auto_resume`` is enabled. Otherwise call
+           ``resume()`` first.
 
         Concurrent callers that use the same name all converge on the same
         sandbox. The configuration arguments (``image``, ``cpus``, ...)
@@ -793,8 +796,10 @@ class Sandbox:
         is returned as-is, with whatever configuration it already has.
 
         The returned handle records what the call did in
-        :attr:`bind_outcome`: ``"created"``, ``"attached"``, or
-        ``"resumed"``. See :data:`~tensorlake.sandbox.GetOrCreateOutcome`.
+        :attr:`bind_outcome` (``"created"``, ``"attached"``, or
+        ``"resumed"``) and keeps the bind-time info in :attr:`bind_info`.
+        For an existing sandbox, the handle routes proxy traffic from
+        :attr:`bind_info`. See :data:`~tensorlake.sandbox.GetOrCreateOutcome`.
 
         For about a second after ``terminate()``, the name still resolves
         and the sandbox still reports ``running``. A ``get_or_create`` in
@@ -808,8 +813,9 @@ class Sandbox:
                 ``f"agent-{session_id}"``.
             resume: If True (the default), resume a suspended sandbox before
                 returning, so the handle is immediately usable. If False,
-                the returned handle can point at a suspended sandbox; call
-                ``resume()`` yourself before you run anything.
+                the returned handle can point at a suspended sandbox. Proxy
+                traffic wakes the sandbox when ``auto_resume`` is enabled;
+                otherwise call ``resume()`` first.
 
         All other arguments match :meth:`create` and are used only when a
         new sandbox must be created. ``pool_id`` is the one exception: a
@@ -867,12 +873,13 @@ class Sandbox:
                         # The starting sandbox disappeared or terminated;
                         # the name may be free again.
                         continue
-                # With an explicit proxy_url, connect skips resolution and
-                # cannot see that the name is free; this info() call is then
-                # the existence check that routes a free name to the create
-                # step below. Otherwise connect already cached the info, so
-                # this adds no request.
-                status = sandbox.info().status
+                # connect() caches the info it fetched to set up routing. With
+                # an explicit proxy_url, connect() skips resolution and leaves
+                # _cached_info unset; fetch info() to verify the name exists.
+                info = sandbox._cached_info
+                if info is None:
+                    info = sandbox.info()
+                status = info.status
             except SandboxNotFoundError:
                 try:
                     created = cls.create(
@@ -915,15 +922,18 @@ class Sandbox:
                     last_conflict = e
                     continue
                 created._bind_outcome = "created"
+                created._bind_info = None
                 return created
             if status == SandboxStatus.PENDING:
                 # Another caller's create is still starting this sandbox.
-                # Match create(): block until Running, then pick up fresh
-                # proxy routing before handing the sandbox out.
+                # Block until Running and refresh proxy routing before returning.
                 info = sandbox._fresh_running_info_for_rebind(
                     time.monotonic() + wait_timeout, poll_interval=0.5
                 )
                 sandbox._rebind_proxy(info)
+                sandbox._bind_outcome = "attached"
+                sandbox._bind_info = info
+                return sandbox
             elif resume and status in (
                 SandboxStatus.SUSPENDING,
                 SandboxStatus.SUSPENDED,
@@ -933,23 +943,23 @@ class Sandbox:
                     # progress; wait for the suspend to settle first.
                     status = cls._wait_out_suspending(sandbox, wait_timeout, name)
                 if status == SandboxStatus.SUSPENDED:
-                    sandbox.resume(timeout=wait_timeout)
+                    info = sandbox._resume_and_rebind(timeout=wait_timeout)
                 elif status == SandboxStatus.TERMINATED:
                     # The sandbox died while suspending; the name may be
                     # free again.
                     continue
                 else:
-                    # Another caller resumed it first. The resumed sandbox
-                    # may live elsewhere, so this handle's routing from
-                    # before the suspend is stale. Match the PENDING
-                    # branch: block until Running with fresh proxy routing.
+                    # Another caller resumed it first. Wait until Running and
+                    # refresh proxy routing from the server response.
                     info = sandbox._fresh_running_info_for_rebind(
                         time.monotonic() + wait_timeout, poll_interval=0.5
                     )
                     sandbox._rebind_proxy(info)
                 sandbox._bind_outcome = "resumed"
+                sandbox._bind_info = info
                 return sandbox
             sandbox._bind_outcome = "attached"
+            sandbox._bind_info = info
             return sandbox
         raise SandboxError(
             f"get_or_create({name!r}): the name is claimed, but its sandbox "
@@ -975,8 +985,7 @@ class Sandbox:
         deadline = time.monotonic() + wait_timeout
         while time.monotonic() < deadline:
             time.sleep(0.5)
-            # info() serves the cached SUSPENDING info from connect(); the
-            # status accessor always fetches fresh state from the server.
+            # Read status from the server on each poll.
             status = sandbox.status
             if status != SandboxStatus.SUSPENDING:
                 return status
@@ -1167,6 +1176,25 @@ class Sandbox:
             self.sandbox_id, wait=wait, timeout=timeout, poll_interval=poll_interval
         )
 
+    def _resume_and_rebind(
+        self,
+        timeout: float = 300,
+        poll_interval: float = 1.0,
+    ) -> SandboxInfo:
+        """Resume this sandbox, wait until Running, rebind proxy routing, and return the info."""
+        self._require_lifecycle_client("resume")
+        deadline = time.monotonic() + timeout
+        remaining = max(0.0, deadline - time.monotonic())
+        self._lifecycle_client.resume(
+            self._lifecycle_identifier(),
+            wait=True,
+            timeout=remaining,
+            poll_interval=poll_interval,
+        )
+        info = self._fresh_running_info_for_rebind(deadline, poll_interval)
+        self._rebind_proxy(info)
+        return info
+
     def resume(
         self,
         wait: bool = True,
@@ -1194,18 +1222,16 @@ class Sandbox:
             SandboxError: If the sandbox does not resume within timeout,
                 or terminates unexpectedly.
         """
-        self._require_lifecycle_client("resume")
-        deadline = time.monotonic() + timeout
-        remaining = max(0.0, deadline - time.monotonic())
-        self._lifecycle_client.resume(
-            self._lifecycle_identifier(),
-            wait=wait,
-            timeout=remaining,
-            poll_interval=poll_interval,
-        )
-        if wait:
-            info = self._fresh_running_info_for_rebind(deadline, poll_interval)
-            self._rebind_proxy(info)
+        if not wait:
+            self._require_lifecycle_client("resume")
+            self._lifecycle_client.resume(
+                self._lifecycle_identifier(),
+                wait=False,
+                timeout=max(0.0, timeout),
+                poll_interval=poll_interval,
+            )
+            return
+        self._resume_and_rebind(timeout=timeout, poll_interval=poll_interval)
 
     def attach_file_system(
         self,
@@ -1446,6 +1472,20 @@ class Sandbox:
         handles from :meth:`create` or :meth:`connect`.
         """
         return self._bind_outcome
+
+    @property
+    def bind_info(self) -> SandboxInfo | None:
+        """Snapshot of the sandbox info that :meth:`get_or_create` used for routing.
+
+        - ``"attached"``: the info from :meth:`connect`, or from the poll that
+          saw ``running`` when the sandbox was ``pending``.
+        - ``"resumed"``: the info from the poll that saw ``running``.
+        - ``"created"``, :meth:`create`, or :meth:`connect`: ``None``.
+
+        This value stays fixed after bind time. Call :meth:`info` to fetch
+        live data from the server.
+        """
+        return self._bind_info
 
     @property
     def trace_id(self) -> str | None:

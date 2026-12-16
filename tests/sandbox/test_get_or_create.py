@@ -1,11 +1,11 @@
 """Unit tests for ``Sandbox.get_or_create`` / ``AsyncSandbox.get_or_create``.
 
-These tests mock the ``connect``/``create`` classmethods, so they run without
-a server or the compiled cloud SDK.
+These tests mock the ``connect``/``create`` classmethods or use fake Rust
+clients, so they run without a server or the compiled cloud SDK.
 """
 
+import json
 import unittest
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from tensorlake.sandbox import (
@@ -13,25 +13,146 @@ from tensorlake.sandbox import (
     RemoteAPIError,
     Sandbox,
     SandboxError,
+    SandboxInfo,
     SandboxNotFoundError,
     SandboxNotRoutableError,
     SandboxStatus,
+)
+from tests.sandbox.test_client_rust_backend import (
+    _FakeRustClient,
+    _FakeRustProxyClient,
+)
+from tests.sandbox.test_client_rust_backend_async import (
+    _FakeAsyncRustClient,
+    _FakeAsyncRustProxyClient,
 )
 
 _NAME = "agent-session-123"
 
 
+def _make_info(status: SandboxStatus, **overrides) -> SandboxInfo:
+    payload = {
+        "id": "sbx-uuid-1",
+        "namespace": "default",
+        "status": status.value,
+        "image": "my-agent:v1",
+        "resources": {"cpus": 1.0, "memory_mb": 1024, "disk_mb": 1024},
+        "name": _NAME,
+        "sandbox_url": "https://sbx-uuid-1.sandbox.tensorlake.ai",
+        "routing_hint": "hint-running" if status == SandboxStatus.RUNNING else None,
+    }
+    payload.update(overrides)
+    return SandboxInfo.model_validate(payload)
+
+
 def _sandbox_mock(status: SandboxStatus) -> MagicMock:
     sandbox = MagicMock(spec=Sandbox)
-    sandbox.info.return_value = SimpleNamespace(status=status)
+    initial_info = _make_info(status)
+    running_info = _make_info(SandboxStatus.RUNNING, routing_hint="hint-after-running")
+    sandbox._cached_info = initial_info
+    sandbox.info.return_value = initial_info
+    sandbox._resume_and_rebind.return_value = running_info
+    sandbox._fresh_running_info_for_rebind.return_value = running_info
+    sandbox._initial_info = initial_info
+    sandbox._running_info = running_info
     return sandbox
 
 
 def _async_sandbox_mock(status: SandboxStatus) -> MagicMock:
     sandbox = MagicMock(spec=AsyncSandbox)
-    sandbox.info = AsyncMock(return_value=SimpleNamespace(status=status))
-    sandbox.resume = AsyncMock()
+    initial_info = _make_info(status)
+    running_info = _make_info(SandboxStatus.RUNNING, routing_hint="hint-after-running")
+    sandbox._cached_info = initial_info
+    sandbox.info = AsyncMock(return_value=initial_info)
+    sandbox._resume_and_rebind = AsyncMock(return_value=running_info)
+    sandbox._fresh_running_info_for_rebind = AsyncMock(return_value=running_info)
+    sandbox._initial_info = initial_info
+    sandbox._running_info = running_info
     return sandbox
+
+
+class _CountingProxyClient(_FakeRustProxyClient):
+    def health_json(self):
+        return "trace-health", '{"healthy": true}'
+
+
+class _CountingRustClient(_FakeRustClient):
+    def __init__(self, payload: dict):
+        super().__init__()
+        self._payload = payload
+        self.get_calls = 0
+
+    def get_sandbox_json(self, sandbox_id):
+        self.get_calls += 1
+        self.last_get_sandbox_id = sandbox_id
+        return "trace-get-sandbox", json.dumps(self._payload)
+
+    def create_sandbox(self, request_json):
+        self.create_request_json = request_json
+        return (
+            "trace-create-sandbox",
+            json.dumps(
+                {
+                    "sandbox_id": "sbx-created",
+                    "status": "running",
+                    "sandbox_url": "https://sbx-created.sandbox.tensorlake.ai",
+                    "routing_hint": "hint-created",
+                }
+            ),
+        )
+
+    def connect_proxy(
+        self, *, proxy_url, sandbox_id, routing_hint=None, request_timeout_sec=None
+    ):
+        super().connect_proxy(
+            proxy_url=proxy_url,
+            sandbox_id=sandbox_id,
+            routing_hint=routing_hint,
+            request_timeout_sec=request_timeout_sec,
+        )
+        return _CountingProxyClient(proxy_url)
+
+
+class _CountingAsyncProxyClient(_FakeAsyncRustProxyClient):
+    async def health_json_async(self):
+        return "trace-health", '{"healthy": true}'
+
+
+class _CountingAsyncRustClient(_FakeAsyncRustClient):
+    def __init__(self, payload: dict):
+        super().__init__()
+        self._payload = payload
+        self.get_calls = 0
+
+    async def get_sandbox_json_async(self, *, sandbox_id) -> tuple[str, str]:
+        self.get_calls += 1
+        self.last_get_sandbox_id = sandbox_id
+        return "trace-get-sandbox", json.dumps(self._payload)
+
+    async def create_sandbox_async(self, *, request_json):
+        self.create_request_json = request_json
+        return (
+            "trace-create-sandbox",
+            json.dumps(
+                {
+                    "sandbox_id": "sbx-created",
+                    "status": "running",
+                    "sandbox_url": "https://sbx-created.sandbox.tensorlake.ai",
+                    "routing_hint": "hint-created",
+                }
+            ),
+        )
+
+    def connect_proxy(
+        self, *, proxy_url, sandbox_id, routing_hint=None, request_timeout_sec=None
+    ):
+        super().connect_proxy(
+            proxy_url=proxy_url,
+            sandbox_id=sandbox_id,
+            routing_hint=routing_hint,
+            request_timeout_sec=request_timeout_sec,
+        )
+        return _CountingAsyncProxyClient(proxy_url)
 
 
 class TestGetOrCreate(unittest.TestCase):
@@ -46,10 +167,12 @@ class TestGetOrCreate(unittest.TestCase):
             )
         self.assertIs(result, existing)
         self.assertEqual(existing._bind_outcome, "attached")
+        self.assertIs(existing._bind_info, existing._initial_info)
         self.assertEqual(connect.call_count, 1)
         self.assertEqual(connect.call_args.args, (_NAME,))
+        existing.info.assert_not_called()
         create.assert_not_called()
-        existing.resume.assert_not_called()
+        existing._resume_and_rebind.assert_not_called()
 
     def test_existing_suspended_sandbox_is_resumed(self):
         existing = _sandbox_mock(SandboxStatus.SUSPENDED)
@@ -60,7 +183,9 @@ class TestGetOrCreate(unittest.TestCase):
             result = Sandbox.get_or_create(_NAME)
         self.assertIs(result, existing)
         self.assertEqual(existing._bind_outcome, "resumed")
-        existing.resume.assert_called_once_with(timeout=300.0)
+        self.assertIs(existing._bind_info, existing._running_info)
+        existing._resume_and_rebind.assert_called_once_with(timeout=300.0)
+        existing.info.assert_not_called()
         create.assert_not_called()
 
     def test_request_timeout_is_passed_to_resume(self):
@@ -72,7 +197,7 @@ class TestGetOrCreate(unittest.TestCase):
             patch.object(Sandbox, "create"),
         ):
             Sandbox.get_or_create(_NAME, request_timeout=17.0)
-        existing.resume.assert_called_once_with(timeout=17.0)
+        existing._resume_and_rebind.assert_called_once_with(timeout=17.0)
 
     def test_resume_false_skips_resume(self):
         existing = _sandbox_mock(SandboxStatus.SUSPENDED)
@@ -85,17 +210,17 @@ class TestGetOrCreate(unittest.TestCase):
         # No resume happened, so the outcome is a plain attach even though
         # the sandbox is suspended.
         self.assertEqual(existing._bind_outcome, "attached")
-        existing.resume.assert_not_called()
-        # The info() call stays even with resume=False: it is the existence
-        # check when connect skipped resolution (explicit proxy_url), and it
-        # is served from the connect cache otherwise.
-        existing.info.assert_called_once_with()
+        self.assertIs(existing._bind_info, existing._initial_info)
+        self.assertEqual(existing._bind_info.status, SandboxStatus.SUSPENDED)
+        existing._resume_and_rebind.assert_not_called()
+        existing.info.assert_not_called()
 
     def test_unverified_connect_handle_missing_sandbox_is_created(self):
         # With an explicit proxy_url, connect skips resolution and returns a
         # handle for a name that may not exist. The 404 then surfaces from
         # info(); get_or_create must treat it as "name is free" and create.
         dead = MagicMock(spec=Sandbox)
+        dead._cached_info = None
         dead.info.side_effect = SandboxNotFoundError(_NAME)
         created = _sandbox_mock(SandboxStatus.RUNNING)
         with (
@@ -104,9 +229,11 @@ class TestGetOrCreate(unittest.TestCase):
         ):
             result = Sandbox.get_or_create(_NAME, proxy_url="http://proxy.example.test")
         self.assertIs(result, created)
+        self.assertEqual(created._bind_outcome, "created")
+        self.assertIsNone(created._bind_info)
         create.assert_called_once()
         self.assertEqual(create.call_args.kwargs["name"], _NAME)
-        dead.resume.assert_not_called()
+        dead._resume_and_rebind.assert_not_called()
 
     def test_missing_sandbox_is_created(self):
         created = _sandbox_mock(SandboxStatus.RUNNING)
@@ -124,6 +251,7 @@ class TestGetOrCreate(unittest.TestCase):
             )
         self.assertIs(result, created)
         self.assertEqual(created._bind_outcome, "created")
+        self.assertIsNone(created._bind_info)
         self.assertEqual(connect.call_count, 1)
         create.assert_called_once()
         self.assertEqual(create.call_args.kwargs["name"], _NAME)
@@ -132,7 +260,7 @@ class TestGetOrCreate(unittest.TestCase):
         self.assertEqual(create.call_args.kwargs["exposed_ports"], [])
         # A fresh create is already running; no info/resume round-trip.
         created.info.assert_not_called()
-        created.resume.assert_not_called()
+        created._resume_and_rebind.assert_not_called()
 
     def test_lost_create_race_attaches_to_winner(self):
         winner = _sandbox_mock(SandboxStatus.RUNNING)
@@ -151,6 +279,8 @@ class TestGetOrCreate(unittest.TestCase):
         ):
             result = Sandbox.get_or_create(_NAME)
         self.assertIs(result, winner)
+        self.assertEqual(winner._bind_outcome, "attached")
+        self.assertIs(winner._bind_info, winner._initial_info)
         self.assertEqual(connect.call_count, 2)
         self.assertEqual(create.call_count, 1)
         self.assertEqual(sleep.call_count, 1)
@@ -172,15 +302,16 @@ class TestGetOrCreate(unittest.TestCase):
         ):
             result = Sandbox.get_or_create(_NAME)
         self.assertIs(result, winner)
-        winner.resume.assert_called_once_with(timeout=300.0)
+        self.assertEqual(winner._bind_outcome, "resumed")
+        self.assertIs(winner._bind_info, winner._running_info)
+        winner._resume_and_rebind.assert_called_once_with(timeout=300.0)
 
     def test_suspending_sandbox_settles_before_resume(self):
         # The server rejects resume while a suspend is still in progress,
         # so get_or_create must wait until the sandbox is Suspended before
-        # it calls resume().
+        # it calls resume.
         winner = _sandbox_mock(SandboxStatus.SUSPENDING)
-        # info() serves the cached SUSPENDING info from connect(); the wait
-        # loop polls the fresh ``status`` property instead.
+        # The wait loop polls the status property from the server.
         type(winner).status = PropertyMock(
             side_effect=[
                 SandboxStatus.SUSPENDING,
@@ -195,14 +326,14 @@ class TestGetOrCreate(unittest.TestCase):
         ):
             result = Sandbox.get_or_create(_NAME)
         self.assertIs(result, winner)
-        winner.resume.assert_called_once_with(timeout=300.0)
+        self.assertEqual(winner._bind_outcome, "resumed")
+        self.assertIs(winner._bind_info, winner._running_info)
+        winner._resume_and_rebind.assert_called_once_with(timeout=300.0)
         create.assert_not_called()
 
     def test_suspending_sandbox_resumed_elsewhere_refreshes_routing(self):
         # Another caller resumes the sandbox while this one waits for the
-        # suspend to settle: skip resume() (the sandbox is already coming
-        # back) and refresh proxy routing instead, because the routing from
-        # before the suspend is stale.
+        # suspend to settle: skip resume and refresh proxy routing instead.
         winner = _sandbox_mock(SandboxStatus.SUSPENDING)
         type(winner).status = PropertyMock(
             side_effect=[
@@ -210,7 +341,7 @@ class TestGetOrCreate(unittest.TestCase):
                 SandboxStatus.RUNNING,
             ]
         )
-        running_info = SimpleNamespace(status=SandboxStatus.RUNNING)
+        running_info = _make_info(SandboxStatus.RUNNING, routing_hint="hint-elsewhere")
         winner._fresh_running_info_for_rebind.return_value = running_info
         with (
             patch.object(Sandbox, "connect", return_value=winner),
@@ -223,7 +354,8 @@ class TestGetOrCreate(unittest.TestCase):
         # outcome describes what happened to the sandbox, not who sent the
         # resume request.
         self.assertEqual(winner._bind_outcome, "resumed")
-        winner.resume.assert_not_called()
+        self.assertIs(winner._bind_info, running_info)
+        winner._resume_and_rebind.assert_not_called()
         winner._fresh_running_info_for_rebind.assert_called_once()
         winner._rebind_proxy.assert_called_once_with(running_info)
 
@@ -249,7 +381,9 @@ class TestGetOrCreate(unittest.TestCase):
         ):
             result = Sandbox.get_or_create(_NAME)
         self.assertIs(result, created)
-        dying.resume.assert_not_called()
+        self.assertEqual(created._bind_outcome, "created")
+        self.assertIsNone(created._bind_info)
+        dying._resume_and_rebind.assert_not_called()
         create.assert_called_once()
         self.assertEqual(create.call_args.kwargs["name"], _NAME)
 
@@ -258,7 +392,7 @@ class TestGetOrCreate(unittest.TestCase):
         # get_or_create must block until Running and refresh proxy routing
         # instead of returning an unusable pending handle.
         pending = _sandbox_mock(SandboxStatus.PENDING)
-        running_info = SimpleNamespace(status=SandboxStatus.RUNNING)
+        running_info = _make_info(SandboxStatus.RUNNING, routing_hint="hint-pending")
         pending._fresh_running_info_for_rebind.return_value = running_info
         with (
             patch.object(Sandbox, "connect", return_value=pending),
@@ -267,10 +401,11 @@ class TestGetOrCreate(unittest.TestCase):
             result = Sandbox.get_or_create(_NAME)
         self.assertIs(result, pending)
         self.assertEqual(pending._bind_outcome, "attached")
+        self.assertIs(pending._bind_info, running_info)
         create.assert_not_called()
         pending._fresh_running_info_for_rebind.assert_called_once()
         pending._rebind_proxy.assert_called_once_with(running_info)
-        pending.resume.assert_not_called()
+        pending._resume_and_rebind.assert_not_called()
 
     def test_unroutable_pending_winner_is_waited_on(self):
         # The name's sandbox is still starting and has no sandbox_url, so
@@ -291,9 +426,11 @@ class TestGetOrCreate(unittest.TestCase):
         ):
             result = Sandbox.get_or_create(_NAME)
         self.assertIs(result, running)
+        self.assertEqual(running._bind_outcome, "attached")
+        self.assertIs(running._bind_info, running._initial_info)
         self.assertEqual(connect.call_count, 2)
         create.assert_not_called()
-        running.resume.assert_not_called()
+        running._resume_and_rebind.assert_not_called()
 
     def test_unroutable_winner_terminates_then_name_is_recreated(self):
         # The starting sandbox terminates before it becomes routable: the
@@ -391,8 +528,166 @@ class TestGetOrCreate(unittest.TestCase):
         self.assertEqual(kwargs["namespace"], "ns-1")
         self.assertEqual(kwargs["request_timeout"], 17.0)
 
+    def test_running_sandbox_uses_one_get_across_bind_info_and_proxy_op(self):
+        fake = _CountingRustClient(
+            {
+                "id": "sbx-1",
+                "name": _NAME,
+                "namespace": "default",
+                "status": "running",
+                "image": "agent:v2",
+                "resources": {"cpus": 1.0, "memory_mb": 512, "disk_mb": 1024},
+                "sandbox_url": "https://sbx-1.sandbox.tensorlake.ai",
+                "routing_hint": "hint-running",
+            }
+        )
+        with (
+            patch("tensorlake.sandbox.client._RUST_SANDBOX_CLIENT_AVAILABLE", True),
+            patch(
+                "tensorlake.sandbox.client.RustCloudSandboxClient", return_value=fake
+            ),
+        ):
+            sandbox = Sandbox.get_or_create(
+                _NAME, api_url="http://localhost:8900", api_key="k"
+            )
+            image = sandbox.bind_info.image if sandbox.bind_info else None
+            health = sandbox.health()
+            sandbox.close()
+        self.assertEqual(sandbox.bind_outcome, "attached")
+        self.assertEqual(image, "agent:v2")
+        self.assertEqual(sandbox.bind_info.status, SandboxStatus.RUNNING)
+        self.assertTrue(health.healthy)
+        self.assertEqual(fake.get_calls, 1)
+        self.assertEqual(len(fake.connect_proxy_calls), 1)
+        self.assertEqual(fake.connect_proxy_calls[0]["routing_hint"], "hint-running")
+
+    def test_suspended_resume_false_uses_one_get_across_bind_info_and_proxy_op(self):
+        fake = _CountingRustClient(
+            {
+                "id": "sbx-2",
+                "name": _NAME,
+                "namespace": "default",
+                "status": "suspended",
+                "image": "agent:v1",
+                "resources": {"cpus": 1.0, "memory_mb": 512, "disk_mb": 1024},
+                "sandbox_url": "https://sbx-2.sandbox.tensorlake.ai",
+            }
+        )
+        with (
+            patch("tensorlake.sandbox.client._RUST_SANDBOX_CLIENT_AVAILABLE", True),
+            patch(
+                "tensorlake.sandbox.client.RustCloudSandboxClient", return_value=fake
+            ),
+        ):
+            sandbox = Sandbox.get_or_create(
+                _NAME, resume=False, api_url="http://localhost:8900", api_key="k"
+            )
+            status = sandbox.bind_info.status if sandbox.bind_info else None
+            health = sandbox.health()
+            sandbox.close()
+        self.assertEqual(sandbox.bind_outcome, "attached")
+        self.assertEqual(status, SandboxStatus.SUSPENDED)
+        self.assertTrue(health.healthy)
+        self.assertEqual(fake.get_calls, 1)
+        self.assertEqual(len(fake.connect_proxy_calls), 1)
+        self.assertIsNone(fake.connect_proxy_calls[0]["routing_hint"])
+
+    def test_explicit_proxy_url_fetches_info_once_and_keeps_caller_proxy(self):
+        fake = _CountingRustClient(
+            {
+                "id": "sbx-3",
+                "name": _NAME,
+                "namespace": "default",
+                "status": "running",
+                "image": "agent:v2",
+                "resources": {"cpus": 1.0, "memory_mb": 512, "disk_mb": 1024},
+                "sandbox_url": "https://server.sandbox.tensorlake.ai",
+            }
+        )
+        with (
+            patch("tensorlake.sandbox.client._RUST_SANDBOX_CLIENT_AVAILABLE", True),
+            patch(
+                "tensorlake.sandbox.client.RustCloudSandboxClient", return_value=fake
+            ),
+        ):
+            sandbox = Sandbox.get_or_create(
+                _NAME,
+                proxy_url="https://caller-proxy.example.com",
+                api_url="http://localhost:8900",
+                api_key="k",
+            )
+            sandbox.health()
+            sandbox.close()
+        self.assertEqual(sandbox.bind_outcome, "attached")
+        self.assertEqual(sandbox.bind_info.sandbox_id, "sbx-3")
+        self.assertEqual(fake.get_calls, 1)
+        self.assertEqual(len(fake.connect_proxy_calls), 1)
+        self.assertEqual(
+            fake.connect_proxy_calls[0]["proxy_url"],
+            "https://caller-proxy.example.com",
+        )
+
+    def test_connect_and_create_leave_bind_info_none(self):
+        fake = _CountingRustClient(
+            {
+                "id": "sbx-1",
+                "name": _NAME,
+                "namespace": "default",
+                "status": "running",
+                "resources": {"cpus": 1.0, "memory_mb": 512, "disk_mb": 1024},
+                "sandbox_url": "https://sbx-1.sandbox.tensorlake.ai",
+            }
+        )
+        with (
+            patch("tensorlake.sandbox.client._RUST_SANDBOX_CLIENT_AVAILABLE", True),
+            patch(
+                "tensorlake.sandbox.client.RustCloudSandboxClient", return_value=fake
+            ),
+        ):
+            connected = Sandbox.connect(
+                _NAME, api_url="http://localhost:8900", api_key="k"
+            )
+            created = Sandbox.create(api_url="http://localhost:8900", api_key="k")
+            connected.close()
+            created.close()
+        self.assertIsNone(connected.bind_outcome)
+        self.assertIsNone(connected.bind_info)
+        self.assertIsNone(created.bind_outcome)
+        self.assertIsNone(created.bind_info)
+
 
 class TestAsyncGetOrCreate(unittest.IsolatedAsyncioTestCase):
+    async def test_existing_running_sandbox_is_returned(self):
+        existing = _async_sandbox_mock(SandboxStatus.RUNNING)
+        with (
+            patch.object(
+                AsyncSandbox, "connect", AsyncMock(return_value=existing)
+            ) as connect,
+            patch.object(AsyncSandbox, "create", AsyncMock()) as create,
+        ):
+            result = await AsyncSandbox.get_or_create(_NAME)
+        self.assertIs(result, existing)
+        self.assertEqual(existing._bind_outcome, "attached")
+        self.assertIs(existing._bind_info, existing._initial_info)
+        self.assertEqual(connect.await_count, 1)
+        existing.info.assert_not_awaited()
+        existing._resume_and_rebind.assert_not_awaited()
+        create.assert_not_awaited()
+
+    async def test_resume_false_skips_resume(self):
+        existing = _async_sandbox_mock(SandboxStatus.SUSPENDED)
+        with (
+            patch.object(AsyncSandbox, "connect", AsyncMock(return_value=existing)),
+            patch.object(AsyncSandbox, "create", AsyncMock()),
+        ):
+            result = await AsyncSandbox.get_or_create(_NAME, resume=False)
+        self.assertIs(result, existing)
+        self.assertEqual(existing._bind_outcome, "attached")
+        self.assertIs(existing._bind_info, existing._initial_info)
+        self.assertEqual(existing._bind_info.status, SandboxStatus.SUSPENDED)
+        existing.info.assert_not_awaited()
+        existing._resume_and_rebind.assert_not_awaited()
+
     async def test_existing_suspended_sandbox_is_resumed(self):
         existing = _async_sandbox_mock(SandboxStatus.SUSPENDED)
         with (
@@ -404,24 +699,25 @@ class TestAsyncGetOrCreate(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIs(result, existing)
         self.assertEqual(existing._bind_outcome, "resumed")
-        existing.resume.assert_awaited_once_with(timeout=300.0)
+        self.assertIs(existing._bind_info, existing._running_info)
+        existing._resume_and_rebind.assert_awaited_once_with(timeout=300.0)
+        existing.info.assert_not_awaited()
         create.assert_not_awaited()
 
     async def test_request_timeout_is_passed_to_resume(self):
-        # Async mirror: the configured timeout must reach resume().
+        # Async mirror: the configured timeout must reach resume.
         existing = _async_sandbox_mock(SandboxStatus.SUSPENDED)
         with (
             patch.object(AsyncSandbox, "connect", AsyncMock(return_value=existing)),
             patch.object(AsyncSandbox, "create", AsyncMock()),
         ):
             await AsyncSandbox.get_or_create(_NAME, request_timeout=17.0)
-        existing.resume.assert_awaited_once_with(timeout=17.0)
+        existing._resume_and_rebind.assert_awaited_once_with(timeout=17.0)
 
     async def test_suspending_sandbox_settles_before_resume(self):
-        # Async mirror: wait until the suspend settles before resume().
+        # Async mirror: wait until the suspend settles before resume.
         existing = _async_sandbox_mock(SandboxStatus.SUSPENDING)
-        # info() serves the cached SUSPENDING info from connect(); the wait
-        # loop awaits the fresh ``status()`` method instead.
+        # The wait loop awaits the status() method from the server.
         existing.status = AsyncMock(
             side_effect=[
                 SandboxStatus.SUSPENDING,
@@ -437,8 +733,32 @@ class TestAsyncGetOrCreate(unittest.IsolatedAsyncioTestCase):
             result = await AsyncSandbox.get_or_create(_NAME)
         self.assertIs(result, existing)
         self.assertEqual(existing._bind_outcome, "resumed")
-        existing.resume.assert_awaited_once_with(timeout=300.0)
+        self.assertIs(existing._bind_info, existing._running_info)
+        existing._resume_and_rebind.assert_awaited_once_with(timeout=300.0)
         create.assert_not_awaited()
+
+    async def test_suspending_sandbox_resumed_elsewhere_refreshes_routing(self):
+        existing = _async_sandbox_mock(SandboxStatus.SUSPENDING)
+        existing.status = AsyncMock(
+            side_effect=[
+                SandboxStatus.SUSPENDING,
+                SandboxStatus.RUNNING,
+            ]
+        )
+        running_info = _make_info(SandboxStatus.RUNNING, routing_hint="hint-elsewhere")
+        existing._fresh_running_info_for_rebind = AsyncMock(return_value=running_info)
+        with (
+            patch.object(AsyncSandbox, "connect", AsyncMock(return_value=existing)),
+            patch.object(AsyncSandbox, "create", AsyncMock()),
+            patch("tensorlake.sandbox.async_sandbox.asyncio.sleep", AsyncMock()),
+        ):
+            result = await AsyncSandbox.get_or_create(_NAME)
+        self.assertIs(result, existing)
+        self.assertEqual(existing._bind_outcome, "resumed")
+        self.assertIs(existing._bind_info, running_info)
+        existing._resume_and_rebind.assert_not_awaited()
+        existing._fresh_running_info_for_rebind.assert_awaited_once()
+        existing._rebind_proxy.assert_called_once_with(running_info)
 
     async def test_missing_sandbox_is_created(self):
         created = _async_sandbox_mock(SandboxStatus.RUNNING)
@@ -460,14 +780,16 @@ class TestAsyncGetOrCreate(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIs(result, created)
         self.assertEqual(created._bind_outcome, "created")
+        self.assertIsNone(created._bind_info)
         self.assertEqual(create.await_args.kwargs["name"], _NAME)
         self.assertIs(create.await_args.kwargs["allow_unauthenticated_access"], False)
         self.assertEqual(create.await_args.kwargs["exposed_ports"], [])
 
     async def test_unverified_connect_handle_missing_sandbox_is_created(self):
         dead = MagicMock(spec=AsyncSandbox)
+        dead._cached_info = None
         dead.info = AsyncMock(side_effect=SandboxNotFoundError(_NAME))
-        dead.resume = AsyncMock()
+        dead._resume_and_rebind = AsyncMock()
         created = _async_sandbox_mock(SandboxStatus.RUNNING)
         with (
             patch.object(AsyncSandbox, "connect", AsyncMock(return_value=dead)),
@@ -479,12 +801,14 @@ class TestAsyncGetOrCreate(unittest.IsolatedAsyncioTestCase):
                 _NAME, proxy_url="http://proxy.example.test"
             )
         self.assertIs(result, created)
+        self.assertEqual(created._bind_outcome, "created")
+        self.assertIsNone(created._bind_info)
         self.assertEqual(create.await_args.kwargs["name"], _NAME)
-        dead.resume.assert_not_awaited()
+        dead._resume_and_rebind.assert_not_awaited()
 
     async def test_pending_sandbox_is_waited_on(self):
         pending = _async_sandbox_mock(SandboxStatus.PENDING)
-        running_info = SimpleNamespace(status=SandboxStatus.RUNNING)
+        running_info = _make_info(SandboxStatus.RUNNING, routing_hint="hint-pending")
         pending._fresh_running_info_for_rebind = AsyncMock(return_value=running_info)
         with (
             patch.object(AsyncSandbox, "connect", AsyncMock(return_value=pending)),
@@ -493,10 +817,11 @@ class TestAsyncGetOrCreate(unittest.IsolatedAsyncioTestCase):
             result = await AsyncSandbox.get_or_create(_NAME)
         self.assertIs(result, pending)
         self.assertEqual(pending._bind_outcome, "attached")
+        self.assertIs(pending._bind_info, running_info)
         create.assert_not_awaited()
         pending._fresh_running_info_for_rebind.assert_awaited_once()
         pending._rebind_proxy.assert_called_once_with(running_info)
-        pending.resume.assert_not_awaited()
+        pending._resume_and_rebind.assert_not_awaited()
 
     async def test_unroutable_pending_winner_is_waited_on(self):
         running = _async_sandbox_mock(SandboxStatus.RUNNING)
@@ -516,9 +841,11 @@ class TestAsyncGetOrCreate(unittest.IsolatedAsyncioTestCase):
         ):
             result = await AsyncSandbox.get_or_create(_NAME)
         self.assertIs(result, running)
+        self.assertEqual(running._bind_outcome, "attached")
+        self.assertIs(running._bind_info, running._initial_info)
         self.assertEqual(connect.await_count, 2)
         create.assert_not_awaited()
-        running.resume.assert_not_awaited()
+        running._resume_and_rebind.assert_not_awaited()
 
     async def test_unroutable_winner_terminates_then_name_is_recreated(self):
         created = _async_sandbox_mock(SandboxStatus.RUNNING)
@@ -589,8 +916,153 @@ class TestAsyncGetOrCreate(unittest.IsolatedAsyncioTestCase):
         ):
             result = await AsyncSandbox.get_or_create(_NAME)
         self.assertIs(result, winner)
+        self.assertEqual(winner._bind_outcome, "attached")
+        self.assertIs(winner._bind_info, winner._initial_info)
         self.assertEqual(connect.await_count, 2)
         self.assertEqual(sleep.await_count, 1)
+
+    async def test_running_sandbox_uses_one_get_across_bind_info_and_proxy_op(self):
+        fake = _CountingAsyncRustClient(
+            {
+                "id": "sbx-1",
+                "name": _NAME,
+                "namespace": "default",
+                "status": "running",
+                "image": "agent:v2",
+                "resources": {"cpus": 1.0, "memory_mb": 512, "disk_mb": 1024},
+                "sandbox_url": "https://sbx-1.sandbox.tensorlake.ai",
+                "routing_hint": "hint-running",
+            }
+        )
+        with (
+            patch(
+                "tensorlake.sandbox.async_client._RUST_SANDBOX_CLIENT_AVAILABLE", True
+            ),
+            patch(
+                "tensorlake.sandbox.async_client.RustCloudSandboxClient",
+                return_value=fake,
+            ),
+        ):
+            sandbox = await AsyncSandbox.get_or_create(
+                _NAME, api_url="http://localhost:8900", api_key="k"
+            )
+            image = sandbox.bind_info.image if sandbox.bind_info else None
+            health = await sandbox.health()
+            sandbox.close()
+        self.assertEqual(sandbox.bind_outcome, "attached")
+        self.assertEqual(image, "agent:v2")
+        self.assertEqual(sandbox.bind_info.status, SandboxStatus.RUNNING)
+        self.assertTrue(health.healthy)
+        self.assertEqual(fake.get_calls, 1)
+        self.assertEqual(len(fake.connect_proxy_calls), 1)
+        self.assertEqual(fake.connect_proxy_calls[0]["routing_hint"], "hint-running")
+
+    async def test_suspended_resume_false_uses_one_get_across_bind_info_and_proxy_op(
+        self,
+    ):
+        fake = _CountingAsyncRustClient(
+            {
+                "id": "sbx-2",
+                "name": _NAME,
+                "namespace": "default",
+                "status": "suspended",
+                "image": "agent:v1",
+                "resources": {"cpus": 1.0, "memory_mb": 512, "disk_mb": 1024},
+                "sandbox_url": "https://sbx-2.sandbox.tensorlake.ai",
+            }
+        )
+        with (
+            patch(
+                "tensorlake.sandbox.async_client._RUST_SANDBOX_CLIENT_AVAILABLE", True
+            ),
+            patch(
+                "tensorlake.sandbox.async_client.RustCloudSandboxClient",
+                return_value=fake,
+            ),
+        ):
+            sandbox = await AsyncSandbox.get_or_create(
+                _NAME, resume=False, api_url="http://localhost:8900", api_key="k"
+            )
+            status = sandbox.bind_info.status if sandbox.bind_info else None
+            health = await sandbox.health()
+            sandbox.close()
+        self.assertEqual(sandbox.bind_outcome, "attached")
+        self.assertEqual(status, SandboxStatus.SUSPENDED)
+        self.assertTrue(health.healthy)
+        self.assertEqual(fake.get_calls, 1)
+        self.assertEqual(len(fake.connect_proxy_calls), 1)
+        self.assertIsNone(fake.connect_proxy_calls[0]["routing_hint"])
+
+    async def test_explicit_proxy_url_fetches_info_once_and_keeps_caller_proxy(self):
+        fake = _CountingAsyncRustClient(
+            {
+                "id": "sbx-3",
+                "name": _NAME,
+                "namespace": "default",
+                "status": "running",
+                "image": "agent:v2",
+                "resources": {"cpus": 1.0, "memory_mb": 512, "disk_mb": 1024},
+                "sandbox_url": "https://server.sandbox.tensorlake.ai",
+            }
+        )
+        with (
+            patch(
+                "tensorlake.sandbox.async_client._RUST_SANDBOX_CLIENT_AVAILABLE", True
+            ),
+            patch(
+                "tensorlake.sandbox.async_client.RustCloudSandboxClient",
+                return_value=fake,
+            ),
+        ):
+            sandbox = await AsyncSandbox.get_or_create(
+                _NAME,
+                proxy_url="https://caller-proxy.example.com",
+                api_url="http://localhost:8900",
+                api_key="k",
+            )
+            await sandbox.health()
+            sandbox.close()
+        self.assertEqual(sandbox.bind_outcome, "attached")
+        self.assertEqual(sandbox.bind_info.sandbox_id, "sbx-3")
+        self.assertEqual(fake.get_calls, 1)
+        self.assertEqual(len(fake.connect_proxy_calls), 1)
+        self.assertEqual(
+            fake.connect_proxy_calls[0]["proxy_url"],
+            "https://caller-proxy.example.com",
+        )
+
+    async def test_connect_and_create_leave_bind_info_none(self):
+        fake = _CountingAsyncRustClient(
+            {
+                "id": "sbx-1",
+                "name": _NAME,
+                "namespace": "default",
+                "status": "running",
+                "resources": {"cpus": 1.0, "memory_mb": 512, "disk_mb": 1024},
+                "sandbox_url": "https://sbx-1.sandbox.tensorlake.ai",
+            }
+        )
+        with (
+            patch(
+                "tensorlake.sandbox.async_client._RUST_SANDBOX_CLIENT_AVAILABLE", True
+            ),
+            patch(
+                "tensorlake.sandbox.async_client.RustCloudSandboxClient",
+                return_value=fake,
+            ),
+        ):
+            connected = await AsyncSandbox.connect(
+                _NAME, api_url="http://localhost:8900", api_key="k"
+            )
+            created = await AsyncSandbox.create(
+                api_url="http://localhost:8900", api_key="k"
+            )
+            connected.close()
+            created.close()
+        self.assertIsNone(connected.bind_outcome)
+        self.assertIsNone(connected.bind_info)
+        self.assertIsNone(created.bind_outcome)
+        self.assertIsNone(created.bind_info)
 
 
 if __name__ == "__main__":
