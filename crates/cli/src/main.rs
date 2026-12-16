@@ -59,7 +59,7 @@ Contexts:
 struct Cli {
     /// Print the third-party licenses and notices bundled with this release
     #[cfg(bundled_notices)]
-    #[arg(long, exclusive = true)]
+    #[arg(long)]
     third_party_notices: bool,
 
     /// Show detailed error information and stack traces
