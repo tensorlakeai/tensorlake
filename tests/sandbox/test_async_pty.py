@@ -19,6 +19,10 @@ class _FakeAsyncRustProxyClient:
     def __init__(self, *args, **kwargs):
         self.start_payload_json = None
 
+    def __copy__(self):
+        # The fake only records request payloads and has no close state.
+        return self
+
     def close(self):
         return None
 
@@ -201,6 +205,41 @@ class TestAsyncPty(unittest.IsolatedAsyncioTestCase):
                 await sandbox.create_pty(command="/bin/bash")
 
             delete_mock.assert_called_once_with("sess-1", timeout=10.0)
+
+    async def test_cancel_during_ready_closes_socket_and_bounds_failed_rollback(self):
+        sandbox, _ = _make_async_sandbox()
+        sending = asyncio.Event()
+        stalled = asyncio.Event()
+        ws = _FakeAsyncWebSocketConnection()
+
+        async def send(_):
+            sending.set()
+            await stalled.wait()
+
+        ws.send = send
+
+        async def hung_delete(*args, **kwargs):
+            await stalled.wait()
+
+        with (
+            patch(
+                "tensorlake.sandbox.pty._async_ws_client.connect",
+                return_value=ws,
+                new_callable=AsyncMock,
+            ),
+            patch.object(
+                sandbox, "_delete_pty_session", side_effect=hung_delete
+            ) as delete,
+        ):
+            operation = asyncio.create_task(
+                sandbox.create_pty("sh", connect_timeout=0.1)
+            )
+            await asyncio.wait_for(sending.wait(), timeout=2)
+            operation.cancel("caller cancelled")
+            with self.assertRaisesRegex(asyncio.CancelledError, "caller cancelled"):
+                await asyncio.wait_for(operation, timeout=2)
+            self.assertTrue(ws._closed)
+            delete.assert_awaited_once_with("sess-1", timeout=0.1)
 
     async def test_wait_timeout_raises(self):
         import tensorlake.sandbox.pty as pty_module

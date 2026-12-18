@@ -194,6 +194,13 @@ impl CloudApiClient {
         })
     }
 
+    fn __copy__(&self) -> PyResult<Self> {
+        Ok(Self {
+            clients: ClientHandle::new(self.clients.get().map_err(into_py_error)?),
+            api_url: self.api_url.clone(),
+        })
+    }
+
     fn close(&self) {
         self.clients.close();
     }
@@ -242,10 +249,9 @@ impl CloudApiClient {
     /// This uses the ordinary short-lived Artifact Storage credential mint. It does not
     /// introspect the API key, and the resulting credential remains cached for subsequent
     /// repository/filesystem requests.
-    fn artifact_storage_project_id(&self) -> PyResult<String> {
+    fn artifact_storage_project_id(&self, py: Python<'_>) -> PyResult<String> {
         let client = self.artifact_storage_client()?;
-        shared_runtime()
-            .block_on(async move { client.resolve_authorized_project_id().await })
+        py.detach(move || shared_runtime().block_on(client.resolve_authorized_project_id()))
             .map_err(into_py_error)
     }
 
@@ -2629,6 +2635,13 @@ impl CloudSandboxProxyClient {
         Ok(Self {
             client: ClientHandle::new(sandbox_proxy_client),
             base_url: target.base_url,
+        })
+    }
+
+    fn __copy__(&self) -> PyResult<Self> {
+        Ok(Self {
+            client: ClientHandle::new(self.client.get().map_err(into_sandbox_py_error)?),
+            base_url: self.base_url.clone(),
         })
     }
 

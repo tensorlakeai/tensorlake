@@ -43,6 +43,7 @@ def _acquire_lifecycle_client(client: _Client) -> Iterator[_Client]:
         owned._rust_client.close()
 
 
+_Handle = TypeVar("_Handle", bound="_SandboxHandle")
 _Method = TypeVar("_Method", bound=Callable[..., Any])
 
 
@@ -80,6 +81,20 @@ class _SandboxHandle(Generic[_Client]):
     def _require_open_proxy(self) -> None:
         if self._closed:
             raise SandboxError("Sandbox connection is closed")
+
+    @contextmanager
+    def _acquire_proxy(self: _Handle) -> Iterator[_Handle]:
+        """Keep a single proxy route for PTY allocation, attachment and rollback."""
+        with self._handle_lock:
+            self._require_open_proxy()
+            owner = copy(self)
+            owner._lifecycle_client = None
+            owner._owns_sandbox = False
+            owner._rust_client = copy(self._rust_client)
+        try:
+            yield owner
+        finally:
+            owner._rust_client.close()
 
     def _close_proxy(self) -> None:
         if not self._closed:

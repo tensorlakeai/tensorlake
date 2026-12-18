@@ -5,6 +5,7 @@ should use CloudClient. The Rust SDK handles HTTP, auth, and serialization.
 """
 
 import importlib
+from copy import copy
 
 from tensorlake._tracing import USER_AGENT
 
@@ -148,6 +149,15 @@ class CloudClient:
             self._client = _RustClient(**kwargs)
         except Exception as e:
             _raise_as_tensorlake_error(e)
+
+    def __copy__(self) -> "CloudClient":
+        """Share credentials and transport with an independently closeable owner."""
+        owner = type(self).__new__(type(self))
+        try:
+            owner._client = copy(self._client)
+        except Exception as e:
+            _raise_as_tensorlake_error(e)
+        return owner
 
     def close(self):
         self._client.close()

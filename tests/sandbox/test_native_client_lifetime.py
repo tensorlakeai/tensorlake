@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import threading
 import unittest
@@ -13,6 +14,7 @@ from tensorlake._cloud_sdk import (
     CloudSandboxClientError,
     CloudSandboxProxyClient,
 )
+from tensorlake.repositories import RepositoryClient
 from tensorlake.sandbox import (
     AsyncSandbox,
     AsyncSandboxClient,
@@ -297,6 +299,72 @@ class OperationLifetimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await asyncio.to_thread(wait), self.requests)
         self.assertGreater(self.opened, self.before)
         self.assertFalse(self.responses, self.requests)
+
+    async def test_close_during_repository_credential_mint(self):
+        payload = base64.urlsafe_b64encode(b'{"iss":"project_123"}').rstrip(b"=")
+        credential = dict(
+            token=f"header.{payload.decode()}.signature",
+            tokenType="bearer",
+            expiresAt="2099-01-01T00:00:00Z",
+            gitUsername="test",
+            repoPattern="*",
+            scopes=[],
+        )
+        self.script(credential, {"project": "project_123", "repos": []})
+        client = RepositoryClient(api_url=self.url, api_key="test")
+        operation = asyncio.create_task(asyncio.to_thread(client.list))
+        await self.blocked()
+        client.close()
+        client.close()
+        self.respond.set()
+        self.assertEqual(await operation, [])
+        self.assertEqual(self.requests[0], ("POST", "/artifact-storage/v1/token"))
+        self.assertIn("/project/project_123/repos", self.requests[1][1])
+        await self.disconnected()
+
+    async def test_close_during_pty_creation(self):
+        for kind in (Sandbox, AsyncSandbox):
+            with self.subTest(kind=kind):
+                self.script({"session_id": "sess", "token": "test"})
+                sandbox = kind(sandbox_id="sb-1", proxy_url=self.url, api_key="test")
+                with patch(
+                    (
+                        "tensorlake.sandbox.pty.AsyncPty.connect"
+                        if kind is AsyncSandbox
+                        else "tensorlake.sandbox.pty.Pty.connect"
+                    ),
+                    autospec=True,
+                ) as attach:
+                    call = (
+                        sandbox.create_pty("sh")
+                        if kind is AsyncSandbox
+                        else asyncio.to_thread(sandbox.create_pty, "sh")
+                    )
+                    operation = asyncio.create_task(call)
+                    await self.blocked()
+                    sandbox.close()
+                    self.respond.set()
+                    self.assertIs(await operation, attach.return_value)
+                    self.assertEqual(attach.call_args.args[0].session_id, "sess")
+                self.assertEqual([verb for verb, _ in self.requests], ["POST"])
+                await self.disconnected()
+
+    async def test_cancel_during_pty_upgrade_deletes_allocated_session(self):
+        self.script({"session_id": "sess", "token": "test"}, (403, {}), {}, block=2)
+        sandbox = AsyncSandbox(sandbox_id="sb-1", proxy_url=self.url, api_key="test")
+        operation = asyncio.create_task(sandbox.create_pty("sh"))
+        await self.blocked()
+        sandbox.close()
+        operation.cancel()
+        try:
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(operation, timeout=4)
+        finally:
+            self.respond.set()
+        self.assertEqual([verb for verb, _ in self.requests], ["POST", "GET", "DELETE"])
+        self.assertTrue(self.requests[1][1].split("?")[0].endswith("/pty/sess/ws"))
+        self.assertTrue(self.requests[2][1].endswith("/pty/sess"))
+        await self.disconnected()
 
     async def test_independent_owners_and_closed_acquisition(self):
         self.script(self.info, self.info, self.info, block=None)

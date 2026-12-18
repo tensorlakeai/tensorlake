@@ -1669,31 +1669,37 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         connect_timeout: float = 10.0,
     ):
         """Create a PTY session, connect immediately, and return its handle."""
-        traced_session = await self.create_pty_session(
-            command=command,
-            args=args,
-            env=env,
-            working_dir=working_dir,
-            rows=rows,
-            cols=cols,
-        )
-        session = traced_session.value
-        try:
-            return await self.connect_pty(
-                session["session_id"],
-                session["token"],
-                on_data=on_data,
-                on_exit=on_exit,
-                connect_timeout=connect_timeout,
+        with self._acquire_proxy() as proxy:
+            traced_session = await proxy.create_pty_session(
+                command=command,
+                args=args,
+                env=env,
+                working_dir=working_dir,
+                rows=rows,
+                cols=cols,
             )
-        except Exception:
+            session = traced_session.value
             try:
-                await self._delete_pty_session(
-                    session["session_id"], timeout=connect_timeout
+                return await proxy.connect_pty(
+                    session["session_id"],
+                    session["token"],
+                    on_data=on_data,
+                    on_exit=on_exit,
+                    connect_timeout=connect_timeout,
                 )
-            except Exception:
-                pass
-            raise
+            except (Exception, asyncio.CancelledError):
+                # Attachment may be cancelled by wait_for after the POST succeeds.
+                # Bound the entire rollback, including a stalled response body.
+                try:
+                    await asyncio.wait_for(
+                        proxy._delete_pty_session(
+                            session["session_id"], timeout=connect_timeout
+                        ),
+                        timeout=min(10.0, connect_timeout),
+                    )
+                except Exception:
+                    pass
+                raise
 
     async def create_tunnel(
         self,

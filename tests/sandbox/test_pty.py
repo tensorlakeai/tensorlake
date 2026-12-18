@@ -12,6 +12,10 @@ class _FakeRustProxyClient:
     def __init__(self, *args, **kwargs):
         self.start_payload_json = None
 
+    def __copy__(self):
+        # The fake only records request payloads and has no close state.
+        return self
+
     def close(self):
         return None
 
