@@ -1,5 +1,9 @@
 import { SandboxError } from "./errors.js";
-import type { NativeSandboxClient } from "./native-sandbox.js";
+import {
+  callNative,
+  type NativeErrorContext,
+  type NativeSandboxClient,
+} from "./native-sandbox.js";
 import { releaseNativeHandle } from "./native-worker-client.js";
 
 interface SharedClient {
@@ -34,8 +38,32 @@ export class LifecycleOwner {
     return this.shared;
   }
 
-  get native(): NativeSandboxClient {
-    return this.requireOpen().native;
+  /**
+   * Rust may first poll the N-API future after the worker processes close.
+   * Retain the descriptor before dispatch, even for a single HTTP request.
+   */
+  async request<T>(
+    dispatch: (native: NativeSandboxClient) => Promise<T>,
+    context?: NativeErrorContext,
+  ): Promise<T> {
+    const shared = this.requireOpen();
+    shared.references++;
+    try {
+      return await callNative(() => dispatch(shared.native), context);
+    } finally {
+      release(shared);
+    }
+  }
+
+  selectSandboxProxyUrl(
+    ...args: Parameters<NativeSandboxClient["selectSandboxProxyUrl"]>
+  ) {
+    return this.request(async (native) => native.selectSandboxProxyUrl(...args));
+  }
+
+  // This only creates a lazy descriptor in the calling isolate.
+  connectProxy(...args: Parameters<NativeSandboxClient["connectProxy"]>) {
+    return this.requireOpen().native.connectProxy(...args);
   }
 
   acquire(): LifecycleOwner {

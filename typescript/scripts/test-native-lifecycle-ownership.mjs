@@ -87,6 +87,48 @@ async function released(...objects) {
 }
 
 try {
+  // Close in the dispatching turn, before the worker or HTTP server can
+  // signal readiness. Rust may first poll the N-API future after close().
+  for (const [method, verb, reply] of [
+    ["status", "GET", info],
+    ["create", "POST", running],
+    ["get", "GET", info],
+    ["delete", "DELETE", {}],
+  ]) {
+    const count = 240;
+    script(...Array(count).fill(reply));
+    onRequest = async index => {
+      if (index === 1) assert.equal(await handles(), 1);
+    };
+    for (let i = 0; i < count; i++) {
+      const target = method === "status"
+        ? await Sandbox.connect({ ...options, sandboxId: "sb-1" })
+        : new SandboxClient(options, true);
+      const operation = method === "status" || method === "create"
+        ? target[method]()
+        : target[method]("sb-1");
+      target.close();
+      const result = await operation;
+      retained.push(target, operation);
+      assert.equal(requests.length, i + 1, method);
+      assert.equal(requests[i], verb);
+      if (method === "status") assert.equal(result, "running");
+      if (method === "get" || method === "create") assert.equal(result.sandboxId, "sb-1");
+    }
+    await released();
+  }
+
+  // A real HTTP error must survive same-turn close and retain its status.
+  {
+    script(denied);
+    const client = new SandboxClient(options, true);
+    const operation = client.delete("sb-1");
+    client.close();
+    await assert.rejects(operation, { statusCode: 403 });
+    assert.deepEqual(requests, ["DELETE"]);
+    await released(client, operation);
+  }
+
   for (const stage of ["create", "claim", "poll", "pending", "connect"]) {
     const parent = new SandboxClient(options, true);
     if (stage === "connect") {

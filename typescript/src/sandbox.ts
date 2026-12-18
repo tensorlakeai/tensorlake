@@ -1,5 +1,6 @@
 import { releaseNativeHandle } from "./native-worker-client.js";
 import { SandboxClient, withLifecycleClient } from "./client.js";
+import type { LifecycleOwner } from "./lifecycle-owner.js";
 import {
   type ConnectDesktopOptions,
   Desktop,
@@ -16,6 +17,7 @@ import {
   callNative,
   loadNativeSandboxBinding,
   nativeEventStream,
+  type NativeSandboxClient,
   type NativeSandboxProxyClient,
 } from "./native-sandbox.js";
 import {
@@ -85,11 +87,17 @@ class SandboxProxyConnection {
   private readonly explicitProxyUrl?: string;
   private resolveGeneration = 0;
   private closed = false;
-  private readonly options: Omit<SandboxOptions, "resolveProxyInfo">;
+  private readonly options: Omit<SandboxOptions, "resolveProxyInfo" | "nativeClient">;
+  private router?: Pick<NativeSandboxClient, "connectProxy" | "selectSandboxProxyUrl">;
 
-  constructor(private readonly sandbox: Sandbox, options: SandboxOptions) {
-    const { resolveProxyInfo, ...proxyOptions } = options;
+  constructor(
+    private readonly sandbox: Sandbox,
+    options: SandboxOptions,
+    owner?: LifecycleOwner,
+  ) {
+    const { resolveProxyInfo, nativeClient, ...proxyOptions } = options;
     this.options = proxyOptions;
+    this.router = owner ?? nativeClient;
     this.routingHint = options.routingHint;
     this.optionRoutingHint = options.routingHint;
     this.explicitProxyUrl = options.explicitProxyUrl ?? explicitProxyUrlOverride() ?? undefined;
@@ -131,7 +139,7 @@ class SandboxProxyConnection {
         if (generation !== this.resolveGeneration) {
           return;
         }
-        const proxyUrl = await this.options.nativeClient?.selectSandboxProxyUrl(
+        const proxyUrl = await this.router?.selectSandboxProxyUrl(
           info.sandboxId,
           info.sandboxUrl ?? null,
           info.ingressEndpoint ?? null,
@@ -198,7 +206,7 @@ class SandboxProxyConnection {
     if (this.closed) throw new SandboxError("Sandbox connection is closed");
     const generation = ++this.resolveGeneration;
     const routingHint = info.routingHint ?? this.optionRoutingHint;
-    const proxyUrl = await this.options.nativeClient?.selectSandboxProxyUrl(
+    const proxyUrl = await this.router?.selectSandboxProxyUrl(
       info.sandboxId,
       info.sandboxUrl ?? null,
       info.ingressEndpoint ?? null,
@@ -245,7 +253,7 @@ class SandboxProxyConnection {
     releaseNativeHandle(this.nativeProxy);
     this.nativeProxy = null;
     this.resolveProxyInfo = undefined;
-    this.options.nativeClient = undefined;
+    this.router = undefined;
   }
 
   private configureProxy(
@@ -294,8 +302,8 @@ class SandboxProxyConnection {
     // Prefer minting from the shared lifecycle client so the proxy reuses its
     // connection pool; fall back to a standalone client when none was wired.
     let nativeProxy: NativeSandboxProxyClient;
-    if (this.options.nativeClient) {
-      nativeProxy = this.options.nativeClient.connectProxy(
+    if (this.router) {
+      nativeProxy = this.router.connectProxy(
         proxyUrl,
         sandboxId,
         routingHint ?? null,
@@ -645,11 +653,11 @@ export class Sandbox {
 
   constructor(options: SandboxOptions) {
     this.lifecycleIdentifier = options.sandboxId;
-    const { [routingClient]: owner, ...proxyOptions } = options as SandboxOptions & {
-      [routingClient]?: SandboxClient;
+    const { [routingClient]: routing, ...proxyOptions } = options as SandboxOptions & {
+      [routingClient]?: { client: SandboxClient; owner: LifecycleOwner };
     };
-    this.routingClient = owner;
-    this.proxy = new SandboxProxyConnection(this, proxyOptions);
+    this.routingClient = routing?.client;
+    this.proxy = new SandboxProxyConnection(this, proxyOptions, routing?.owner);
   }
 
   /**
