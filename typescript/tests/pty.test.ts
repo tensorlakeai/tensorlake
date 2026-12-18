@@ -6,6 +6,7 @@ import type { NativeStub } from "./native-stub.js";
 class MockWebSocket {
   static readonly CONNECTING = 0;
   static readonly OPEN = 1;
+  static readonly CLOSING = 2;
   static readonly CLOSED = 3;
   static instances: MockWebSocket[] = [];
   static failOnOpen = false;
@@ -204,6 +205,48 @@ describe("Sandbox PTY", () => {
     pty.disconnect();
     expect(release).toHaveBeenCalledTimes(3);
   });
+
+  it.each(["frame", "close reason"])(
+    "reports a late exit via %s without releasing the replacement connection",
+    async (notification) => {
+      const stub = installPtyStub("sess", "token");
+      const release = vi.fn();
+      const acquire = vi.fn(() => ({
+        [closeNativeHandle]: release,
+        deletePtySession: vi.fn(async () => "trace"),
+      }));
+      Object.assign(stub.proxy, { [reopenNativeProxy]: acquire });
+      const sandbox = makeSandbox();
+      const pty = await sandbox.createPty({ command: "sh" });
+      const old = MockWebSocket.instances[0];
+      // Delay the old close callback until the replacement socket is open.
+      vi.spyOn(old, "close").mockImplementation(() => {
+        old.readyState = MockWebSocket.CLOSING;
+      });
+      const onData = vi.fn();
+      const onExit = vi.fn();
+      pty.onData(onData);
+      pty.onExit(onExit);
+      pty.disconnect();
+      await pty.connect();
+      sandbox.close();
+
+      old.emitMessage(Buffer.from([0, 120]));
+      if (notification === "frame") old.emitMessage(Buffer.from([3, 0, 0, 0, 7]));
+      old.emitClose(1000, notification === "frame" ? "exit:9" : "exit:7");
+      expect(onData).not.toHaveBeenCalled();
+      expect(onExit).toHaveBeenCalledExactlyOnceWith(7);
+      expect(await pty.wait()).toBe(7);
+      expect(release).not.toHaveBeenCalled();
+
+      await pty.sendInput("x");
+      expect(MockWebSocket.instances[1].sent.at(-1)).toEqual(Buffer.from([0, 120]));
+      await pty.kill();
+      expect(acquire).toHaveBeenCalledOnce();
+      expect(release).toHaveBeenCalledOnce();
+      pty.disconnect();
+    },
+  );
 
   it("releases a reconnected PTY on remote exit before the socket closes", async () => {
     const stub = installPtyStub("sess", "token");

@@ -500,11 +500,10 @@ export class Pty {
       });
 
       socket.on("message", (message: RawData) => {
-        if (this.socket !== socket) return;
         const bytes = normalizePtyMessage(message);
         const opcode = bytes[0];
 
-        if (opcode === PTY_OP_DATA) {
+        if (opcode === PTY_OP_DATA && this.socket === socket) {
           const payload = bytes.subarray(1);
           for (const handler of this.dataHandlers) {
             handler(payload);
@@ -513,6 +512,9 @@ export class Pty {
         }
 
         if (opcode === PTY_OP_EXIT && bytes.length >= 5) {
+          // Exit belongs to the session. A previous socket can deliver it
+          // after reconnect, but must never release the new socket's owner.
+          if (this.socket === socket) releasePtyOwner(this, owner);
           this.finishWait(bytes.readInt32BE(1));
         }
       });
@@ -522,31 +524,29 @@ export class Pty {
           ? reason.toString("utf8")
           : String(reason);
 
-        if (this.socket !== socket) return;
-        releasePtyOwner(this, owner);
-        this.socket = null;
-        this.connectPromise = null;
-
-        if (this.exitCode != null) {
-          this.finishWait(this.exitCode);
-          return;
+        const current = this.socket === socket;
+        if (current) {
+          releasePtyOwner(this, owner);
+          this.socket = null;
+          this.connectPromise = null;
         }
 
         if (closeReason.startsWith("exit:")) {
           const parsed = Number.parseInt(closeReason.slice(5), 10);
           this.finishWait(Number.isNaN(parsed) ? -1 : parsed);
-          return;
         }
 
-        if (this.intentionalDisconnect) {
-          this.intentionalDisconnect = false;
-          return;
-        }
-
+        // Settle this connection attempt independently of the session result.
         if (!opened) {
           reject(new SandboxError(
             `PTY websocket closed before READY completed: ${code} ${closeReason || "no reason"}`,
           ));
+          return;
+        }
+        if (!current || this.exitCode != null) return;
+
+        if (this.intentionalDisconnect) {
+          this.intentionalDisconnect = false;
           return;
         }
 
@@ -622,7 +622,6 @@ export class Pty {
   private finishWait(exitCode: number): void {
     if (this.waitSettled) return;
     this.waitSettled = true;
-    releasePtyOwner(this);
     this.exitCode = exitCode;
     for (const handler of this.exitHandlers) {
       handler(exitCode);

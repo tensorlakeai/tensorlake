@@ -324,6 +324,50 @@ try {
     }
   }
 
+  // The caller reconnects from the final output callback. The process has
+  // already exited, so only the old socket can supply the session result.
+  for (const notification of ["frame", "close reason"]) {
+    const ws = new WebSocketServer({ noServer: true });
+    const upgrade = (req, socket, head) => {
+      ws.handleUpgrade(req, socket, head, client => {
+        client.on("message", data => {
+          if (data[0] !== 0) return; // wait for input after READY
+          socket.cork();
+          client.send(Buffer.from([0, 120]));
+          if (notification === "frame") client.send(Buffer.from([3, 0, 0, 0, 7]));
+          else client.close(1000, "exit:7");
+          socket.uncork();
+        });
+      });
+    };
+    server.once("upgrade", upgrade);
+    const sandbox = await connect();
+    try {
+      script({ session_id: "sess", token: "secret" });
+      const pty = await sandbox.createPty({ command: "sh" });
+      const closed = once(pty.socket, "close");
+      const reconnect = Promise.withResolvers();
+      const exits = [];
+      pty.onExit(code => exits.push(code));
+      server.once("upgrade", (_, socket) => {
+        socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      });
+      pty.onData(() => {
+        pty.disconnect();
+        reconnect.resolve(assert.rejects(pty.connect(), /404/));
+      });
+      await pty.sendInput("go");
+      await Promise.all([closed, reconnect.promise]);
+      assert.deepEqual(exits, [7]);
+      assert.equal(await pty.wait(), 7);
+      sandbox.close();
+      await released(sandbox, pty);
+    } finally {
+      for (const client of ws.clients) client.terminate();
+      ws.close();
+    }
+  }
+
   // Retain every original error and its traceback through the release checks.
   {
     const client = new APIClient(options);
