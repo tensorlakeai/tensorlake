@@ -403,6 +403,31 @@ describe("DesktopSession", () => {
     expect(hex).toContain(Buffer.from([4, 1, 0, 0, 0x01, 0x00, 0x00, 0xe9]).toString("hex"));
   });
 
+  it("receives the VNC banner in the WebSocket open turn", async () => {
+    MockWebSocket.nextConnectionBehaviors = [
+      (socket) => {
+        socket.dispatch("message", Buffer.from("RFB 003.008\n", "ascii"), true);
+        socket.dispatch("message", Buffer.concat([
+          Buffer.from([1, 1]), u32(0), serverInitBytes(3, 2, true),
+        ]), true);
+      },
+    ];
+    const sandbox = new Sandbox({
+      sandboxId: "sbx-banner",
+      proxyUrl: "https://sandbox.tensorlake.ai",
+      apiKey: "test-api-key",
+    });
+    const desktop = await sandbox.connectDesktop({ connectTimeout: 1 });
+    try {
+      expect(desktop.width).toBe(3);
+      expect(desktop.height).toBe(2);
+      expect(MockWebSocket.instances[0].sent[0].toString("ascii")).toBe("RFB 003.008\n");
+    } finally {
+      await desktop.close();
+      sandbox.close();
+    }
+  });
+
   it("connects through Sandbox.connectDesktop with the tunnel websocket", async () => {
     MockWebSocket.nextIncomingFrames = [
       Buffer.concat([
