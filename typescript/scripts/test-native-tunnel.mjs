@@ -82,12 +82,14 @@ try {
     assert.equal(request.headers.host, "sbx-test.local");
     assert.equal(request.headers.authorization, "Bearer test-key");
   }
+  // TCP connect can finish while the socket is still in the listener backlog.
+  // Wait for the relay to accept it before testing active connection shutdown.
+  const relayConnected = once(server, "connection");
   const active = net.createConnection(tunnel.address());
-  await once(active, "connect");
+  await Promise.all([once(active, "connect"), relayConnected]);
   const ended = once(active, "end");
   active.resume();
-  await Promise.all([tunnel.close(), tunnel.close()]);
-  await ended;
+  await Promise.all([tunnel.close(), tunnel.close(), ended]);
   active.destroy();
   const refused = net.createConnection(tunnel.address());
   assert.equal((await once(refused, "error"))[0].code, "ECONNREFUSED");
