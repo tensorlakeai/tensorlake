@@ -40,10 +40,17 @@ interface PendingRead {
 export async function openTunnelWebSocket(
   options: TunnelWebSocketOptions,
 ): Promise<WebSocket> {
+  return connectTunnel(options, (socket) => socket);
+}
+
+async function connectTunnel<T>(
+  options: TunnelWebSocketOptions,
+  accept: (socket: WebSocket) => T,
+): Promise<T> {
   const wsUrl = buildTunnelWsUrl(options.baseUrl, options.remotePort);
   const timeoutMs = options.connectTimeoutMs ?? DEFAULT_TUNNEL_CONNECT_TIMEOUT_MS;
 
-  return new Promise<WebSocket>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     const socket = new WebSocket(wsUrl, {
       headers: options.wsHeaders,
     });
@@ -79,7 +86,16 @@ export async function openTunnelWebSocket(
     };
 
     const onOpen = () => {
-      settle(() => resolve(socket));
+      // ws can deliver the first frame in the same turn as the upgrade.
+      // Give the consumer the socket before returning from the open handler.
+      settle(() => {
+        try {
+          resolve(accept(socket));
+        } catch (error) {
+          socket.terminate();
+          reject(error);
+        }
+      });
     };
 
     const onError = (error: Error) => {
@@ -163,8 +179,7 @@ export class TunnelByteStream {
   }
 
   static async connect(options: TunnelWebSocketOptions): Promise<TunnelByteStream> {
-    const socket = await openTunnelWebSocket(options);
-    return new TunnelByteStream(socket);
+    return connectTunnel(options, (socket) => new TunnelByteStream(socket));
   }
 
   async readExactly(length: number): Promise<Buffer> {
