@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { Worker, type WorkerOptions } from "node:worker_threads";
 import { nativeBindingAsset } from "./native-binding.js";
-import type { NativeEmit, NativeSandboxBinding } from "./native-sandbox.js";
+import type { NativeEmit, NativeSandboxBinding, NativeSandboxProxyClient } from "./native-sandbox.js";
 import {
   cancelNativeCall,
   closeNativeHandle,
@@ -12,6 +12,14 @@ import {
   type WorkerResponse,
 } from "./native-worker-protocol.js";
 import { resolveProxyTarget } from "./url.js";
+
+export const reopenNativeProxy = Symbol.for("tensorlake.native.reopenProxy.v1");
+
+export function nativeProxyFactory(proxy: NativeSandboxProxyClient): () => NativeSandboxProxyClient {
+  const descriptor = proxy as { [reopenNativeProxy]?: () => NativeSandboxProxyClient };
+  // Injected clients without a worker descriptor are caller-owned.
+  return descriptor[reopenNativeProxy] ?? (() => proxy);
+}
 
 interface PendingCall {
   resolve: (value: any) => void;
@@ -49,8 +57,7 @@ export class NativeWorkerClient {
     parent?: NativeHandle,
   ): object {
     const handle: NativeHandle = { id: this.nextId++, kind, args, parent };
-    this.finalizers.register(handle, handle.id);
-    let closed = false;
+    this.finalizers.register(handle, handle.id, handle);
     return new Proxy(
       {},
       {
@@ -58,12 +65,17 @@ export class NativeWorkerClient {
           if (method === "then") return undefined;
           if (method === closeNativeHandle)
             return () => {
-              closed = true;
+              handle.closed = true;
+              this.finalizers.unregister(handle);
               this.release(handle.id);
             };
+          // A PTY can reconnect after its original proxy was released. Reuse
+          // only the route and credential descriptors, never the old handle ID.
+          if (method === reopenNativeProxy && kind === "NativeSandboxProxyClient")
+            return () => this.handle(kind, args, parent);
           if (method === "connectProxy")
             return (...proxyArgs: unknown[]) => {
-              if (closed) throw new Error("Tensorlake native client is closed");
+              if (handle.closed) throw new Error("Tensorlake native client is closed");
               return this.handle("NativeSandboxProxyClient", proxyArgs, handle);
             };
           if (method === "baseUrl")
@@ -71,7 +83,7 @@ export class NativeWorkerClient {
               resolveProxyTarget(String(args[0]), String(args[1])).baseUrl;
           if (typeof method !== "string") return undefined;
           return (...callArgs: unknown[]) => {
-            if (closed)
+            if (handle.closed)
               return Promise.reject(
                 new Error("Tensorlake native client is closed"),
               );
@@ -202,6 +214,10 @@ export class NativeWorkerClient {
       parentId: handle.parent?.id,
     });
     this.registered.add(handle.id);
+    // A lazy proxy may first register after its owner has been closed.
+    // The proxy owns its transport once created, so release the temporary
+    // parent again before processing subsequent calls.
+    if (handle.parent?.closed) this.release(handle.parent.id);
   }
 
   private release(handleId: number): void {

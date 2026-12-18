@@ -23,9 +23,9 @@ use std::{
 };
 
 use napi::{
-    Result,
+    Result, Status,
     bindgen_prelude::*,
-    threadsafe_function::{ErrorStrategy, ThreadsafeFunction, ThreadsafeFunctionCallMode},
+    threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
 };
 use napi_derive::napi;
 use tensorlake::{
@@ -136,6 +136,9 @@ pub struct SandboxImageBuildEventJs {
     pub confirmed: Option<bool>,
 }
 
+type ImageBuildEmitter =
+    ThreadsafeFunction<SandboxImageBuildEventJs, (), SandboxImageBuildEventJs, Status, false>;
+
 fn event_to_js(event: SandboxImageBuildEvent) -> SandboxImageBuildEventJs {
     match event {
         SandboxImageBuildEvent::Status(message) => SandboxImageBuildEventJs {
@@ -214,7 +217,7 @@ fn event_to_js(event: SandboxImageBuildEvent) -> SandboxImageBuildEventJs {
 #[napi]
 pub async fn build_sandbox_image(
     options: SandboxImageBuildOptionsJs,
-    emit: Option<ThreadsafeFunction<SandboxImageBuildEventJs, ErrorStrategy::Fatal>>,
+    emit: Option<ImageBuildEmitter>,
     interrupt_id: Option<u32>,
 ) -> Result<String> {
     let cas = options.cas.unwrap_or(true);
@@ -296,7 +299,7 @@ fn build_options_from_js(options: SandboxImageBuildOptionsJs) -> SandboxImageBui
 #[napi]
 pub async fn import_sandbox_image(
     options: SandboxImageImportOptionsJs,
-    emit: Option<ThreadsafeFunction<SandboxImageBuildEventJs, ErrorStrategy::Fatal>>,
+    emit: Option<ImageBuildEmitter>,
     interrupt_id: Option<u32>,
 ) -> Result<String> {
     let cas = options.cas.unwrap_or(true);
@@ -480,7 +483,7 @@ pub struct CancelImageBuildSelectorJs {
 #[napi]
 pub async fn start_image_build(
     options: SandboxImageBuildOptionsJs,
-    emit: Option<ThreadsafeFunction<SandboxImageBuildEventJs, ErrorStrategy::Fatal>>,
+    emit: Option<ImageBuildEmitter>,
     interrupt_id: Option<u32>,
 ) -> Result<String> {
     let docker_config_json = options.docker_config_json.clone();
@@ -509,7 +512,7 @@ pub async fn start_image_build(
 #[napi]
 pub async fn start_image_import(
     options: SandboxImageImportOptionsJs,
-    emit: Option<ThreadsafeFunction<SandboxImageBuildEventJs, ErrorStrategy::Fatal>>,
+    emit: Option<ImageBuildEmitter>,
     interrupt_id: Option<u32>,
 ) -> Result<String> {
     let docker_config_json = options.docker_config_json.clone();
@@ -555,7 +558,7 @@ pub async fn wait_image_build(
     options: ImageBuildClientOptionsJs,
     build_id: String,
     wait: ImageBuildWaitOptionsJs,
-    emit: Option<ThreadsafeFunction<SandboxImageBuildEventJs, ErrorStrategy::Fatal>>,
+    emit: Option<ImageBuildEmitter>,
     interrupt_id: Option<u32>,
 ) -> Result<String> {
     let client = image_build_client(options)?;

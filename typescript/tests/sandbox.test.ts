@@ -3,6 +3,7 @@ import { Sandbox } from "../src/sandbox.js";
 import { SandboxClient } from "../src/client.js";
 import { CommandExitReason, ProcessStatus, SandboxStatus } from "../src/models.js";
 import { SandboxError } from "../src/errors.js";
+import { cancelNativeCall, closeNativeHandle } from "../src/native-worker-protocol.js";
 import { clearNativeStub, installNativeStub } from "./native-stub.js";
 
 // Every sandbox/lifecycle op is served by the Rust core; install a fake native
@@ -13,6 +14,7 @@ describe("Sandbox", () => {
   afterEach(() => {
     clearNativeStub();
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     delete process.env.TENSORLAKE_SDK_TIMINGS;
     delete process.env.TENSORLAKE_SDK_TIMING_PAYLOADS;
     delete process.env.TENSORLAKE_SANDBOX_PROXY_URL;
@@ -24,6 +26,148 @@ describe("Sandbox", () => {
       proxyUrl: "http://localhost:9443",
     });
   }
+
+  describe("close", () => {
+    function setup() {
+      const releaseClient = vi.fn();
+      const releaseProxy = vi.fn();
+      const running = vi.fn(async () => ({
+        traceId: "t",
+        json: JSON.stringify({
+          sandbox_id: "sbx-1",
+          status: "running",
+          sandbox_url: "http://localhost:9443",
+        }),
+      }));
+      const stub = installNativeStub({
+        client: {
+          [closeNativeHandle]: releaseClient,
+          getSandbox: running,
+          createSandbox: running,
+        },
+        proxy: { [closeNativeHandle]: releaseProxy },
+      });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      return { stub, releaseClient, releaseProxy, warn };
+    }
+
+    it("releases a status-only handle immediately, including after a failed request", async () => {
+      const { stub, releaseClient, warn } = setup();
+      stub.client.getSandbox.mockRejectedValueOnce(new Error("missing"));
+      const sandbox = await Sandbox.connect({ sandboxId: "missing" });
+      await expect(sandbox.status()).rejects.toThrow("missing");
+      sandbox.close();
+      sandbox.close();
+      expect(releaseClient).toHaveBeenCalledOnce();
+      expect(stub.client.deleteSandbox).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it("pins concurrent buffered proxy requests through failure and repeated close", async () => {
+      const { stub, releaseProxy } = setup();
+      const sandbox = makeSandbox();
+      const pending = Promise.withResolvers<string>();
+      stub.proxy.writeFile.mockReturnValueOnce(pending.promise);
+      stub.proxy.getProcess.mockRejectedValueOnce(new Error("process missing"));
+
+      const write = sandbox.writeFile("/result", Buffer.from("data"));
+      const lookup = sandbox.getProcess("missing");
+      sandbox.close();
+      sandbox.close();
+
+      await expect(lookup).rejects.toThrow("process missing");
+      await expect(sandbox.health()).rejects.toThrow("closed");
+      expect(stub.proxy.health).not.toHaveBeenCalled();
+      expect(releaseProxy).not.toHaveBeenCalled();
+      pending.resolve("trace");
+      await write;
+      expect(releaseProxy).toHaveBeenCalledOnce();
+    });
+
+    it("cancels every live stream while a buffered run is still pending", async () => {
+      const { stub, releaseProxy } = setup();
+      const sandbox = makeSandbox();
+      const run = Promise.withResolvers<{ traceId: string; events: string[] }>();
+      stub.proxy.runProcess.mockReturnValueOnce(run.promise);
+      const streams = [stub.proxy.followStdout, stub.proxy.followStderr].map((follow) => {
+        const { promise, resolve } = Promise.withResolvers<string>();
+        const cancel = vi.fn(() => resolve("trace"));
+        follow.mockReturnValueOnce(Object.assign(promise, { [cancelNativeCall]: cancel }));
+        return cancel;
+      });
+      const command = sandbox.run("sleep");
+      const stdout = sandbox.followStdout(1)[Symbol.asyncIterator]().next();
+      const stderr = sandbox.followStderr(1)[Symbol.asyncIterator]().next();
+      sandbox.close();
+      sandbox.close();
+      for (const cancel of streams) expect(cancel).toHaveBeenCalledOnce();
+      expect(releaseProxy).not.toHaveBeenCalled();
+      expect((await stdout).done).toBe(true);
+      expect((await stderr).done).toBe(true);
+      run.resolve({ traceId: "trace", events: [] });
+      await command;
+      expect(releaseProxy).toHaveBeenCalledOnce();
+    });
+
+    it("recreates only the lifecycle client on first deprecated use", async () => {
+      const { stub, releaseClient, releaseProxy, warn } = setup();
+      vi.stubEnv("TENSORLAKE_API_KEY", undefined);
+      const sandbox = await Sandbox.getOrCreate("demo", {
+        apiUrl: "https://api.tensorlake.ai",
+        oidcToken: "original-token",
+        oidcPolicyId: "original-policy",
+        oidcAudience: "original-audience",
+        requestTimeout: 17,
+      });
+      const original = stub.clientCtorArgs;
+      sandbox.close();
+      sandbox.close();
+      expect(releaseClient).toHaveBeenCalledOnce();
+      expect(releaseProxy).toHaveBeenCalledOnce();
+      await expect(sandbox.health()).rejects.toThrow("closed");
+      expect(stub.clientCtorArgs).toBe(original);
+      expect(warn).not.toHaveBeenCalled();
+
+      vi.stubEnv("TENSORLAKE_API_KEY", "another-caller");
+      expect(await sandbox.status()).toBe(SandboxStatus.RUNNING);
+      expect(stub.clientCtorArgs).not.toBe(original);
+      expect(stub.clientCtorArgs).toEqual(original);
+      await sandbox.resume();
+      await expect(sandbox.health()).rejects.toThrow("closed");
+      expect(stub.client.connectProxy).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/deprecated.*Sandbox.connect/));
+      sandbox.close();
+      expect(releaseClient).toHaveBeenCalledTimes(2);
+    });
+
+    it("cleans up a legacy terminate after close even if deletion fails", async () => {
+      const { stub, releaseClient, warn } = setup();
+      const sandbox = await Sandbox.create();
+      sandbox.close();
+      stub.client.deleteSandbox.mockRejectedValueOnce(new Error("delete failed"));
+      await expect(sandbox.terminate()).rejects.toThrow("delete failed");
+      expect(warn).toHaveBeenCalledOnce();
+      expect(releaseClient).toHaveBeenCalledTimes(2);
+      await sandbox.terminate();
+      expect(stub.client.deleteSandbox).toHaveBeenCalledOnce();
+      await expect(sandbox.info()).rejects.toThrow("no lifecycle client");
+    });
+
+    it("leaves caller and pending clients open and releases private timeout clients", async () => {
+      const { releaseClient } = setup();
+      const client = new SandboxClient({}, true);
+      (await client.createAndConnect()).close();
+      const pending = await Sandbox.create({ wait: false });
+      (await pending.ready()).close();
+      await pending.status();
+      expect(releaseClient).not.toHaveBeenCalled();
+      (await client.createAndConnect({ requestTimeout: 37 })).close();
+      expect(releaseClient).toHaveBeenCalledOnce();
+      client.close();
+      expect(releaseClient).toHaveBeenCalledTimes(2);
+    });
+  });
 
   describe("constructor", () => {
     it("requires an explicit proxyUrl for direct construction", () => {

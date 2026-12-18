@@ -1,9 +1,38 @@
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Sandbox } from "../src/sandbox.js";
-import { TcpTunnel } from "../src/tunnel.js";
+import { openTunnelWebSocket, TcpTunnel } from "../src/tunnel.js";
 import { loadNativeSandboxBinding } from "../src/native-sandbox.js";
 import { SandboxError } from "../src/errors.js";
 import { installNativeStub, clearNativeStub } from "./native-stub.js";
+
+describe("tunnel WebSocket handshake", () => {
+  it.each(["HTTP 404", "timeout"] as const)("closes the socket after %s", async (failure) => {
+    const server = createServer((_request, response) => {
+      if (failure === "HTTP 404") response.writeHead(404).flushHeaders();
+    });
+    let disconnected = false;
+    server.on("connection", (socket) => {
+      socket.once("close", () => { disconnected = true; });
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const { port } = server.address() as { port: number };
+      await expect(openTunnelWebSocket({
+        baseUrl: `http://127.0.0.1:${port}`,
+        wsHeaders: {},
+        remotePort: 5901,
+        connectTimeoutMs: failure === "timeout" ? 100 : 2_000,
+      })).rejects.toThrow(failure === "timeout" ? /timed out/ : /HTTP 404/);
+      await vi.waitFor(() => expect(disconnected).toBe(true));
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
 
 describe("TCP tunnel Rust bridge", () => {
   let listen: ReturnType<typeof vi.fn>;

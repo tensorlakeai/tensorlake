@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 // Simulate a slow dlopen before the worker can dispatch any requests.
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
 let clients = 0;
+let closedClients = 0;
 let events = 0;
 let cancelled = 0;
 class StreamControl {
@@ -31,6 +32,7 @@ class NativeSandboxProxyClient {
       json: JSON.stringify({
         threadId,
         clients,
+        closedClients,
         clientId: this.clientId,
         key: this.key,
         events,
@@ -95,6 +97,9 @@ class NativeSandboxClient {
   }
   connectProxy(url: string, id: string) {
     return new NativeSandboxProxyClient(url, id, this.key, this.clientId);
+  }
+  close() {
+    closedClients++;
   }
 }
 class NativeRepositoryClient {

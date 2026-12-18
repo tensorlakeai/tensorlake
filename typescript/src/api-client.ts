@@ -1,4 +1,4 @@
-import { FilesystemClient } from "./filesystem.js";
+import { createFilesystemName, withFilesystemClient } from "./filesystem.js";
 import { deleteSandboxImageWithCredentials } from "./sandbox-image.js";
 import type { CloudClientOptions, FileSystem } from "./cloud-models.js";
 
@@ -31,12 +31,12 @@ export class APIClient {
     description?: string,
     options?: { organizationId?: string; projectId?: string; region?: string },
   ): Promise<FileSystem> {
-    const filesystem = await new FilesystemClient(this.filesystemOptions).create(
-      name, { region: options?.region },
-    );
+    const created = await createFilesystemName(this.filesystemOptions, name, {
+      region: options?.region,
+    });
     return {
-      id: filesystem.name,
-      name: filesystem.name,
+      id: created,
+      name: created,
       description,
       status: "ready",
     };
@@ -46,7 +46,7 @@ export class APIClient {
     organizationId?: string;
     projectId?: string;
   }): Promise<FileSystem[]> {
-    const filesystems = await new FilesystemClient(this.filesystemOptions).list();
+    const filesystems = await withFilesystemClient(this.filesystemOptions, (client) => client.list());
     return filesystems.map((filesystem) => ({
       id: filesystem.name,
       name: filesystem.name,
@@ -58,6 +58,6 @@ export class APIClient {
     fileSystemId: string,
     _options?: { organizationId?: string; projectId?: string },
   ): Promise<void> {
-    await new FilesystemClient(this.filesystemOptions).delete(fileSystemId);
+    await withFilesystemClient(this.filesystemOptions, (client) => client.delete(fileSystemId));
   }
 }

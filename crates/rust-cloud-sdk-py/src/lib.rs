@@ -45,7 +45,7 @@ use tensorlake::sandboxes::{
 };
 use tensorlake::usage::{UsageClient, UsageWindow};
 use tensorlake::{
-    Client, ClientBuilder,
+    Client, ClientBuilder, ClientHandle,
     error::{SdkError, TransportFailure},
     retry::{RetryDecision, RetryPolicy, RetryState, UNDELIVERED_REPLAY_BUDGET, retry},
 };
@@ -79,9 +79,14 @@ fn request_may_have_executed(err: &SdkError) -> bool {
 
 #[pyclass]
 pub struct CloudApiClient {
-    client: Client,
-    artifact_storage: ArtifactStorageClient,
+    clients: ClientHandle<CloudApiClients>,
     api_url: String,
+}
+
+#[derive(Clone)]
+struct CloudApiClients {
+    platform: Client,
+    artifact_storage: ArtifactStorageClient,
 }
 
 fn explicit_oidc_config(
@@ -181,14 +186,23 @@ impl CloudApiClient {
         .map_err(into_py_error)?;
 
         Ok(Self {
-            client,
-            artifact_storage,
+            clients: ClientHandle::new(CloudApiClients {
+                platform: client,
+                artifact_storage,
+            }),
             api_url,
         })
     }
 
+    fn __copy__(&self) -> PyResult<Self> {
+        Ok(Self {
+            clients: ClientHandle::new(self.clients.get().map_err(into_py_error)?),
+            api_url: self.api_url.clone(),
+        })
+    }
+
     fn close(&self) {
-        // reqwest clients are closed when dropped; this is a no-op for API parity.
+        self.clients.close();
     }
 
     /// Organization usage totals for the current billing period, the last
@@ -235,10 +249,9 @@ impl CloudApiClient {
     /// This uses the ordinary short-lived Artifact Storage credential mint. It does not
     /// introspect the API key, and the resulting credential remains cached for subsequent
     /// repository/filesystem requests.
-    fn artifact_storage_project_id(&self) -> PyResult<String> {
-        let client = self.artifact_storage.clone();
-        shared_runtime()
-            .block_on(async move { client.resolve_authorized_project_id().await })
+    fn artifact_storage_project_id(&self, py: Python<'_>) -> PyResult<String> {
+        let client = self.artifact_storage_client()?;
+        py.detach(move || shared_runtime().block_on(client.resolve_authorized_project_id()))
             .map_err(into_py_error)
     }
 
@@ -335,7 +348,7 @@ impl CloudApiClient {
     }
 
     fn git_repo_url(&self, project_id: String, repo: String) -> PyResult<String> {
-        let client = self.artifact_storage_client();
+        let client = self.artifact_storage_client()?;
         Ok(client.git_repo_url(&project_id, &repo))
     }
 
@@ -948,7 +961,7 @@ impl CloudApiClient {
                 "native filesystem writes must target the main head".to_string(),
             )));
         }
-        let client = self.artifact_storage.clone();
+        let client = self.artifact_storage_client()?;
         shared_runtime()
             .block_on(async move {
                 let writes = files
@@ -1005,7 +1018,7 @@ impl CloudApiClient {
                 "native filesystem writes must target the main head".to_string(),
             )));
         }
-        let client = self.artifact_storage.clone();
+        let client = self.artifact_storage_client()?;
         shared_runtime()
             .block_on(async move {
                 let writes = files
@@ -1226,7 +1239,7 @@ impl CloudApiClient {
 
 #[pyclass]
 pub struct CloudSandboxClient {
-    client: SandboxesClient,
+    client: ClientHandle<SandboxesClient>,
     api_url: String,
 }
 
@@ -1298,13 +1311,22 @@ impl CloudSandboxClient {
         .with_log_client(log_client);
 
         Ok(Self {
-            client: sandboxes_client,
+            client: ClientHandle::new(sandboxes_client),
             api_url,
         })
     }
 
+    /// Share the HTTP pool while giving each Python handle its own close state.
+    fn __copy__(&self) -> PyResult<Self> {
+        // Acquire atomically with respect to close. Never return a closed owner.
+        Ok(Self {
+            client: ClientHandle::new(self.client.get().map_err(into_sandbox_py_error)?),
+            api_url: self.api_url.clone(),
+        })
+    }
+
     fn close(&self) {
-        // reqwest clients are closed when dropped; this is a no-op for API parity.
+        self.client.close();
     }
 
     #[pyo3(signature = (sandbox_id, sandbox_url=None, ingress_endpoint=None, explicit_proxy_url=None))]
@@ -1391,7 +1413,7 @@ impl CloudSandboxClient {
             .unwrap_or(DEFAULT_WAIT_POLL_INTERVAL);
         // The loop owns its retries; nothing is replayed around it.
         run_bounded_blocking(
-            self.client.clone(),
+            self.client.get().map_err(into_sandbox_py_error)?,
             RetryPolicy::non_idempotent(),
             "rust sandbox wait",
             into_sandbox_py_error,
@@ -1419,7 +1441,7 @@ impl CloudSandboxClient {
             .as_deref()
             .map(parse_json_payload::<ClaimSandboxRequest>)
             .transpose()?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         shared_runtime()
             .block_on(async move {
                 let traced = match request {
@@ -1434,7 +1456,7 @@ impl CloudSandboxClient {
     }
 
     fn copy_sandbox(&self, sandbox_id: String, times: usize) -> PyResult<(String, String)> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         shared_runtime()
             .block_on(async move {
                 let traced = client.copy(&sandbox_id, times).await?;
@@ -1544,7 +1566,7 @@ impl CloudSandboxClient {
             RetryPolicy::idempotent(5)
         };
         run_bounded_blocking(
-            self.client.clone(),
+            self.client.get().map_err(into_sandbox_py_error)?,
             policy,
             "sandbox update",
             into_sandbox_py_error,
@@ -1572,7 +1594,7 @@ impl CloudSandboxClient {
         let timeout = duration_from_non_negative_seconds("timeout_sec", timeout_sec)?;
         let poll = duration_from_seconds("poll_interval_sec", poll_interval_sec)?;
         run_bounded_blocking(
-            self.client.clone(),
+            self.client.get().map_err(into_sandbox_py_error)?,
             RetryPolicy::non_idempotent(),
             "sandbox resize wait",
             into_sandbox_py_error,
@@ -1842,7 +1864,7 @@ impl CloudSandboxClient {
         request_json: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let request: CreateSandboxRequest = parse_json_payload(&request_json)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             // See `create_sandbox`: replay only what never reached the server.
             let traced = replay_if_never_delivered(client, move |c| {
@@ -1864,7 +1886,7 @@ impl CloudSandboxClient {
         request_json: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let request: CreateSandboxRequest = parse_json_payload(&request_json)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = replay_if_never_delivered(client, move |c| {
                 let request = request.clone();
@@ -1885,7 +1907,7 @@ impl CloudSandboxClient {
         request_json: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let request: CreateSandboxRequest = parse_json_payload(&request_json)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = replay_if_never_delivered(client, move |c| {
                 let request = request.clone();
@@ -1913,7 +1935,7 @@ impl CloudSandboxClient {
             .map(|seconds| duration_from_seconds("poll_interval_sec", seconds))
             .transpose()?
             .unwrap_or(DEFAULT_WAIT_POLL_INTERVAL);
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = client
                 .wait_until_settled(&sandbox_id, timeout, poll_interval)
@@ -1936,7 +1958,7 @@ impl CloudSandboxClient {
             .as_deref()
             .map(parse_json_payload::<ClaimSandboxRequest>)
             .transpose()?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = match request {
                 Some(request) => client.claim_with_request(&pool_id, &request).await,
@@ -1955,7 +1977,7 @@ impl CloudSandboxClient {
         sandbox_id: String,
         times: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = client
                 .copy(&sandbox_id, times)
@@ -1972,7 +1994,7 @@ impl CloudSandboxClient {
         py: Python<'py>,
         sandbox_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let sandbox_id = sandbox_id.clone();
@@ -1987,7 +2009,7 @@ impl CloudSandboxClient {
     }
 
     fn list_sandboxes_json_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| async move { c.list().await })
                 .await
@@ -2008,7 +2030,7 @@ impl CloudSandboxClient {
         direction: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let params = parse_archived_sandboxes_params(limit, cursor, direction)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let params = params.clone();
@@ -2027,7 +2049,7 @@ impl CloudSandboxClient {
         py: Python<'py>,
         sandbox_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let sandbox_id = sandbox_id.clone();
@@ -2047,7 +2069,7 @@ impl CloudSandboxClient {
         request_json: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let request: GetSandboxLogsRequest = parse_json_payload(&request_json)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let request = request.clone();
@@ -2066,7 +2088,7 @@ impl CloudSandboxClient {
         py: Python<'py>,
         sandbox_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let sandbox_id = sandbox_id.clone();
@@ -2096,7 +2118,7 @@ impl CloudSandboxClient {
             timeout: duration_from_non_negative_seconds("timeout_sec", timeout_sec)?,
             poll_interval: duration_from_seconds("poll_interval_sec", poll_interval_sec)?,
         };
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = if request.resources.is_some() {
                 client
@@ -2129,7 +2151,7 @@ impl CloudSandboxClient {
     ) -> PyResult<Bound<'py, PyAny>> {
         let timeout = duration_from_non_negative_seconds("timeout_sec", timeout_sec)?;
         let poll = duration_from_seconds("poll_interval_sec", poll_interval_sec)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = client
                 .wait_for_resource_resize(&sandbox_id, generation, timeout, poll)
@@ -2147,7 +2169,7 @@ impl CloudSandboxClient {
         py: Python<'py>,
         sandbox_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let trace_id = retry_async_op(client, 5, move |c| {
                 let sandbox_id = sandbox_id.clone();
@@ -2164,7 +2186,7 @@ impl CloudSandboxClient {
         py: Python<'py>,
         sandbox_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let trace_id = retry_async_op(client, 5, move |c| {
                 let sandbox_id = sandbox_id.clone();
@@ -2181,7 +2203,7 @@ impl CloudSandboxClient {
         py: Python<'py>,
         sandbox_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let trace_id = retry_async_op(client, 5, move |c| {
                 let sandbox_id = sandbox_id.clone();
@@ -2201,7 +2223,7 @@ impl CloudSandboxClient {
         wait_sec: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
         let wait = duration_from_non_negative_seconds("wait_sec", wait_sec)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             // Retries share one budget, so a retried wait never runs past it.
             let deadline = Instant::now() + wait;
@@ -2224,7 +2246,7 @@ impl CloudSandboxClient {
         wait_sec: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
         let wait = duration_from_non_negative_seconds("wait_sec", wait_sec)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             // Retries share one budget, so a retried wait never runs past it.
             let deadline = Instant::now() + wait;
@@ -2251,7 +2273,7 @@ impl CloudSandboxClient {
         snapshot_id: Option<String>,
         owner: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let sandbox_id = sandbox_id.clone();
@@ -2286,7 +2308,7 @@ impl CloudSandboxClient {
         sandbox_id: String,
         mount_path: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let sandbox_id = sandbox_id.clone();
@@ -2318,7 +2340,7 @@ impl CloudSandboxClient {
                 )));
             }
         };
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let sandbox_id = sandbox_id.clone();
@@ -2337,7 +2359,7 @@ impl CloudSandboxClient {
         py: Python<'py>,
         snapshot_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let snapshot_id = snapshot_id.clone();
@@ -2352,7 +2374,7 @@ impl CloudSandboxClient {
     }
 
     fn list_snapshots_json_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced =
                 retry_async_op(client, 5, move |c| async move { c.list_snapshots().await })
@@ -2370,7 +2392,7 @@ impl CloudSandboxClient {
         py: Python<'py>,
         sandbox_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let sandbox_id = sandbox_id.clone();
@@ -2390,7 +2412,7 @@ impl CloudSandboxClient {
         py: Python<'py>,
         snapshot_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let trace_id = retry_async_op(client, 5, move |c| {
                 let snapshot_id = snapshot_id.clone();
@@ -2408,7 +2430,7 @@ impl CloudSandboxClient {
         request_json: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let request: CreateSandboxPoolRequest = parse_json_payload(&request_json)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let request = request.clone();
@@ -2427,7 +2449,7 @@ impl CloudSandboxClient {
         py: Python<'py>,
         pool_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let pool_id = pool_id.clone();
@@ -2442,7 +2464,7 @@ impl CloudSandboxClient {
     }
 
     fn list_pools_json_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| async move { c.list_pools().await })
                 .await
@@ -2461,7 +2483,7 @@ impl CloudSandboxClient {
         request_json: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let request: UpdateSandboxPoolRequest = parse_json_payload(&request_json)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let pool_id = pool_id.clone();
@@ -2481,7 +2503,7 @@ impl CloudSandboxClient {
         py: Python<'py>,
         pool_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let trace_id = retry_async_op(client, 5, move |c| {
                 let pool_id = pool_id.clone();
@@ -2507,8 +2529,9 @@ impl CloudSandboxClient {
     ) -> PyResult<CloudSandboxProxyClient> {
         let target =
             resolve_sandbox_proxy_target(&proxy_url, &sandbox_id).map_err(into_sandbox_py_error)?;
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         let shared_client = if let Some(seconds) = request_timeout_sec {
-            self.client
+            client
                 .http_client()
                 .with_base_url_and_timeout(
                     &target.base_url,
@@ -2516,7 +2539,7 @@ impl CloudSandboxClient {
                 )
                 .map_err(into_sandbox_py_error)?
         } else {
-            self.client
+            client
                 .http_client()
                 .with_base_url_without_timeout(&target.base_url)
                 .map_err(into_sandbox_py_error)?
@@ -2525,7 +2548,7 @@ impl CloudSandboxClient {
             .with_sandbox_id(target.sandbox_id_header)
             .with_routing_hint(routing_hint);
         Ok(CloudSandboxProxyClient {
-            client: proxy,
+            client: ClientHandle::new(proxy),
             base_url: target.base_url,
         })
     }
@@ -2539,7 +2562,7 @@ impl CloudSandboxProxyClient {
         Fut: Future<Output = Result<T, SdkError>>,
     {
         run_with_retry_blocking(
-            self.client.clone(),
+            self.client.get().map_err(into_sandbox_py_error)?,
             max_retries,
             "rust sandbox proxy request",
             into_sandbox_py_error,
@@ -2555,7 +2578,7 @@ impl CloudSandboxProxyClient {
         Fut: Future<Output = Result<T, SdkError>>,
     {
         run_with_connect_replay_blocking(
-            self.client.clone(),
+            self.client.get().map_err(into_sandbox_py_error)?,
             "rust sandbox proxy request",
             into_sandbox_py_error,
             operation,
@@ -2565,7 +2588,7 @@ impl CloudSandboxProxyClient {
 
 #[pyclass]
 pub struct CloudSandboxProxyClient {
-    client: SandboxProxyClient,
+    client: ClientHandle<SandboxProxyClient>,
     base_url: String,
 }
 
@@ -2610,13 +2633,20 @@ impl CloudSandboxProxyClient {
             .with_routing_hint(routing_hint);
 
         Ok(Self {
-            client: sandbox_proxy_client,
+            client: ClientHandle::new(sandbox_proxy_client),
             base_url: target.base_url,
         })
     }
 
+    fn __copy__(&self) -> PyResult<Self> {
+        Ok(Self {
+            client: ClientHandle::new(self.client.get().map_err(into_sandbox_py_error)?),
+            base_url: self.base_url.clone(),
+        })
+    }
+
     fn close(&self) {
-        // reqwest clients are closed when dropped; this is a no-op for API parity.
+        self.client.close();
     }
 
     fn base_url(&self) -> String {
@@ -2947,7 +2977,7 @@ impl CloudSandboxProxyClient {
         payload_json: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let payload: Value = parse_json_payload(&payload_json)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let payload = payload.clone();
@@ -2962,7 +2992,7 @@ impl CloudSandboxProxyClient {
     }
 
     fn list_processes_json_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced =
                 retry_async_op(client, 5, move |c| async move { c.list_processes().await })
@@ -2981,7 +3011,7 @@ impl CloudSandboxProxyClient {
         py: Python<'py>,
         process: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let process = process.clone();
@@ -3000,7 +3030,7 @@ impl CloudSandboxProxyClient {
         py: Python<'py>,
         process: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let trace_id = retry_async_op(client, 5, move |c| {
                 let process = process.clone();
@@ -3017,7 +3047,7 @@ impl CloudSandboxProxyClient {
         py: Python<'py>,
         process: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let process = process.clone();
@@ -3037,7 +3067,7 @@ impl CloudSandboxProxyClient {
         process: String,
         signal: i64,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let process = process.clone();
@@ -3057,7 +3087,7 @@ impl CloudSandboxProxyClient {
         process: String,
         data: Vec<u8>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let trace_id = retry_async_op(client, 5, move |c| {
                 let process = process.clone();
@@ -3075,7 +3105,7 @@ impl CloudSandboxProxyClient {
         py: Python<'py>,
         process: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let trace_id = retry_async_op(client, 5, move |c| {
                 let process = process.clone();
@@ -3092,7 +3122,7 @@ impl CloudSandboxProxyClient {
         py: Python<'py>,
         process: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let process = process.clone();
@@ -3111,7 +3141,7 @@ impl CloudSandboxProxyClient {
         py: Python<'py>,
         process: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let process = process.clone();
@@ -3130,7 +3160,7 @@ impl CloudSandboxProxyClient {
         py: Python<'py>,
         process: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let process = process.clone();
@@ -3149,7 +3179,7 @@ impl CloudSandboxProxyClient {
         py: Python<'py>,
         process: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 10, move |c| {
                 let process = process.clone();
@@ -3172,7 +3202,7 @@ impl CloudSandboxProxyClient {
         py: Python<'py>,
         process: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 10, move |c| {
                 let process = process.clone();
@@ -3195,7 +3225,7 @@ impl CloudSandboxProxyClient {
         py: Python<'py>,
         process: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 10, move |c| {
                 let process = process.clone();
@@ -3218,7 +3248,7 @@ impl CloudSandboxProxyClient {
         py: Python<'py>,
         path: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let (trace_id, data): (String, Vec<u8>) = retry_async_op(client, 5, move |c| {
                 let path = path.clone();
@@ -3239,7 +3269,7 @@ impl CloudSandboxProxyClient {
         path: String,
         content: Vec<u8>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let trace_id = retry_async_op(client, 5, move |c| {
                 let path = path.clone();
@@ -3258,7 +3288,7 @@ impl CloudSandboxProxyClient {
         path: String,
         local_path: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let trace_id = retry_async_op(client, 5, move |c| {
                 let path = path.clone();
@@ -3272,7 +3302,7 @@ impl CloudSandboxProxyClient {
     }
 
     fn delete_file_async<'py>(&self, py: Python<'py>, path: String) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let trace_id = retry_async_op(client, 5, move |c| {
                 let path = path.clone();
@@ -3289,7 +3319,7 @@ impl CloudSandboxProxyClient {
         py: Python<'py>,
         path: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let path = path.clone();
@@ -3309,7 +3339,7 @@ impl CloudSandboxProxyClient {
         payload_json: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let payload: Value = parse_json_payload(&payload_json)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| {
                 let payload = payload.clone();
@@ -3329,7 +3359,7 @@ impl CloudSandboxProxyClient {
         payload_json: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let payload: Value = parse_json_payload(&payload_json)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             // See `run_process_json`: replay only failures that never reached
             // the sandbox, so a timeout cannot start the command twice.
@@ -3356,7 +3386,7 @@ impl CloudSandboxProxyClient {
         max_output_bytes: u32,
     ) -> PyResult<Bound<'py, PyAny>> {
         let payload: Value = parse_json_payload(&payload_json)?;
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = replay_if_never_delivered(client, move |c| {
                 let payload = payload.clone();
@@ -3379,7 +3409,7 @@ impl CloudSandboxProxyClient {
     }
 
     fn health_json_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| async move { c.health().await })
                 .await
@@ -3391,7 +3421,7 @@ impl CloudSandboxProxyClient {
     }
 
     fn info_json_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let client = self.client.clone();
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
         future_into_py(py, async move {
             let traced = retry_async_op(client, 5, move |c| async move { c.info().await })
                 .await
@@ -3686,8 +3716,12 @@ where
 }
 
 impl CloudApiClient {
-    fn artifact_storage_client(&self) -> ArtifactStorageClient {
-        self.artifact_storage.clone()
+    fn artifact_storage_client(&self) -> PyResult<ArtifactStorageClient> {
+        Ok(self.clients.get().map_err(into_py_error)?.artifact_storage)
+    }
+
+    fn platform_client(&self) -> PyResult<Client> {
+        Ok(self.clients.get().map_err(into_py_error)?.platform)
     }
 
     /// The merged image catalog over this client's credentials. Explicit
@@ -3708,7 +3742,7 @@ impl CloudApiClient {
             }
         };
         Ok(SandboxImageCatalog::new(
-            self.client.clone(),
+            self.platform_client()?,
             &self.api_url,
             scope,
         ))
@@ -3721,7 +3755,7 @@ impl CloudApiClient {
         Fut: Future<Output = Result<T, SdkError>>,
     {
         run_with_retry_blocking(
-            self.client.clone(),
+            self.platform_client()?,
             max_retries,
             "rust cloud API request",
             into_py_error,
@@ -3736,7 +3770,7 @@ impl CloudApiClient {
         Fut: Future<Output = Result<T, SdkError>>,
     {
         run_with_retry_blocking(
-            self.artifact_storage.clone(),
+            self.artifact_storage_client()?,
             max_retries,
             "artifact storage request",
             into_py_error,
@@ -3753,7 +3787,7 @@ impl CloudSandboxClient {
         Fut: Future<Output = Result<T, SdkError>>,
     {
         run_with_retry_blocking(
-            self.client.clone(),
+            self.client.get().map_err(into_sandbox_py_error)?,
             max_retries,
             "rust sandbox API request",
             into_sandbox_py_error,
@@ -3770,7 +3804,7 @@ impl CloudSandboxClient {
         Fut: Future<Output = Result<T, SdkError>>,
     {
         run_with_connect_replay_blocking(
-            self.client.clone(),
+            self.client.get().map_err(into_sandbox_py_error)?,
             "rust sandbox API request",
             into_sandbox_py_error,
             operation,

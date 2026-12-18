@@ -960,16 +960,17 @@ where
             // silent for minutes at a time (e.g. a single large `RUN dd ...` step
             // in the user's Dockerfile produces no client traffic). Keep the
             // sandbox visibly alive while that step is in flight so the Platform
-            // doesn't suspend it out from under us. Aborted as soon as the
-            // builder returns, regardless of outcome.
-            let keepalive_task = spawn_builder_keepalive(proxy.clone());
+            // doesn't suspend it out from under us. The task set also aborts
+            // the keepalive if the caller drops the build future.
+            let mut keepalive = tokio::task::JoinSet::new();
+            keepalive.spawn(keep_builder_alive(proxy.clone()));
             let builder_result =
                 run_rootfs_builder(&proxy, &prepared.builder.command, &mut |event| {
                     builder_failure_diagnostics.observe_build_event(&event);
                     emit(event);
                 })
                 .await;
-            keepalive_task.abort();
+            keepalive.shutdown().await;
             builder_result?;
 
             let metadata = read_build_metadata(&proxy).await?;
@@ -1708,27 +1709,17 @@ const MULTIPART_PART_SIZE_BYTES: u64 = MULTIPART_PART_SIZE_MB * 1024 * 1024;
 /// `indexify/crates/dataplane/src/sign_blob.rs`); keep these in sync.
 const MULTIPART_MAX_PARTS: u32 = 10_000;
 
-/// Spawn a background task that pings the builder sandbox at a fixed cadence
-/// to keep it from being suspended due to inactivity / lifetime expiry. The
-/// caller MUST `.abort()` the returned handle when the build phase finishes
-/// (success or failure) — otherwise the task would outlive the build and keep
-/// poking a sandbox we're about to delete.
-fn spawn_builder_keepalive(proxy: SandboxProxyClient) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(BUILDER_SANDBOX_KEEPALIVE_INTERVAL);
-        // The first tick fires immediately; skip it — we don't need a ping
-        // right after the build kicks off, since the upload that just ran
-        // already counts as activity.
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+/// Refresh the builder sandbox's activity while the build phase is running.
+async fn keep_builder_alive(proxy: SandboxProxyClient) {
+    let mut interval = tokio::time::interval(BUILDER_SANDBOX_KEEPALIVE_INTERVAL);
+    // The upload already counted as activity, so skip the first tick.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
         interval.tick().await;
-        loop {
-            interval.tick().await;
-            // Best-effort: a transient error here is uninteresting. If the
-            // sandbox is genuinely gone, run_rootfs_builder's streaming
-            // process call will surface the real error.
-            let _ = proxy.health().await;
-        }
-    })
+        // The builder's streaming request reports failures to the caller.
+        let _ = proxy.health().await;
+    }
 }
 
 async fn run_rootfs_builder(

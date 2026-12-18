@@ -29,6 +29,7 @@ interface TunnelWebSocketOptions {
   wsHeaders: Record<string, string>;
   remotePort: number;
   connectTimeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 interface PendingRead {
@@ -40,10 +41,18 @@ interface PendingRead {
 export async function openTunnelWebSocket(
   options: TunnelWebSocketOptions,
 ): Promise<WebSocket> {
+  return connectTunnel(options, (socket) => socket);
+}
+
+async function connectTunnel<T>(
+  options: TunnelWebSocketOptions,
+  accept: (socket: WebSocket) => T,
+): Promise<T> {
   const wsUrl = buildTunnelWsUrl(options.baseUrl, options.remotePort);
   const timeoutMs = options.connectTimeoutMs ?? DEFAULT_TUNNEL_CONNECT_TIMEOUT_MS;
+  options.signal?.throwIfAborted();
 
-  return new Promise<WebSocket>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     const socket = new WebSocket(wsUrl, {
       headers: options.wsHeaders,
     });
@@ -63,6 +72,7 @@ export async function openTunnelWebSocket(
       socket.removeListener("error", onError);
       socket.removeListener("close", onCloseBeforeOpen);
       socket.removeListener("unexpected-response", onUnexpectedResponse);
+      options.signal?.removeEventListener("abort", onAbort);
     };
 
     const settle = (callback: () => void) => {
@@ -74,17 +84,34 @@ export async function openTunnelWebSocket(
 
     const fail = (error: Error) => {
       settle(() => {
+        if (socket.readyState === WebSocket.CONNECTING) {
+          // Terminating a handshake emits an error after its listeners have
+          // been removed. The caller receives the original rejection.
+          socket.once("error", () => {});
+          socket.terminate();
+        }
         reject(error);
       });
     };
 
     const onOpen = () => {
-      settle(() => resolve(socket));
+      // ws can deliver the first frame in the same turn as the upgrade.
+      // Give the consumer the socket before returning from the open handler.
+      settle(() => {
+        try {
+          resolve(accept(socket));
+        } catch (error) {
+          socket.terminate();
+          reject(error);
+        }
+      });
     };
 
     const onError = (error: Error) => {
       fail(new SandboxConnectionError(error.message));
     };
+
+    const onAbort = () => fail(new SandboxError("tunnel websocket connection aborted"));
 
     const onCloseBeforeOpen = (code: number, reason: Buffer) => {
       const closeReason =
@@ -113,6 +140,7 @@ export async function openTunnelWebSocket(
     socket.on("error", onError);
     socket.on("close", onCloseBeforeOpen);
     socket.on("unexpected-response", onUnexpectedResponse);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -138,6 +166,7 @@ export class TunnelByteStream {
         this.fail(
           new SandboxError("desktop tunnel received unexpected text frame"),
         );
+        socket.terminate();
         return;
       }
       this.pushBytes(normalizeWebSocketData(message));
@@ -163,8 +192,7 @@ export class TunnelByteStream {
   }
 
   static async connect(options: TunnelWebSocketOptions): Promise<TunnelByteStream> {
-    const socket = await openTunnelWebSocket(options);
-    return new TunnelByteStream(socket);
+    return connectTunnel(options, (socket) => new TunnelByteStream(socket));
   }
 
   async readExactly(length: number): Promise<Buffer> {
@@ -207,6 +235,10 @@ export class TunnelByteStream {
   }
 
   async close(): Promise<void> {
+    // Unblock the desktop reader even if initiating WebSocket close fails.
+    clearInterval(this.keepAliveInterval);
+    this.fail(new SandboxError("desktop tunnel is closed"));
+    this.readBuffer = Buffer.alloc(0);
     if (this.closePromise) {
       return this.closePromise;
     }
@@ -230,6 +262,7 @@ export class TunnelByteStream {
   }
 
   private pushBytes(chunk: Buffer): void {
+    if (this.closeError) return;
     this.readBuffer =
       this.readBuffer.length === 0
         ? chunk

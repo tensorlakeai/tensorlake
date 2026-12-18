@@ -50,6 +50,7 @@ function sandboxMock(status: SandboxStatus): MockSandbox {
   return {
     sandboxId: "sbx-uuid-1",
     info: vi.fn(async () => initialInfo),
+    close: vi.fn(),
     seedProxyFromInfo: vi.fn(async () => undefined),
     resumeAndRefresh: vi.fn(async () => runningInfo),
     refreshRoutingWhenRunning: vi.fn(async () => runningInfo),
@@ -127,6 +128,7 @@ describe("Sandbox.getOrCreate", () => {
       }),
       resumeAndRefresh: vi.fn(),
       seedProxyFromInfo: vi.fn(),
+      close: vi.fn(),
     } as unknown as Sandbox;
     const created = sandboxMock(SandboxStatus.RUNNING);
     vi.spyOn(Sandbox, "connect").mockResolvedValue(dead);
@@ -137,6 +139,7 @@ describe("Sandbox.getOrCreate", () => {
     expect(result).toBe(created);
     expect(result.bindOutcome).toBe("created");
     expect(result.bindInfo).toBeNull();
+    expect(dead.close).toHaveBeenCalledOnce();
     expect(create).toHaveBeenCalledWith({ name: NAME });
   });
 

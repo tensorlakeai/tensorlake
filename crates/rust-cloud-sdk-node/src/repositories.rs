@@ -12,7 +12,7 @@ use tensorlake::artifact_storage::models::{
     NativeDirectFilePathWrite, NativeDirectFileWrite, NativeDirectPathTransfer,
 };
 use tensorlake::{
-    ClientBuilder,
+    ClientBuilder, ClientHandle,
     error::{SdkError, TransportFailure},
 };
 
@@ -59,7 +59,7 @@ fn request_may_have_executed(err: &SdkError) -> bool {
 
 #[napi]
 pub struct NativeRepositoryClient {
-    client: ArtifactStorageClient,
+    client: ClientHandle<ArtifactStorageClient>,
     project_id: Option<String>,
 }
 
@@ -97,22 +97,36 @@ impl NativeRepositoryClient {
             tensorlake::resolve_artifact_storage_url(&api_url),
         )
         .map_err(into_napi_error)?;
-        Ok(Self { client, project_id })
+        Ok(Self {
+            client: ClientHandle::new(client),
+            project_id,
+        })
     }
 
-    async fn project_id(&self) -> napi::Result<String> {
-        if let Some(project_id) = self.project_id.as_deref().filter(|value| !value.is_empty()) {
-            return Ok(project_id.to_string());
-        }
-        self.client
-            .resolve_authorized_project_id()
-            .await
-            .map_err(into_napi_error)
+    #[napi]
+    pub fn close(&self) {
+        self.client.close();
+    }
+
+    async fn scoped_client(&self) -> napi::Result<(ArtifactStorageClient, String)> {
+        let client = self.client.get().map_err(into_napi_error)?;
+        let project_id = if let Some(project_id) =
+            self.project_id.as_deref().filter(|value| !value.is_empty())
+        {
+            project_id.to_string()
+        } else {
+            client
+                .resolve_authorized_project_id()
+                .await
+                .map_err(into_napi_error)?
+        };
+        Ok((client, project_id))
     }
 
     #[napi]
     pub async fn git_repo_url(&self, repo: String) -> napi::Result<String> {
-        Ok(self.client.git_repo_url(&self.project_id().await?, &repo))
+        let (client, project_id) = self.scoped_client().await?;
+        Ok(client.git_repo_url(&project_id, &repo))
     }
 
     #[napi]
@@ -121,8 +135,8 @@ impl NativeRepositoryClient {
         repo: String,
         default_branch: Option<String>,
     ) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             let default_branch = default_branch.clone();
@@ -146,8 +160,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn list_repos(&self) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             async move {
                 let traced = client.list_repos(&project_id).await?;
@@ -161,8 +175,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn delete_repo(&self, repo: String) -> napi::Result<String> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             async move {
@@ -177,8 +191,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn fork_repo(&self, repo: String, base_repo: String) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             let base_repo = base_repo.clone();
@@ -201,8 +215,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn archive_repo(&self, repo: String) -> napi::Result<String> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             async move {
@@ -217,8 +231,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn restore_repo(&self, repo: String) -> napi::Result<String> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             async move {
@@ -233,8 +247,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn repo_info(&self, repo: String) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             async move {
@@ -249,8 +263,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn list_branches(&self, repo: String) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             async move {
@@ -265,8 +279,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn list_refs(&self, repo: String) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             async move {
@@ -281,8 +295,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn delete_branch(&self, repo: String, branch: String) -> napi::Result<String> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             let branch = branch.clone();
@@ -298,8 +312,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn list_operations(&self, repo: String) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             async move {
@@ -314,8 +328,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn git_credential(&self, repo: Option<String>) -> napi::Result<String> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             async move {
@@ -331,8 +345,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn commit_status(&self, repo: String, job_id: String) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             let job_id = job_id.clone();
@@ -364,8 +378,8 @@ impl NativeRepositoryClient {
         message: String,
         expect_oid: Option<String>,
     ) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             let root = root.clone();
@@ -411,8 +425,8 @@ impl NativeRepositoryClient {
         message: Option<String>,
         base: Option<String>,
     ) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             let ours = ours.clone();
@@ -441,8 +455,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn commit_conflicts(&self, repo: String, commit: String) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let repo = repo.clone();
             let commit = commit.clone();
@@ -469,9 +483,9 @@ impl NativeRepositoryClient {
         name: String,
         region: Option<String>,
     ) -> napi::Result<String> {
-        let project_id = self.project_id().await?;
+        let (client, project_id) = self.scoped_client().await?;
         let maybe_executed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        with_retry(self.client.clone(), 5, move |client| {
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let name = name.clone();
             let region = region.clone();
@@ -550,9 +564,8 @@ impl NativeRepositoryClient {
         base: String,
         snapshot: Option<String>,
     ) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        let report = self
-            .client
+        let (client, project_id) = self.scoped_client().await?;
+        let report = client
             .fork_filesystem(&project_id, &name, &base, snapshot.as_deref())
             .await
             .map_err(into_napi_error)?;
@@ -572,8 +585,8 @@ impl NativeRepositoryClient {
     /// List every filesystem in the project (all pages, cache-fenced).
     #[napi]
     pub async fn list_filesystems(&self) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             async move {
                 let traced = client
@@ -590,8 +603,8 @@ impl NativeRepositoryClient {
     /// Point-read one filesystem's identity (name, status, kind, default branch).
     #[napi]
     pub async fn filesystem_meta(&self, name: String) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let name = name.clone();
             async move {
@@ -618,9 +631,9 @@ impl NativeRepositoryClient {
     /// Delete a filesystem. Returns the trace id.
     #[napi]
     pub async fn delete_filesystem(&self, name: String) -> napi::Result<String> {
-        let project_id = self.project_id().await?;
+        let (client, project_id) = self.scoped_client().await?;
         let maybe_executed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        with_retry(self.client.clone(), 5, move |client| {
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let name = name.clone();
             let maybe_executed = maybe_executed.clone();
@@ -675,8 +688,8 @@ impl NativeRepositoryClient {
                 "native filesystem status must target the main head".to_string(),
             ));
         }
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let name = name.clone();
             async move {
@@ -702,9 +715,8 @@ impl NativeRepositoryClient {
         message: String,
         request_id: String,
     ) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        let report = self
-            .client
+        let (client, project_id) = self.scoped_client().await?;
+        let report = client
             .retain_current_native_filesystem_snapshot(&project_id, &name, message, request_id)
             .await
             .map_err(into_napi_error)?;
@@ -716,9 +728,8 @@ impl NativeRepositoryClient {
 
     #[napi]
     pub async fn list_filesystem_snapshots(&self, name: String) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        let report = self
-            .client
+        let (client, project_id) = self.scoped_client().await?;
+        let report = client
             .list_native_filesystem_snapshots(&project_id, &name)
             .await
             .map_err(into_napi_error)?;
@@ -734,8 +745,8 @@ impl NativeRepositoryClient {
         name: String,
         snapshot: String,
     ) -> napi::Result<String> {
-        let project_id = self.project_id().await?;
-        self.client
+        let (client, project_id) = self.scoped_client().await?;
+        client
             .delete_native_filesystem_snapshot(&project_id, &name, &snapshot)
             .await
             .map(|report| report.trace_id)
@@ -773,8 +784,8 @@ impl NativeRepositoryClient {
                 ));
             }
         };
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let name = name.clone();
             let path = path.clone();
@@ -810,8 +821,8 @@ impl NativeRepositoryClient {
         dir_path: String,
         version: String,
     ) -> napi::Result<TracedJson> {
-        let project_id = self.project_id().await?;
-        with_retry(self.client.clone(), 5, move |client| {
+        let (client, project_id) = self.scoped_client().await?;
+        with_retry(client, 5, move |client| {
             let project_id = project_id.clone();
             let name = name.clone();
             let dir_path = dir_path.clone();
@@ -875,8 +886,7 @@ impl NativeRepositoryClient {
                 "native filesystem writes must target the main head".to_string(),
             ));
         }
-        let project_id = self.project_id().await?;
-        let client = self.client.clone();
+        let (client, project_id) = self.scoped_client().await?;
         let result: Result<TracedJson, SdkError> = async move {
             let operation_id =
                 idempotency_key.unwrap_or_else(|| format!("sdk-{}", uuid::Uuid::new_v4()));
@@ -939,7 +949,7 @@ impl NativeRepositoryClient {
                 "native filesystem writes must target the main head".to_string(),
             ));
         }
-        let project_id = self.project_id().await?;
+        let (client, project_id) = self.scoped_client().await?;
         let operation_id =
             idempotency_key.unwrap_or_else(|| format!("sdk-{}", uuid::Uuid::new_v4()));
         let writes = files
@@ -949,8 +959,7 @@ impl NativeRepositoryClient {
                 source_path: PathBuf::from(file.local_path),
             })
             .collect();
-        let report = self
-            .client
+        let report = client
             .publish_filesystem_paths(&project_id, &name, writes, message, operation_id)
             .await
             .map_err(into_napi_error)?;

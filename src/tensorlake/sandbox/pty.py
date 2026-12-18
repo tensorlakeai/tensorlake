@@ -212,7 +212,11 @@ class Pty:
             daemon=True,
         )
         self._reader_thread.start()
-        self._send_binary(bytes([OP_READY]))
+        try:
+            self._send_binary(bytes([OP_READY]))
+        except Exception:
+            self.disconnect()
+            raise
         return self
 
     def send_input(self, data: str | bytes | bytearray) -> None:
@@ -443,7 +447,17 @@ class AsyncPty:
             self._reader_loop(ws),
             name=f"tensorlake-async-pty-{self.session_id}",
         )
-        await self._send_binary(bytes([OP_READY]))
+        try:
+            await self._send_binary(bytes([OP_READY]))
+        except (Exception, asyncio.CancelledError):
+            # Attachment failed after the upgrade. Close the reader's socket
+            # before create_pty rolls back the remote session.
+            try:
+                await asyncio.wait_for(self.disconnect(), timeout=1.0)
+            except asyncio.TimeoutError:
+                if self._reader_task is not None:
+                    self._reader_task.cancel()
+            raise
         return self
 
     async def send_input(self, data: str | bytes | bytearray) -> None:

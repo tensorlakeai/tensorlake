@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -244,12 +247,22 @@ class RepositoryClient:
     @property
     def project_id(self) -> str:
         """Project selected by ingress, resolved lazily on the first repository operation."""
+        return self._resolve_project_id(self._client)
+
+    def _resolve_project_id(self, client: CloudClient) -> str:
         if self._project_id is None:
             # The normal Artifact Storage credential mint is already required for repository
             # traffic. The native client caches and reuses it, so this is neither API-key
             # introspection nor a separate identity lookup.
-            self._project_id = self._client._artifact_storage_project_id()
+            self._project_id = client._artifact_storage_project_id()
         return self._project_id
+
+    @contextmanager
+    def _operation(self) -> Iterator[tuple[CloudClient, str]]:
+        # The first operation spans credential minting and a data-plane request.
+        # Pin the same native transport across both, even if the parent closes.
+        with closing(copy(self._client)) as client:
+            yield client, self._resolve_project_id(client)
 
     @classmethod
     def from_env(cls) -> "RepositoryClient":
@@ -265,64 +278,78 @@ class RepositoryClient:
         self.close()
 
     def url(self, repo: str) -> str:
-        return self._client.git_repo_url(self.project_id, repo)
+        with self._operation() as (client, project_id):
+            return client.git_repo_url(project_id, repo)
 
     def create(
         self,
         repo: str,
         default_branch: str | None = None,
     ) -> RepositoryHandle:
-        raw = self._client.create_git_repo(self.project_id, repo, default_branch)
+        with self._operation() as (client, project_id):
+            raw = client.create_git_repo(project_id, repo, default_branch)
         return RepositoryHandle.model_validate(_load_json(raw))
 
     def list(self) -> list[Repository]:
-        raw = self._client.list_git_repos(self.project_id)
+        with self._operation() as (client, project_id):
+            raw = client.list_git_repos(project_id)
         payload = _load_json(raw)
         return [Repository.model_validate(item) for item in payload.get("repos", [])]
 
     def delete(self, repo: str) -> None:
-        self._client.delete_git_repo(self.project_id, repo)
+        with self._operation() as (client, project_id):
+            client.delete_git_repo(project_id, repo)
 
     def fork(self, repo: str, base_repo: str) -> RepositoryHandle:
-        raw = self._client.fork_git_repo(self.project_id, repo, base_repo)
+        with self._operation() as (client, project_id):
+            raw = client.fork_git_repo(project_id, repo, base_repo)
         return RepositoryHandle.model_validate(_load_json(raw))
 
     def archive(self, repo: str) -> None:
-        self._client.archive_git_repo(self.project_id, repo)
+        with self._operation() as (client, project_id):
+            client.archive_git_repo(project_id, repo)
 
     def restore(self, repo: str) -> None:
-        self._client.restore_git_repo(self.project_id, repo)
+        with self._operation() as (client, project_id):
+            client.restore_git_repo(project_id, repo)
 
     def info(self, repo: str) -> RepositoryInfo:
-        raw = self._client.git_repo_info(self.project_id, repo)
+        with self._operation() as (client, project_id):
+            raw = client.git_repo_info(project_id, repo)
         return RepositoryInfo.model_validate(_load_json(raw))
 
     def branches(self, repo: str) -> list[Branch]:
-        raw = self._client.list_git_branches(self.project_id, repo)
+        with self._operation() as (client, project_id):
+            raw = client.list_git_branches(project_id, repo)
         payload = _load_json(raw)
         return [Branch.model_validate(item) for item in payload.get("branches", [])]
 
     def refs(self, repo: str) -> list[GitRef]:
-        raw = self._client.list_git_refs(self.project_id, repo)
+        with self._operation() as (client, project_id):
+            raw = client.list_git_refs(project_id, repo)
         payload = _load_json(raw)
         return [GitRef.model_validate(item) for item in payload.get("refs", [])]
 
     def delete_branch(self, repo: str, branch: str) -> None:
-        self._client.delete_git_branch(self.project_id, repo, branch)
+        with self._operation() as (client, project_id):
+            client.delete_git_branch(project_id, repo, branch)
 
     def operations(self, repo: str) -> list[Operation]:
-        raw = self._client.list_git_operations(self.project_id, repo)
+        with self._operation() as (client, project_id):
+            raw = client.list_git_operations(project_id, repo)
         payload = _load_json(raw)
         return [
             Operation.model_validate(item) for item in payload.get("operations", [])
         ]
 
     def credential(self, repo: str | None = None) -> GitCredential:
-        raw = self._client.git_credential(self.project_id, repo)
+        with self._operation() as (client, project_id):
+            raw = client.git_credential(project_id, repo)
         return GitCredential.model_validate(_load_json(raw))
 
     def commit_status(self, repo: str, job_id: str) -> CommitJobStatus:
-        raw = self._client.git_commit_status(self.project_id, repo, job_id)
+        with self._operation() as (client, project_id):
+            raw = client.git_commit_status(project_id, repo, job_id)
         return CommitJobStatus.model_validate(_load_json(raw))
 
     def push_worktree(
@@ -333,14 +360,15 @@ class RepositoryClient:
         message: str = "Update repository",
         expect_oid: str | None = None,
     ) -> PushReport:
-        raw = self._client.push_git_worktree(
-            self.project_id,
-            repo,
-            str(root),
-            branch,
-            message,
-            expect_oid,
-        )
+        with self._operation() as (client, project_id):
+            raw = client.push_git_worktree(
+                project_id,
+                repo,
+                str(root),
+                branch,
+                message,
+                expect_oid,
+            )
         return PushReport.model_validate(_load_json(raw))
 
     def merge(
@@ -355,17 +383,18 @@ class RepositoryClient:
         message: str | None = None,
         base: str | None = None,
     ) -> MergeReport:
-        raw = self._client.merge_git_repo(
-            self.project_id,
-            repo,
-            ours,
-            theirs,
-            preflight,
-            deep,
-            materialize,
-            message,
-            base,
-        )
+        with self._operation() as (client, project_id):
+            raw = client.merge_git_repo(
+                project_id,
+                repo,
+                ours,
+                theirs,
+                preflight,
+                deep,
+                materialize,
+                message,
+                base,
+            )
         return MergeReport.model_validate(_load_json(raw))
 
     def commit_conflicts(
@@ -373,7 +402,8 @@ class RepositoryClient:
         repo: str,
         commit: str,
     ) -> MergeConflictRecord | None:
-        raw = self._client.git_commit_conflicts(self.project_id, repo, commit)
+        with self._operation() as (client, project_id):
+            raw = client.git_commit_conflicts(project_id, repo, commit)
         payload = _load_json(raw)
         if payload is None:
             return None

@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 from tensorlake._tracing import Traced, TracedIterator
 from tensorlake.sandbox import AsyncSandbox, SandboxConnectionError
@@ -611,13 +611,15 @@ class TestAsyncSandboxRustBackend(unittest.IsolatedAsyncioTestCase):
 
     async def test_aexit_only_closes_when_not_owned(self):
         sandbox, _ = _make_async_sandbox()
-        sandbox._lifecycle_client = AsyncMock()
-        sandbox._lifecycle_client.delete = AsyncMock()
+        client = AsyncMock(_client_options={}, _rust_client=MagicMock())
+        sandbox._lifecycle_client = client
 
         async with sandbox:
             pass
 
-        sandbox._lifecycle_client.delete.assert_not_awaited()
+        self.assertIsNone(sandbox._lifecycle_client)
+        client.delete.assert_not_awaited()
+        client._rust_client.close.assert_called_once()
 
 
 if __name__ == "__main__":

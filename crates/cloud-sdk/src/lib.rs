@@ -53,7 +53,10 @@ use sandboxes::*;
 use usage::UsageClient;
 
 mod client;
+mod client_handle;
 pub use client::{Client, ClientBuilder, ReadRetryConfig, Traced};
+#[doc(hidden)]
+pub use client_handle::ClientHandle;
 pub use oidc::{
     DEFAULT_OIDC_AUDIENCE, OidcAuthConfig, OidcAuthMiddleware, OidcTokenExchangeRequest,
     OidcTokenExchangeResponse, exchange_oidc_token, resolve_external_oidc_jwt,

@@ -343,7 +343,11 @@ class TestResourceResize(unittest.TestCase):
         for async_ in [False, True]:
             with self.subTest(async_=async_):
                 cls = AsyncSandbox if async_ else Sandbox
-                obj = cls.__new__(cls)
+                obj = cls(
+                    "named",
+                    proxy_url="http://localhost",
+                    _proxy_rust_client=MagicMock(),
+                )
                 obj._sandbox_id = "sb-1"
                 obj._identifier = "named"
                 obj._cached_info = SandboxInfo.model_validate(INFO)

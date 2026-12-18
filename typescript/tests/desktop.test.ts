@@ -403,6 +403,31 @@ describe("DesktopSession", () => {
     expect(hex).toContain(Buffer.from([4, 1, 0, 0, 0x01, 0x00, 0x00, 0xe9]).toString("hex"));
   });
 
+  it("receives the VNC banner in the WebSocket open turn", async () => {
+    MockWebSocket.nextConnectionBehaviors = [
+      (socket) => {
+        socket.dispatch("message", Buffer.from("RFB 003.008\n", "ascii"), true);
+        socket.dispatch("message", Buffer.concat([
+          Buffer.from([1, 1]), u32(0), serverInitBytes(3, 2, true),
+        ]), true);
+      },
+    ];
+    const sandbox = new Sandbox({
+      sandboxId: "sbx-banner",
+      proxyUrl: "https://sandbox.tensorlake.ai",
+      apiKey: "test-api-key",
+    });
+    const desktop = await sandbox.connectDesktop({ connectTimeout: 1 });
+    try {
+      expect(desktop.width).toBe(3);
+      expect(desktop.height).toBe(2);
+      expect(MockWebSocket.instances[0].sent[0].toString("ascii")).toBe("RFB 003.008\n");
+    } finally {
+      await desktop.close();
+      sandbox.close();
+    }
+  });
+
   it("connects through Sandbox.connectDesktop with the tunnel websocket", async () => {
     MockWebSocket.nextIncomingFrames = [
       Buffer.concat([
@@ -434,6 +459,47 @@ describe("DesktopSession", () => {
     expect(socket.sent[0].toString("ascii")).toBe("RFB 003.008\n");
     expect(parsePng(png).width).toBe(2);
   });
+
+  it.each([false, true])(
+    "releases a retained 4K framebuffer on close (transport error: %s)",
+    async (failClose) => {
+      MockWebSocket.nextIncomingFrames = [
+        Buffer.concat([
+          Buffer.from("RFB 003.008\n", "ascii"),
+          Buffer.from([1, 1]),
+          u32(0),
+          serverInitBytes(3840, 2160, true),
+          rawFramebufferUpdate(1, 1, [[1, 2, 3, 255]]),
+        ]),
+      ];
+      const sandbox = new Sandbox({
+        sandboxId: "sbx-1",
+        proxyUrl: "https://sandbox.tensorlake.ai",
+      });
+      const desktop = await sandbox.connectDesktop();
+      await vi.waitFor(() => expect(desktop.getFrameVersion()).toBe(1));
+      const session = Reflect.get(desktop, "session");
+      expect(session.framebuffer.byteLength).toBe(3840 * 2160 * 4);
+      const close = session.transport.close.bind(session.transport);
+      const cleanup = vi.spyOn(session.transport, "close").mockImplementation(async () => {
+        await close();
+        if (failClose) throw new Error("transport cleanup failed");
+      });
+      if (failClose) {
+        await expect(desktop.close()).rejects.toThrow("transport cleanup failed");
+      } else {
+        await desktop.close();
+      }
+      expect(session.framebuffer.buffer.byteLength).toBe(0);
+      await desktop.close();
+      expect(cleanup).toHaveBeenCalledOnce();
+      await expect(desktop.screenshot()).rejects.toThrow("desktop session is closed");
+      await expect(desktop.screenshotAfter(0)).rejects.toThrow("desktop session is closed");
+      await expect(desktop.screenshotAfter(1)).rejects.toThrow("desktop session is closed");
+      expect(MockWebSocket.instances).toHaveLength(1);
+      sandbox.close();
+    },
+  );
 
   it("reconnects screenshot operations after the desktop tunnel drops", async () => {
     MockWebSocket.nextConnectionBehaviors = [

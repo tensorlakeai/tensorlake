@@ -4,13 +4,17 @@ import types
 import unittest
 from unittest.mock import patch
 
-from tensorlake.sandbox import Pty, Sandbox
+from tensorlake.sandbox import Pty, Sandbox, SandboxError
 from tensorlake.sandbox.pty import _prepare_sync_ws_connect
 
 
 class _FakeRustProxyClient:
     def __init__(self, *args, **kwargs):
         self.start_payload_json = None
+
+    def __copy__(self):
+        # The fake only records request payloads and has no close state.
+        return self
 
     def close(self):
         return None
@@ -20,7 +24,7 @@ class _FakeRustProxyClient:
 
     def create_pty_session_json(self, payload_json):
         self.start_payload_json = payload_json
-        return json.dumps({"session_id": "sess-1", "token": "tok-1"})
+        return "trace-pty", json.dumps({"session_id": "sess-1", "token": "tok-1"})
 
 
 class _FakeWebSocketConnection:
@@ -66,6 +70,12 @@ class TestPty(unittest.TestCase):
         sandbox._rust_client = fake
         sandbox._base_url = fake.base_url()
         return sandbox, fake
+
+    def test_closed_handle_cannot_attach_to_a_pty(self):
+        sandbox, _ = self.make_sandbox()
+        sandbox.close()
+        with self.assertRaisesRegex(SandboxError, "closed"):
+            sandbox.connect_pty("sess-1", "tok-1")
 
     def test_create_pty_returns_connected_handle(self):
         import tensorlake.sandbox.pty as pty_module

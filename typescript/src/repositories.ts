@@ -1,11 +1,11 @@
 import * as defaults from "./defaults.js";
-import { releaseNativeHandle } from "./native-worker-client.js";
+import { NativeClientOwner } from "./lifecycle-owner.js";
 import { SandboxError } from "./errors.js";
 import type { Traced } from "./traced.js";
 import {
-  callNative,
   loadNativeSandboxBinding,
   type NativeRepositoryClient,
+  type TracedJson,
 } from "./native-sandbox.js";
 import { fromSnakeKeys } from "./models.js";
 import { buildContextFromEnv } from "./sandbox-image.js";
@@ -201,7 +201,7 @@ export interface Operation {
 }
 
 export class RepositoryClient {
-  private readonly native: NativeRepositoryClient;
+  private readonly owner: NativeClientOwner<NativeRepositoryClient>;
   private readonly requestTimeoutMs: number;
   private readonly cli: GitCli;
 
@@ -217,7 +217,7 @@ export class RepositoryClient {
         "native binding does not export the repository client; rebuild with 'npm run build:native'",
       );
     }
-    this.native = new binding.NativeRepositoryClient(
+    const native = new binding.NativeRepositoryClient(
       options?.apiUrl ?? defaults.API_URL,
       apiKey,
       null,
@@ -225,6 +225,7 @@ export class RepositoryClient {
       null,
       this.requestTimeoutMs / 1000,
     );
+    this.owner = new NativeClientOwner(native);
     const context = buildContextFromEnv();
     const envOverrides: Record<string, string> = {
       TENSORLAKE_API_KEY: apiKey,
@@ -266,7 +267,7 @@ export class RepositoryClient {
   }
 
   close(): void {
-    releaseNativeHandle(this.native);
+    this.owner.close();
   }
 
   /**
@@ -293,76 +294,84 @@ export class RepositoryClient {
   }
 
   async url(repo: string): Promise<string> {
-    return callNative(() => this.native.gitRepoUrl(repo));
+    return this.owner.request((native) => native.gitRepoUrl(repo));
   }
 
   async create(
     repo: string,
     options?: { defaultBranch?: string },
   ): Promise<Traced<RepositoryHandle>> {
-    return this.tracedJson<RepositoryHandle>(() =>
-      this.native.createRepo(repo, options?.defaultBranch ?? null),
+    return this.tracedJson<RepositoryHandle>((native) =>
+      native.createRepo(repo, options?.defaultBranch ?? null),
     );
   }
 
   async list(): Promise<Traced<GitRepository[]>> {
-    const { traceId, json } = await callNative(() => this.native.listRepos());
+    const { traceId, json } = await this.owner.request((native) => native.listRepos());
     const parsed = fromSnakeKeys(JSON.parse(json)) as { repos?: GitRepository[] };
     return Object.assign(parsed.repos ?? [], { traceId });
   }
 
   async delete(repo: string): Promise<void> {
-    await callNative(() => this.native.deleteRepo(repo));
+    await this.owner.request((native) => native.deleteRepo(repo));
   }
 
   async fork(repo: string, baseRepo: string): Promise<Traced<RepositoryHandle>> {
-    return this.tracedJson<RepositoryHandle>(() =>
-      this.native.forkRepo(repo, baseRepo),
+    return this.tracedJson<RepositoryHandle>((native) =>
+      native.forkRepo(repo, baseRepo),
     );
   }
 
   async archive(repo: string): Promise<void> {
-    await callNative(() => this.native.archiveRepo(repo));
+    await this.owner.request((native) => native.archiveRepo(repo));
   }
 
   async restore(repo: string): Promise<void> {
-    await callNative(() => this.native.restoreRepo(repo));
+    await this.owner.request((native) => native.restoreRepo(repo));
   }
 
   async info(repo: string): Promise<Traced<RepositoryInfo>> {
-    return this.tracedJson<RepositoryInfo>(() => this.native.repoInfo(repo));
+    return this.tracedJson<RepositoryInfo>((native) => native.repoInfo(repo));
   }
 
   async branches(repo: string): Promise<Traced<Branch[]>> {
-    const { traceId, json } = await callNative(() => this.native.listBranches(repo));
+    const { traceId, json } = await this.owner.request((native) =>
+      native.listBranches(repo),
+    );
     const parsed = fromSnakeKeys(JSON.parse(json)) as { branches?: Branch[] };
     return Object.assign(parsed.branches ?? [], { traceId });
   }
 
   async refs(repo: string): Promise<Traced<GitRef[]>> {
-    const { traceId, json } = await callNative(() => this.native.listRefs(repo));
+    const { traceId, json } = await this.owner.request((native) =>
+      native.listRefs(repo),
+    );
     const parsed = fromSnakeKeys(JSON.parse(json)) as { refs?: GitRef[] };
     return Object.assign(parsed.refs ?? [], { traceId });
   }
 
   async deleteBranch(repo: string, branch: string): Promise<void> {
-    await callNative(() => this.native.deleteBranch(repo, branch));
+    await this.owner.request((native) => native.deleteBranch(repo, branch));
   }
 
   async operations(repo: string): Promise<Traced<Operation[]>> {
-    const { traceId, json } = await callNative(() => this.native.listOperations(repo));
+    const { traceId, json } = await this.owner.request((native) =>
+      native.listOperations(repo),
+    );
     const parsed = fromSnakeKeys(JSON.parse(json)) as { operations?: Operation[] };
     return Object.assign(parsed.operations ?? [], { traceId });
   }
 
   async credential(repo?: string): Promise<GitCredential> {
-    const json = await callNative(() => this.native.gitCredential(repo ?? null));
+    const json = await this.owner.request((native) =>
+      native.gitCredential(repo ?? null),
+    );
     return JSON.parse(json) as GitCredential;
   }
 
   async commitStatus(repo: string, jobId: string): Promise<Traced<CommitJobStatus>> {
-    return this.tracedJson<CommitJobStatus>(() =>
-      this.native.commitStatus(repo, jobId),
+    return this.tracedJson<CommitJobStatus>((native) =>
+      native.commitStatus(repo, jobId),
     );
   }
 
@@ -370,8 +379,8 @@ export class RepositoryClient {
     repo: string,
     options?: PushWorktreeOptions,
   ): Promise<Traced<PushReport>> {
-    return this.tracedJson<PushReport>(() =>
-      this.native.pushWorktree(
+    return this.tracedJson<PushReport>((native) =>
+      native.pushWorktree(
         repo,
         options?.path ?? process.cwd(),
         options?.branch ?? "main",
@@ -387,8 +396,8 @@ export class RepositoryClient {
     theirs: string,
     options?: MergeOptions,
   ): Promise<Traced<MergeReport>> {
-    return this.tracedJson<MergeReport>(() =>
-      this.native.mergeRepo(
+    return this.tracedJson<MergeReport>((native) =>
+      native.mergeRepo(
         repo,
         ours,
         theirs,
@@ -405,8 +414,8 @@ export class RepositoryClient {
     repo: string,
     commit: string,
   ): Promise<Traced<MergeConflictRecord> | null> {
-    const { traceId, json } = await callNative(() =>
-      this.native.commitConflicts(repo, commit),
+    const { traceId, json } = await this.owner.request((native) =>
+      native.commitConflicts(repo, commit),
     );
     const parsed = JSON.parse(json) as unknown;
     if (parsed == null) {
@@ -416,9 +425,9 @@ export class RepositoryClient {
   }
 
   private async tracedJson<T extends object>(
-    fn: () => Promise<{ traceId: string; json: string }>,
+    fn: (native: NativeRepositoryClient) => Promise<TracedJson>,
   ): Promise<Traced<T>> {
-    const { traceId, json } = await callNative(fn);
+    const { traceId, json } = await this.owner.request(fn);
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as T, { traceId });
   }
 }

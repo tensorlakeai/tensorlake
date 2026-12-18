@@ -66,6 +66,10 @@ class _FakeAsyncRustClient:
         # Whether a waiting suspend or resume answers that it completed.
         self.lifecycle_settled = True
 
+    def __copy__(self):
+        # This spy has no close state. Copies record calls on the same backend.
+        return self
+
     def close(self):
         return None
 
@@ -259,6 +263,10 @@ class _FakeProxyClient:
 
 class _RecordingCreateRustClient:
     instances = []
+
+    def __copy__(self):
+        # Like the native pool, the request history is shared by all owners.
+        return self
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs

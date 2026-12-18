@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { reopenNativeProxy } from "../src/native-worker-client.js";
+import { closeNativeHandle } from "../src/native-worker-protocol.js";
 import type { NativeStub } from "./native-stub.js";
 
 class MockWebSocket {
   static readonly CONNECTING = 0;
   static readonly OPEN = 1;
+  static readonly CLOSING = 2;
   static readonly CLOSED = 3;
   static instances: MockWebSocket[] = [];
   static failOnOpen = false;
@@ -168,6 +171,96 @@ describe("Sandbox PTY", () => {
 
     secondSocket.emitClose(1000, "exit:0");
     await expect(pty.wait()).resolves.toBe(0);
+  });
+
+  it("releases each reconnect owner on failure, disconnect and kill", async () => {
+    const stub = installPtyStub("sess", "token");
+    const release = vi.fn();
+    const remove = vi.fn(async () => "trace");
+    const acquire = vi.fn(() => ({ [closeNativeHandle]: release, deletePtySession: remove }));
+    Object.assign(stub.proxy, { [reopenNativeProxy]: acquire });
+    const sandbox = makeSandbox();
+    const pty = await sandbox.connectPty("sess", "token");
+    pty.disconnect();
+    sandbox.close();
+    expect(acquire).not.toHaveBeenCalled();
+
+    MockWebSocket.failOnOpen = true;
+    await expect(pty.connect()).rejects.toThrow("mock websocket connect failure");
+    expect(release).toHaveBeenCalledTimes(1);
+
+    MockWebSocket.failOnOpen = false;
+    await Promise.all([pty.connect(), pty.connect()]);
+    expect(acquire).toHaveBeenCalledTimes(2);
+    const old = MockWebSocket.instances.at(-1)!;
+    pty.disconnect();
+    expect(release).toHaveBeenCalledTimes(2);
+
+    await pty.connect();
+    old.emitClose(1000);
+    expect(release).toHaveBeenCalledTimes(2);
+    await pty.kill();
+    expect(remove).toHaveBeenCalledWith("sess");
+    expect(release).toHaveBeenCalledTimes(3);
+    pty.disconnect();
+    expect(release).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["frame", "close reason"])(
+    "reports a late exit via %s without releasing the replacement connection",
+    async (notification) => {
+      const stub = installPtyStub("sess", "token");
+      const release = vi.fn();
+      const acquire = vi.fn(() => ({
+        [closeNativeHandle]: release,
+        deletePtySession: vi.fn(async () => "trace"),
+      }));
+      Object.assign(stub.proxy, { [reopenNativeProxy]: acquire });
+      const sandbox = makeSandbox();
+      const pty = await sandbox.createPty({ command: "sh" });
+      const old = MockWebSocket.instances[0];
+      // Delay the old close callback until the replacement socket is open.
+      vi.spyOn(old, "close").mockImplementation(() => {
+        old.readyState = MockWebSocket.CLOSING;
+      });
+      const onData = vi.fn();
+      const onExit = vi.fn();
+      pty.onData(onData);
+      pty.onExit(onExit);
+      pty.disconnect();
+      await pty.connect();
+      sandbox.close();
+
+      old.emitMessage(Buffer.from([0, 120]));
+      if (notification === "frame") old.emitMessage(Buffer.from([3, 0, 0, 0, 7]));
+      old.emitClose(1000, notification === "frame" ? "exit:9" : "exit:7");
+      expect(onData).not.toHaveBeenCalled();
+      expect(onExit).toHaveBeenCalledExactlyOnceWith(7);
+      expect(await pty.wait()).toBe(7);
+      expect(release).not.toHaveBeenCalled();
+
+      await pty.sendInput("x");
+      expect(MockWebSocket.instances[1].sent.at(-1)).toEqual(Buffer.from([0, 120]));
+      await pty.kill();
+      expect(acquire).toHaveBeenCalledOnce();
+      expect(release).toHaveBeenCalledOnce();
+      pty.disconnect();
+    },
+  );
+
+  it("releases a reconnected PTY on remote exit before the socket closes", async () => {
+    const stub = installPtyStub("sess", "token");
+    const release = vi.fn();
+    Object.assign(stub.proxy, { [reopenNativeProxy]: () => ({ [closeNativeHandle]: release }) });
+    const pty = await makeSandbox().connectPty("sess", "token");
+    pty.disconnect();
+    await pty.connect();
+    const socket = MockWebSocket.instances.at(-1)!;
+    socket.emitMessage(Buffer.from([0x03, 0, 0, 0, 0]));
+    expect(await pty.wait()).toBe(0);
+    expect(release).toHaveBeenCalledOnce();
+    socket.emitClose(1000, "exit:0");
+    expect(release).toHaveBeenCalledOnce();
   });
 
   it("kills a PTY session through the native client", async () => {
