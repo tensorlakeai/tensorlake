@@ -1070,21 +1070,25 @@ export class SandboxClient {
       throw new SandboxError("times must be a positive integer");
     }
     const client = this.withRequestTimeout(options?.requestTimeout);
-    const { traceId, json } = await callNative(
-      () => client.native.copySandbox(sandboxId, times),
-      { sandboxId, notFoundKind: "sandbox" },
-    );
-    const parsed = JSON.parse(json) as {
-      source_sandbox_id: string;
-      sandboxes: unknown[];
-    };
-    return {
-      sourceSandboxId: parsed.source_sandbox_id,
-      sandboxes: parsed.sandboxes.map((sandbox) =>
-        parseResponse<CopiedSandboxResponse>(sandbox, "sandboxId"),
-      ),
-      traceId,
-    };
+    try {
+      const { traceId, json } = await callNative(
+        () => client.native.copySandbox(sandboxId, times),
+        { sandboxId, notFoundKind: "sandbox" },
+      );
+      const parsed = JSON.parse(json) as {
+        source_sandbox_id: string;
+        sandboxes: unknown[];
+      };
+      return {
+        sourceSandboxId: parsed.source_sandbox_id,
+        sandboxes: parsed.sandboxes.map((sandbox) =>
+          parseResponse<CopiedSandboxResponse>(sandbox, "sandboxId"),
+        ),
+        traceId,
+      };
+    } finally {
+      if (client !== this) client.close();
+    }
   }
 
   // --- Snapshots ---
@@ -1340,12 +1344,24 @@ export class SandboxClient {
           "pool claims inherit access settings from the pool.",
       );
     }
-    const opStart = nowMs();
     const requestTimeout =
       options?.requestTimeout ??
       options?.startupTimeout ??
       this.requestTimeoutMs / 1000;
     const requestClient = this.withRequestTimeout(requestTimeout);
+    try {
+      return await requestClient.createAndConnectWithin(options, requestTimeout);
+    } catch (error) {
+      if (requestClient !== this) requestClient.close();
+      throw error;
+    }
+  }
+
+  private async createAndConnectWithin(
+    options: CreateAndConnectOptions | undefined,
+    requestTimeout: number,
+  ): Promise<Sandbox> {
+    const opStart = nowMs();
     const deadline = Date.now() + secondsToMillis(requestTimeout);
     logSdkTimingEvent("sandbox.create", "start", {
       request_timeout_s: requestTimeout,
@@ -1366,7 +1382,7 @@ export class SandboxClient {
       throw new SandboxError("autoResume cannot be set when claiming from a pool");
     }
     if (options?.poolId != null) {
-      result = await requestClient.claim(options.poolId, {
+      result = await this.claim(options.poolId, {
         fileSystems: options.fileSystems,
       });
       logSdkTiming("sandbox.create", "claim_response", createStart, {
@@ -1382,8 +1398,8 @@ export class SandboxClient {
         ...options,
         wait: undefined,
       });
-      result = await requestClient.tracedJson<CreateSandboxResponse>(
-        () => requestClient.native.createSandboxAndWait(JSON.stringify(body)),
+      result = await this.tracedJson<CreateSandboxResponse>(
+        () => this.native.createSandboxAndWait(JSON.stringify(body)),
         "sandboxId",
       );
       logSdkTiming("sandbox.create", "create_response", createStart, {
@@ -1401,14 +1417,14 @@ export class SandboxClient {
         result.ingressEndpoint ?? null,
         explicitProxyUrl ?? null,
       );
-      const sandbox = requestClient.connect(
+      const sandbox = this.connect(
         result.sandboxId,
         selectedProxyUrl,
         result.routingHint,
         requestTimeout,
         explicitProxyUrl,
       );
-      sandbox._setOwner(requestClient);
+      sandbox._setOwner(this);
       sandbox.traceId = result.traceId;
       sandbox._setLifecycleIdentifier(result.sandboxId);
       sandbox._setName(result.name ?? requestedName);
@@ -1436,12 +1452,12 @@ export class SandboxClient {
     // queue. Poll it with whatever budget is left (a zero budget observes its
     // state once without sleeping).
     const remaining = Math.max(0, (deadline - Date.now()) / 1000);
-    const observed = await requestClient.waitForSandbox(
+    const observed = await this.waitForSandbox(
       sandboxId,
       remaining,
       options?.pollInterval ?? DEFAULT_WAIT_POLL_INTERVAL_SEC,
     );
-    const sandbox = await requestClient.settleWait(observed, {
+    const sandbox = await this.settleWait(observed, {
       budget: requestTimeout,
       proxyUrl: options?.proxyUrl,
       requestTimeout,

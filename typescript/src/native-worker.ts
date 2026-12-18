@@ -60,8 +60,7 @@ port.on("message", (message: WorkerRequest) => {
     return;
   }
   if (message.type === "release") {
-    // Native clients own cancellation for buffered requests as well as streams.
-    handles.get(message.handleId)?.value?.close?.();
+    const handle = handles.get(message.handleId)?.value;
     handles.delete(message.handleId);
     for (const stream of streams.values()) {
       if (stream.handleId === message.handleId) {
@@ -69,6 +68,9 @@ port.on("message", (message: WorkerRequest) => {
         stream.ack?.();
       }
     }
+    // Close drops this handle's transport owner. Requests that already
+    // acquired a transport can finish with their own clone.
+    void handle?.close?.();
     return;
   }
   if (message.type === "cancel" || message.type === "ack") {

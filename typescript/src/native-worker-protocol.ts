@@ -11,10 +11,11 @@ export interface NativeHandle {
   kind: NativeClientKind;
   args: unknown[];
   parent?: NativeHandle;
+  closed?: boolean;
 }
 
 export type WorkerRequest =
-  | { type: "create"; handle: Omit<NativeHandle, "parent">; parentId?: number }
+  | { type: "create"; handle: Omit<NativeHandle, "parent" | "closed">; parentId?: number }
   | {
       type: "call";
       id: number;

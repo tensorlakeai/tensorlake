@@ -253,6 +253,13 @@ describe("native worker boundary", () => {
     expect((await health(sibling)).clientId).toBe(1);
   });
 
+  it("releases the temporary parent of a proxy first used after the parent closes", async () => {
+    const { client, proxy } = setup();
+    releaseNativeHandle(client);
+    expect(await health(proxy)).toMatchObject({ clients: 1, closedClients: 1 });
+    releaseNativeHandle(proxy);
+  });
+
   it("rejects every in-flight call on worker failure and recreates handles only for new calls", async () => {
     const { proxy, resolve } = setup();
     await health(proxy);

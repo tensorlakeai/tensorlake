@@ -81,15 +81,15 @@ class SandboxProxyConnection {
   private readonly explicitProxyUrl?: string;
   private resolveGeneration = 0;
   private closed = false;
+  private readonly options: Omit<SandboxOptions, "resolveProxyInfo">;
 
-  constructor(
-    private readonly sandbox: Sandbox,
-    private readonly options: SandboxOptions,
-  ) {
+  constructor(private readonly sandbox: Sandbox, options: SandboxOptions) {
+    const { resolveProxyInfo, ...proxyOptions } = options;
+    this.options = proxyOptions;
     this.routingHint = options.routingHint;
     this.optionRoutingHint = options.routingHint;
     this.explicitProxyUrl = options.explicitProxyUrl ?? explicitProxyUrlOverride() ?? undefined;
-    this.resolveProxyInfo = options.resolveProxyInfo;
+    this.resolveProxyInfo = resolveProxyInfo;
     if (options.proxyUrl != null) {
       this.nativeProxy = this.configureProxy(
         options.proxyUrl,
@@ -235,6 +235,9 @@ class SandboxProxyConnection {
     this.closed = true;
     this.resolveGeneration += 1;
     releaseNativeHandle(this.nativeProxy);
+    this.nativeProxy = null;
+    this.resolveProxyInfo = undefined;
+    this.options.nativeClient = undefined;
   }
 
   private configureProxy(
@@ -721,21 +724,26 @@ export class Sandbox {
     // Dynamic import to break the circular dependency (client.ts imports Sandbox).
     const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
-    if (options?.wait === false) {
-      if (options.poolId != null) {
-        throw new SandboxError(
-          "wait: false cannot be combined with poolId: a pool claim is answered synchronously",
-        );
+    try {
+      if (options?.wait === false) {
+        if (options.poolId != null) {
+          throw new SandboxError(
+            "wait: false cannot be combined with poolId: a pool claim is answered synchronously",
+          );
+        }
+        const requestTimeout =
+          options.requestTimeout ?? options.startupTimeout ?? undefined;
+        return await client.requestPending(options, {
+          proxyUrl: options.proxyUrl,
+          requestTimeout,
+          ownsSandbox: true,
+        });
       }
-      const requestTimeout =
-        options.requestTimeout ?? options.startupTimeout ?? undefined;
-      return client.requestPending(options, {
-        proxyUrl: options.proxyUrl,
-        requestTimeout,
-        ownsSandbox: true,
-      });
+      return await client.createAndConnect(options);
+    } catch (error) {
+      client.close();
+      throw error;
     }
-    return client.createAndConnect(options);
   }
 
   /**
@@ -752,14 +760,19 @@ export class Sandbox {
   ): Promise<Sandbox> {
     const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
-    const sandbox = client.connect(
-      options.sandboxId,
-      options.proxyUrl,
-      options.routingHint,
-      options.requestTimeout,
-    );
-    sandbox.lifecycleClient = client;
-    return sandbox;
+    try {
+      const sandbox = client.connect(
+        options.sandboxId,
+        options.proxyUrl,
+        options.routingHint,
+        options.requestTimeout,
+      );
+      sandbox.lifecycleClient = client;
+      return sandbox;
+    } catch (error) {
+      client.close();
+      throw error;
+    }
   }
 
   /**
@@ -841,8 +854,10 @@ export class Sandbox {
         // still terminating). Give the server a moment.
         await sleep(GET_OR_CREATE_RETRY_DELAY_MS * attempt);
       }
+      let sandbox: Sandbox | undefined;
+      let bound = false;
       try {
-        const sandbox = await Sandbox.connect({
+        sandbox = await Sandbox.connect({
           ...createOptions,
           sandboxId: name,
         });
@@ -859,6 +874,7 @@ export class Sandbox {
             0.5,
             waitTimeout,
           );
+          bound = true;
           return markBindOutcome(sandbox, "attached", running);
         } else if (
           resume &&
@@ -888,27 +904,34 @@ export class Sandbox {
               waitTimeout,
             );
           }
+          bound = true;
           return markBindOutcome(sandbox, "resumed", running);
         }
         await sandbox.seedProxyFromInfo(info);
+        bound = true;
         return markBindOutcome(sandbox, "attached", info);
       } catch (err) {
         if (!(err instanceof SandboxNotFoundError)) throw err;
-        try {
-          const created = await Sandbox.create({ ...createOptions, name });
-          return markBindOutcome(created, "created", null);
-        } catch (createErr) {
-          if (
-            createErr instanceof RemoteAPIError &&
-            createErr.statusCode === 409
-          ) {
-            // Lost the create race: another caller claimed the name first.
-            // Loop back and attach to the winner.
-            lastConflict = createErr;
-            continue;
-          }
-          throw createErr;
+      } finally {
+        if (sandbox && !bound) {
+          sandbox.close();
+          sandbox.lifecycleClient?.close();
         }
+      }
+      try {
+        const created = await Sandbox.create({ ...createOptions, name });
+        return markBindOutcome(created, "created", null);
+      } catch (createErr) {
+        if (
+          createErr instanceof RemoteAPIError &&
+          createErr.statusCode === 409
+        ) {
+          // Lost the create race: another caller claimed the name first.
+          // Loop back and attach to the winner.
+          lastConflict = createErr;
+          continue;
+        }
+        throw createErr;
       }
     }
     const giveUp = new SandboxError(
@@ -929,7 +952,11 @@ export class Sandbox {
   ): Promise<SnapshotInfo> {
     const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
-    return client.getSnapshot(snapshotId);
+    try {
+      return await client.getSnapshot(snapshotId);
+    } finally {
+      client.close();
+    }
   }
 
   /** Delete a snapshot by ID. No sandbox handle needed. */
@@ -939,7 +966,11 @@ export class Sandbox {
   ): Promise<void> {
     const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
-    await client.deleteSnapshot(snapshotId);
+    try {
+      await client.deleteSnapshot(snapshotId);
+    } finally {
+      client.close();
+    }
   }
 
   /** List all sandboxes. No sandbox handle needed. */
@@ -948,7 +979,11 @@ export class Sandbox {
   ): Promise<SandboxInfo[]> {
     const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
-    return client.list();
+    try {
+      return await client.list();
+    } finally {
+      client.close();
+    }
   }
 
   /** List all snapshots in the project. No sandbox handle needed. */
@@ -957,7 +992,11 @@ export class Sandbox {
   ): Promise<SnapshotInfo[]> {
     const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
-    return client.listSnapshots();
+    try {
+      return await client.listSnapshots();
+    } finally {
+      client.close();
+    }
   }
 
   // --- Instance lifecycle methods ---

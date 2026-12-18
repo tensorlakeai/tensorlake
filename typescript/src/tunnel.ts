@@ -29,6 +29,7 @@ interface TunnelWebSocketOptions {
   wsHeaders: Record<string, string>;
   remotePort: number;
   connectTimeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 interface PendingRead {
@@ -42,6 +43,7 @@ export async function openTunnelWebSocket(
 ): Promise<WebSocket> {
   const wsUrl = buildTunnelWsUrl(options.baseUrl, options.remotePort);
   const timeoutMs = options.connectTimeoutMs ?? DEFAULT_TUNNEL_CONNECT_TIMEOUT_MS;
+  options.signal?.throwIfAborted();
 
   return new Promise<WebSocket>((resolve, reject) => {
     const socket = new WebSocket(wsUrl, {
@@ -63,6 +65,7 @@ export async function openTunnelWebSocket(
       socket.removeListener("error", onError);
       socket.removeListener("close", onCloseBeforeOpen);
       socket.removeListener("unexpected-response", onUnexpectedResponse);
+      options.signal?.removeEventListener("abort", onAbort);
     };
 
     const settle = (callback: () => void) => {
@@ -74,6 +77,12 @@ export async function openTunnelWebSocket(
 
     const fail = (error: Error) => {
       settle(() => {
+        if (socket.readyState === WebSocket.CONNECTING) {
+          // Terminating a handshake emits an error after its listeners have
+          // been removed. The caller receives the original rejection.
+          socket.once("error", () => {});
+          socket.terminate();
+        }
         reject(error);
       });
     };
@@ -85,6 +94,8 @@ export async function openTunnelWebSocket(
     const onError = (error: Error) => {
       fail(new SandboxConnectionError(error.message));
     };
+
+    const onAbort = () => fail(new SandboxError("tunnel websocket connection aborted"));
 
     const onCloseBeforeOpen = (code: number, reason: Buffer) => {
       const closeReason =
@@ -113,6 +124,7 @@ export async function openTunnelWebSocket(
     socket.on("error", onError);
     socket.on("close", onCloseBeforeOpen);
     socket.on("unexpected-response", onUnexpectedResponse);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -138,6 +150,7 @@ export class TunnelByteStream {
         this.fail(
           new SandboxError("desktop tunnel received unexpected text frame"),
         );
+        socket.terminate();
         return;
       }
       this.pushBytes(normalizeWebSocketData(message));
@@ -207,6 +220,7 @@ export class TunnelByteStream {
   }
 
   async close(): Promise<void> {
+    this.readBuffer = Buffer.alloc(0);
     if (this.closePromise) {
       return this.closePromise;
     }

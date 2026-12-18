@@ -319,12 +319,13 @@ export class DesktopSession<T extends DesktopTransport> {
       return;
     }
 
-    this.updateLoopPromise = this.runFramebufferUpdateLoop().catch((error: unknown) => {
+    this.updateLoopPromise = this.runFramebufferUpdateLoop().catch(async (error: unknown) => {
       if (this.closed) {
         return;
       }
       this.updateLoopError = normalizeError(error);
       this.updateSignal.resolve();
+      await this.transport.close().catch(() => {});
     });
   }
 
@@ -1071,6 +1072,7 @@ async function openDesktopSession(
 ): Promise<DesktopSession<TunnelByteStream>> {
   const connectTimeoutMs = secondsToMillis(options.connectTimeout);
   const state: { transport?: TunnelByteStream } = {};
+  const abort = new AbortController();
 
   try {
     return await withTimeout(
@@ -1081,6 +1083,7 @@ async function openDesktopSession(
           wsHeaders: options.wsHeaders,
           remotePort: options.port,
           connectTimeoutMs,
+          signal: abort.signal,
         });
         return DesktopSession.connect(
           state.transport,
@@ -1091,6 +1094,7 @@ async function openDesktopSession(
       `timed out while connecting desktop session after ${options.connectTimeout.toFixed(2)}s`,
     );
   } catch (error) {
+    abort.abort(error);
     if (state.transport) {
       await state.transport.close().catch(() => {});
     }

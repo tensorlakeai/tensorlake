@@ -9,7 +9,7 @@ use png::{BitDepth, ColorType};
 use reqwest::header::{HOST, HeaderMap};
 use serde_json::json;
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -55,7 +55,7 @@ const BUTTON_SCROLL_DOWN_MASK: u8 = 1 << 4;
 
 #[derive(Clone)]
 pub struct SandboxDesktopClient {
-    session: Arc<Mutex<DesktopSession<TunnelConnection>>>,
+    session: Arc<Mutex<Option<DesktopSession<TunnelConnection>>>>,
 }
 
 impl SandboxDesktopClient {
@@ -94,22 +94,32 @@ impl SandboxDesktopClient {
         })??;
 
         Ok(Self {
-            session: Arc::new(Mutex::new(session)),
+            session: Arc::new(Mutex::new(Some(session))),
         })
     }
 
     pub async fn close(&self) -> Result<(), SdkError> {
         let mut session = self.session.lock().await;
-        session.close().await
+        if let Some(mut session) = session.take() {
+            session.close().await?;
+        }
+        Ok(())
+    }
+
+    async fn session(
+        &self,
+    ) -> Result<MappedMutexGuard<'_, DesktopSession<TunnelConnection>>, SdkError> {
+        MutexGuard::try_map(self.session.lock().await, Option::as_mut)
+            .map_err(|_| SdkError::ClientError("desktop session is closed".into()))
     }
 
     pub async fn screenshot(&self, timeout: Duration) -> Result<Vec<u8>, SdkError> {
-        let mut session = self.session.lock().await;
+        let mut session = self.session().await?;
         session.screenshot(timeout).await
     }
 
     pub async fn move_mouse(&self, x: u16, y: u16) -> Result<(), SdkError> {
-        let mut session = self.session.lock().await;
+        let mut session = self.session().await?;
         session.move_mouse(x, y).await
     }
 
@@ -119,7 +129,7 @@ impl SandboxDesktopClient {
         x: Option<u16>,
         y: Option<u16>,
     ) -> Result<(), SdkError> {
-        let mut session = self.session.lock().await;
+        let mut session = self.session().await?;
         session.mouse_press(button, x, y).await
     }
 
@@ -129,7 +139,7 @@ impl SandboxDesktopClient {
         x: Option<u16>,
         y: Option<u16>,
     ) -> Result<(), SdkError> {
-        let mut session = self.session.lock().await;
+        let mut session = self.session().await?;
         session.mouse_release(button, x, y).await
     }
 
@@ -139,7 +149,7 @@ impl SandboxDesktopClient {
         x: Option<u16>,
         y: Option<u16>,
     ) -> Result<(), SdkError> {
-        let mut session = self.session.lock().await;
+        let mut session = self.session().await?;
         session.click(button, x, y).await
     }
 
@@ -150,37 +160,37 @@ impl SandboxDesktopClient {
         y: Option<u16>,
         delay_ms: u64,
     ) -> Result<(), SdkError> {
-        let mut session = self.session.lock().await;
+        let mut session = self.session().await?;
         session.double_click(button, x, y, delay_ms).await
     }
 
     pub async fn scroll(&self, steps: i32, x: Option<u16>, y: Option<u16>) -> Result<(), SdkError> {
-        let mut session = self.session.lock().await;
+        let mut session = self.session().await?;
         session.scroll(steps, x, y).await
     }
 
     pub async fn key_down(&self, key: &str) -> Result<(), SdkError> {
-        let mut session = self.session.lock().await;
+        let mut session = self.session().await?;
         session.key_down(key).await
     }
 
     pub async fn key_up(&self, key: &str) -> Result<(), SdkError> {
-        let mut session = self.session.lock().await;
+        let mut session = self.session().await?;
         session.key_up(key).await
     }
 
     pub async fn press(&self, keys: &[String]) -> Result<(), SdkError> {
-        let mut session = self.session.lock().await;
+        let mut session = self.session().await?;
         session.press(keys).await
     }
 
     pub async fn type_text(&self, text: &str) -> Result<(), SdkError> {
-        let mut session = self.session.lock().await;
+        let mut session = self.session().await?;
         session.type_text(text).await
     }
 
     pub async fn dimensions(&self) -> Result<(u16, u16), SdkError> {
-        let session = self.session.lock().await;
+        let session = self.session().await?;
         Ok((session.width, session.height))
     }
 }
@@ -1366,6 +1376,47 @@ fn keysym_from_char(ch: char) -> Result<u32, SdkError> {
 mod tests {
     use super::*;
     use std::io::{Cursor, Read};
+
+    #[tokio::test]
+    async fn closing_the_desktop_releases_the_socket_while_the_client_is_alive() {
+        use tokio::{io::AsyncReadExt, net::TcpListener};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let ws_stream =
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(socket), Role::Client, None)
+                .await;
+        let client = SandboxDesktopClient {
+            session: Arc::new(Mutex::new(Some(DesktopSession {
+                transport: TunnelConnection {
+                    ws_stream,
+                    read_buffer: Vec::new(),
+                },
+                width: 1,
+                height: 1,
+                pixel_format: PixelFormat::preferred(),
+                framebuffer: vec![0; 4],
+                pointer_x: 0,
+                pointer_y: 0,
+                button_mask: 0,
+            }))),
+        };
+        client.close().await.unwrap();
+
+        // The peer never replies to the WebSocket close frame.
+        let mut frame = Vec::new();
+        timeout(Duration::from_secs(2), peer.read_to_end(&mut frame))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!frame.is_empty());
+        assert!(client.dimensions().await.is_err());
+        client.close().await.unwrap();
+    }
 
     struct MockTransport {
         read_cursor: Cursor<Vec<u8>>,

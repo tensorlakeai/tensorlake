@@ -49,8 +49,7 @@ export class NativeWorkerClient {
     parent?: NativeHandle,
   ): object {
     const handle: NativeHandle = { id: this.nextId++, kind, args, parent };
-    this.finalizers.register(handle, handle.id);
-    let closed = false;
+    this.finalizers.register(handle, handle.id, handle);
     return new Proxy(
       {},
       {
@@ -58,12 +57,13 @@ export class NativeWorkerClient {
           if (method === "then") return undefined;
           if (method === closeNativeHandle)
             return () => {
-              closed = true;
+              handle.closed = true;
+              this.finalizers.unregister(handle);
               this.release(handle.id);
             };
           if (method === "connectProxy")
             return (...proxyArgs: unknown[]) => {
-              if (closed) throw new Error("Tensorlake native client is closed");
+              if (handle.closed) throw new Error("Tensorlake native client is closed");
               return this.handle("NativeSandboxProxyClient", proxyArgs, handle);
             };
           if (method === "baseUrl")
@@ -71,7 +71,7 @@ export class NativeWorkerClient {
               resolveProxyTarget(String(args[0]), String(args[1])).baseUrl;
           if (typeof method !== "string") return undefined;
           return (...callArgs: unknown[]) => {
-            if (closed)
+            if (handle.closed)
               return Promise.reject(
                 new Error("Tensorlake native client is closed"),
               );
@@ -202,6 +202,10 @@ export class NativeWorkerClient {
       parentId: handle.parent?.id,
     });
     this.registered.add(handle.id);
+    // A lazy proxy may first register after its owner has been closed.
+    // The proxy owns its transport once created, so release the temporary
+    // parent again before processing subsequent calls.
+    if (handle.parent?.closed) this.release(handle.parent.id);
   }
 
   private release(handleId: number): void {
