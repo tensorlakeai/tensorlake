@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from tensorlake._tracing import USER_AGENT, Traced, TracedIterator
 
 from . import _defaults
-from ._handle import _fork_lifecycle_client
+from ._handle import _fork_lifecycle_client, _lifecycle_operation
 from ._resize import resize_resources, validate_resize_wait
 from .exceptions import (
     PoolInUseError,
@@ -806,6 +806,7 @@ class SandboxClient:
             trace_id, CreateSandboxResponse.model_validate_json(response_json)
         )
 
+    @_lifecycle_operation
     def _request_pending(
         self,
         image: str | None = None,
@@ -1009,6 +1010,7 @@ class SandboxClient:
         except Exception as e:
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     def copy(
         self,
         sandbox_id: str,
@@ -1348,6 +1350,7 @@ class SandboxClient:
         )
         return Traced(traced.trace_id, port_access)
 
+    @_lifecycle_operation
     def expose_ports(
         self,
         sandbox_id: str,
@@ -1374,6 +1377,7 @@ class SandboxClient:
             exposed_ports=desired_ports,
         )
 
+    @_lifecycle_operation
     def unexpose_ports(self, sandbox_id: str, ports: list[int]) -> Traced[SandboxInfo]:
         """Remove one or more user ports from the sandbox proxy allowlist."""
         current = self.get_port_access(sandbox_id)
@@ -1458,6 +1462,7 @@ class SandboxClient:
                 raise SandboxNotFoundError(sandbox_id) from None
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     def suspend(
         self,
         sandbox_id: str,
@@ -1501,6 +1506,7 @@ class SandboxClient:
             poll_interval,
         )
 
+    @_lifecycle_operation
     def resume(
         self,
         sandbox_id: str,
@@ -1814,6 +1820,7 @@ class SandboxClient:
         except Exception as e:
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     def snapshot_and_wait(
         self,
         sandbox_id: str,
@@ -2091,6 +2098,7 @@ class SandboxClient:
                 raise SandboxConnectionError(message) from None
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     def connect(
         self,
         identifier: str | None = None,
@@ -2213,6 +2221,7 @@ class SandboxClient:
             sandbox._cached_info = cached_info
         return sandbox
 
+    @_lifecycle_operation
     def create_and_connect(
         self,
         image: str | None = None,

@@ -229,6 +229,11 @@ more than once is safe. The call is synchronous in Python (including
 `AsyncSandbox`) and TypeScript. In Node.js, the worker finishes cleanup in
 the background.
 
+Lifecycle operations already in progress, such as a checkpoint waiting for
+snapshot readiness, can finish after the handle closes. Closing a parent
+client also leaves previously started creates and their returned handles
+usable. The transport is released when its last owner finishes or closes.
+
 After `close()`, both proxy operations (such as running a command) and lifecycle
 operations (such as checking status) are unsupported on that handle. Save the
 sandbox ID before closing and use `Sandbox.connect()` or `AsyncSandbox.connect()`

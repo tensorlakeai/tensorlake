@@ -20,7 +20,7 @@ import httpx
 from tensorlake._tracing import USER_AGENT, Traced, TracedIterator, inject_traceparent
 
 from . import _defaults
-from ._handle import _fork_lifecycle_client, _SandboxHandle
+from ._handle import _acquire_lifecycle_client, _SandboxHandle
 from .exceptions import (
     RemoteAPIError,
     SandboxError,
@@ -123,6 +123,7 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
                 )
             proxy_url = _proxy_rust_client.base_url()
 
+        super().__init__()
         self._identifier = sandbox_identifier
         self._sandbox_id: str | None = None
         self._bind_outcome: GetOrCreateOutcome | None = None
@@ -181,9 +182,11 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         else:
             self._proxy_headers["X-Tensorlake-Sandbox-Id"] = sandbox_identifier
 
-    def _rebind_proxy(self, info: SandboxInfo) -> None:
-        self._require_open_proxy()
-        client = self._require_lifecycle_client("refresh proxy routing")
+    def _rebind_proxy(
+        self, info: SandboxInfo, client: AsyncSandboxClient | None = None
+    ) -> None:
+        if client is None:
+            client = self._require_lifecycle_client("refresh proxy routing")
         if info.status != SandboxStatus.RUNNING:
             raise SandboxError(
                 f"Sandbox {info.sandbox_id!r} is {info.status.value}; cannot refresh proxy routing"
@@ -211,19 +214,25 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         except Exception as e:
             _raise_as_sandbox_error(e)
 
-        self._rust_client = new_rust_client
-        self._base_url = self._rust_client.base_url()
-        self._set_proxy_transport(proxy_url, info.sandbox_id)
-        self._cached_info = info
-        self._sandbox_id = info.sandbox_id
+        # A concurrent close wins over installing new proxy state.
+        with self._handle_lock:
+            if self._closed:
+                new_rust_client.close()
+                return
+            self._rust_client = new_rust_client
+            self._base_url = self._rust_client.base_url()
+            self._set_proxy_transport(proxy_url, info.sandbox_id)
+            self._cached_info = info
+            self._sandbox_id = info.sandbox_id
 
     async def _fresh_running_info_for_rebind(
         self,
         deadline: float,
         poll_interval: float,
+        client: AsyncSandboxClient | None = None,
     ) -> SandboxInfo:
-        self._require_open_proxy()
-        client = self._require_lifecycle_client("refresh proxy routing")
+        if client is None:
+            client = self._require_lifecycle_client("refresh proxy routing")
         identifier = self._lifecycle_identifier()
         loop = asyncio.get_running_loop()
         started = loop.time()
@@ -763,8 +772,8 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         timeout: float = 300,
         poll_interval: float = 1.0,
     ) -> None:
-        self._require_lifecycle_client("suspend")
-        await self._lifecycle_client.suspend(
+        client = self._require_lifecycle_client("suspend")
+        await client.suspend(
             self._lifecycle_identifier(),
             wait=wait,
             timeout=timeout,
@@ -777,19 +786,24 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         poll_interval: float = 1.0,
     ) -> SandboxInfo:
         """Resume this sandbox, wait until Running, rebind proxy routing, and return the info."""
-        self._require_lifecycle_client("resume")
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        remaining = max(0.0, deadline - loop.time())
-        await self._lifecycle_client.resume(
-            self._lifecycle_identifier(),
-            wait=True,
-            timeout=remaining,
-            poll_interval=poll_interval,
-        )
-        info = await self._fresh_running_info_for_rebind(deadline, poll_interval)
-        self._rebind_proxy(info)
-        return info
+        with _acquire_lifecycle_client(
+            self._require_lifecycle_client("resume")
+        ) as client:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout
+            remaining = max(0.0, deadline - loop.time())
+            await client.resume(
+                self._lifecycle_identifier(),
+                wait=True,
+                timeout=remaining,
+                poll_interval=poll_interval,
+            )
+            info = await self._fresh_running_info_for_rebind(
+                deadline, poll_interval, client
+            )
+            if not self._closed:
+                self._rebind_proxy(info, client)
+            return info
 
     async def resume(
         self,
@@ -810,8 +824,8 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         process/file/PTY operations.
         """
         if not wait or self._closed:
-            self._require_lifecycle_client("resume")
-            await self._lifecycle_client.resume(
+            client = self._require_lifecycle_client("resume")
+            await client.resume(
                 self._lifecycle_identifier(),
                 wait=wait,
                 timeout=max(0.0, timeout),
@@ -850,8 +864,8 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         Returns:
             Traced[SandboxInfo] with this sandbox's updated file systems.
         """
-        self._require_lifecycle_client("attach_file_system")
-        traced = await self._lifecycle_client.attach_file_system(
+        client = self._require_lifecycle_client("attach_file_system")
+        traced = await client.attach_file_system(
             self._lifecycle_identifier(),
             file_system_id,
             mount_path,
@@ -874,8 +888,8 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         Returns:
             Traced[SandboxInfo] with this sandbox's updated file systems.
         """
-        self._require_lifecycle_client("detach_file_system")
-        traced = await self._lifecycle_client.detach_file_system(
+        client = self._require_lifecycle_client("detach_file_system")
+        traced = await client.detach_file_system(
             self._lifecycle_identifier(), mount_path
         )
         self._sandbox_id = traced.sandbox_id
@@ -889,8 +903,8 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
             The file systems mounted into this sandbox, each with its
             ``file_system_id`` and guest ``mount_path``.
         """
-        self._require_lifecycle_client("list_file_systems")
-        info = (await self._lifecycle_client.get(self._lifecycle_identifier())).value
+        client = self._require_lifecycle_client("list_file_systems")
+        info = (await client.get(self._lifecycle_identifier())).value
         self._sandbox_id = info.sandbox_id
         self._cached_info = info
         return info.file_systems
@@ -901,8 +915,8 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         times: int = 1,
         request_timeout: float | None = None,
     ) -> Traced[CopySandboxResponse]:
-        self._require_lifecycle_client("copy")
-        return await self._lifecycle_client.copy(
+        client = self._require_lifecycle_client("copy")
+        return await client.copy(
             self._lifecycle_identifier(),
             times=times,
             request_timeout=request_timeout,
@@ -916,16 +930,16 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         checkpoint_type: CheckpointType | None = None,
         wait_until: SnapshotWaitCondition | str = SnapshotWaitCondition.LOCAL_READY,
     ) -> SnapshotInfo | None:
-        self._require_lifecycle_client("checkpoint")
+        client = self._require_lifecycle_client("checkpoint")
         snapshot_type = (
             SnapshotType(checkpoint_type.value) if checkpoint_type is not None else None
         )
         if not wait:
-            await self._lifecycle_client.snapshot(
+            await client.snapshot(
                 self._lifecycle_identifier(), snapshot_type=snapshot_type
             )
             return None
-        traced = await self._lifecycle_client.snapshot_and_wait(
+        traced = await client.snapshot_and_wait(
             self._lifecycle_identifier(),
             timeout=timeout,
             poll_interval=poll_interval,
@@ -938,16 +952,12 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
     async def _lifecycle_target(
         self, operation: str
     ) -> AsyncIterator[tuple[AsyncSandboxClient, str]]:
-        client = self._require_lifecycle_client(operation)
-        if self._sandbox_id is not None or self._cached_info is not None:
+        with _acquire_lifecycle_client(
+            self._require_lifecycle_client(operation)
+        ) as client:
+            if self._sandbox_id is None and self._cached_info is None:
+                self._cached_info = (await client.get(self._identifier)).value
             yield client, self._lifecycle_identifier()
-            return
-
-        # A concurrent close during name resolution must not invalidate the
-        # second request or cause it to reopen the closed handle.
-        async with _fork_lifecycle_client(client) as request:
-            self._cached_info = (await request.get(self._identifier)).value
-            yield request, self._cached_info.sandbox_id
 
     async def list_snapshots(self) -> TracedIterator[SnapshotInfo]:
         async with self._lifecycle_target("list_snapshots") as (client, sandbox_id):
@@ -984,10 +994,8 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
 
     async def info(self) -> SandboxInfo:
         """Fetch current sandbox information, including changes made by other clients."""
-        self._require_lifecycle_client("info")
-        self._cached_info = (
-            await self._lifecycle_client.get(self._lifecycle_identifier())
-        ).value
+        client = self._require_lifecycle_client("info")
+        self._cached_info = (await client.get(self._lifecycle_identifier())).value
         self._sandbox_id = self._cached_info.sandbox_id
         return self._cached_info
 
@@ -1038,8 +1046,8 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         return self._trace_id
 
     async def status(self) -> SandboxStatus:
-        self._require_lifecycle_client("read_status")
-        info = (await self._lifecycle_client.get(self._lifecycle_identifier())).value
+        client = self._require_lifecycle_client("read_status")
+        info = (await client.get(self._lifecycle_identifier())).value
         self._sandbox_id = info.sandbox_id
         self._cached_info = info
         return info.status
@@ -1113,7 +1121,7 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
             RemoteAPIError: The API rejected the request.
             SandboxConnectionError: The server is unreachable.
         """
-        self._require_lifecycle_client("update")
+        client = self._require_lifecycle_client("update")
         resource_options = (
             dict(
                 cpus=cpus,
@@ -1126,7 +1134,7 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
             if any(value is not None for value in (cpus, memory_mb, disk_mb))
             else {}
         )
-        traced = await self._lifecycle_client.update_sandbox(
+        traced = await client.update_sandbox(
             self._lifecycle_identifier(),
             **resource_options,
             name=name,
@@ -1166,8 +1174,8 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
             RemoteAPIError: The API rejected the request.
             SandboxConnectionError: The server is unreachable.
         """
-        self._require_lifecycle_client("wait_for_resource_resize")
-        traced = await self._lifecycle_client.wait_for_resource_resize(
+        client = self._require_lifecycle_client("wait_for_resource_resize")
+        traced = await client.wait_for_resource_resize(
             self._lifecycle_identifier(),
             generation,
             timeout=timeout,

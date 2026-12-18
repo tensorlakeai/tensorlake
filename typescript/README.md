@@ -24,6 +24,10 @@ to call repeatedly and returns immediately. The worker processes the releases
 without waiting for garbage collection. Use `await sandbox.terminate()` instead
 when you want to delete the remote sandbox.
 
+Lifecycle operations already in progress keep their connection until they
+settle. For example, closing a handle while a checkpoint is running still
+allows the checkpoint to poll for snapshot readiness.
+
 Both proxy and lifecycle operations are unsupported after `close()`. Save
 `sandbox.sandboxId` and use `await Sandbox.connect({ sandboxId })` for further
 work. For backward compatibility, a lifecycle call on a closed handle currently

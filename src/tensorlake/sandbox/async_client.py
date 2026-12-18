@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 
 from tensorlake._tracing import USER_AGENT, Traced, TracedIterator
 
-from ._handle import _fork_lifecycle_client
+from ._handle import _fork_lifecycle_client, _lifecycle_operation
 from ._resize import resize_resources, validate_resize_wait
 
 if TYPE_CHECKING:
@@ -432,6 +432,7 @@ class AsyncSandboxClient:
             trace_id, CreateSandboxResponse.model_validate_json(response_json)
         )
 
+    @_lifecycle_operation
     async def _request_pending(
         self,
         image: str | None = None,
@@ -619,6 +620,7 @@ class AsyncSandboxClient:
         except Exception as e:
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     async def copy(
         self,
         sandbox_id: str,
@@ -968,6 +970,7 @@ class AsyncSandboxClient:
         )
         return Traced(traced.trace_id, port_access)
 
+    @_lifecycle_operation
     async def expose_ports(
         self,
         sandbox_id: str,
@@ -989,6 +992,7 @@ class AsyncSandboxClient:
             exposed_ports=desired_ports,
         )
 
+    @_lifecycle_operation
     async def unexpose_ports(
         self, sandbox_id: str, ports: list[int]
     ) -> Traced[SandboxInfo]:
@@ -1067,6 +1071,7 @@ class AsyncSandboxClient:
                 raise SandboxNotFoundError(sandbox_id) from None
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     async def suspend(
         self,
         sandbox_id: str,
@@ -1087,6 +1092,7 @@ class AsyncSandboxClient:
             poll_interval,
         )
 
+    @_lifecycle_operation
     async def resume(
         self,
         sandbox_id: str,
@@ -1210,6 +1216,7 @@ class AsyncSandboxClient:
         except Exception as e:
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     async def snapshot_and_wait(
         self,
         sandbox_id: str,
@@ -1396,6 +1403,7 @@ class AsyncSandboxClient:
 
     # --- Connect ---
 
+    @_lifecycle_operation
     async def connect(
         self,
         identifier: str | None = None,
@@ -1506,6 +1514,7 @@ class AsyncSandboxClient:
             sandbox._cached_info = cached_info
         return sandbox
 
+    @_lifecycle_operation
     async def create_and_connect(
         self,
         image: str | None = None,

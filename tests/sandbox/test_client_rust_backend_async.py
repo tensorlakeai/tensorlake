@@ -264,6 +264,10 @@ class _FakeProxyClient:
 class _RecordingCreateRustClient:
     instances = []
 
+    def __copy__(self):
+        # Like the native pool, the request history is shared by all owners.
+        return self
+
     def __init__(self, **kwargs):
         self.kwargs = kwargs
         self.create_calls = 0

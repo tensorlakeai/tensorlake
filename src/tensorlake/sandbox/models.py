@@ -19,6 +19,8 @@ from pydantic import (
 
 from tensorlake._enums import ResponseEnum
 
+from ._handle import _acquire_lifecycle_client
+
 _SANDBOX_MANAGEMENT_PORT = 9501
 
 
@@ -662,19 +664,19 @@ class PendingSandbox(BaseModel):
                 or ``failed`` (``reason`` is the server's, such as
                 ``no_capacity`` or ``cancelled``), or ``suspended``.
         """
-        client = self._require_client()
-        budget = client._request_timeout if timeout is None else timeout
-        observed = client._wait_for_sandbox(self.sandbox_id, budget, poll_interval)
-        return client._settle_wait(
-            observed,
-            budget=budget,
-            proxy_url=self._proxy_url,
-            request_timeout=self._request_timeout,
-            cancel_on_timeout=cancel_on_timeout,
-            requested_name=self._requested_name,
-            owns_sandbox=self._owns_sandbox,
-            trace_id=self.trace_id,
-        )
+        with _acquire_lifecycle_client(self._require_client()) as client:
+            budget = client._request_timeout if timeout is None else timeout
+            observed = client._wait_for_sandbox(self.sandbox_id, budget, poll_interval)
+            return client._settle_wait(
+                observed,
+                budget=budget,
+                proxy_url=self._proxy_url,
+                request_timeout=self._request_timeout,
+                cancel_on_timeout=cancel_on_timeout,
+                requested_name=self._requested_name,
+                owns_sandbox=self._owns_sandbox,
+                trace_id=self.trace_id,
+            )
 
 
 class AsyncPendingSandbox(PendingSandbox):
@@ -695,21 +697,21 @@ class AsyncPendingSandbox(PendingSandbox):
     ) -> "Any":
         """Wait for the sandbox to be running and return a connected
         ``AsyncSandbox``; see :meth:`PendingSandbox.ready`."""
-        client = self._require_client()
-        budget = client._request_timeout if timeout is None else timeout
-        observed = await client._wait_for_sandbox(
-            self.sandbox_id, budget, poll_interval
-        )
-        return await client._settle_wait(
-            observed,
-            budget=budget,
-            proxy_url=self._proxy_url,
-            request_timeout=self._request_timeout,
-            cancel_on_timeout=cancel_on_timeout,
-            requested_name=self._requested_name,
-            owns_sandbox=self._owns_sandbox,
-            trace_id=self.trace_id,
-        )
+        with _acquire_lifecycle_client(self._require_client()) as client:
+            budget = client._request_timeout if timeout is None else timeout
+            observed = await client._wait_for_sandbox(
+                self.sandbox_id, budget, poll_interval
+            )
+            return await client._settle_wait(
+                observed,
+                budget=budget,
+                proxy_url=self._proxy_url,
+                request_timeout=self._request_timeout,
+                cancel_on_timeout=cancel_on_timeout,
+                requested_name=self._requested_name,
+                owns_sandbox=self._owns_sandbox,
+                trace_id=self.trace_id,
+            )
 
 
 class CreateSandboxResponse(BaseModel):

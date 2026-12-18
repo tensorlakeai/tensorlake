@@ -1,5 +1,5 @@
 import { releaseNativeHandle } from "./native-worker-client.js";
-import type { SandboxClient } from "./client.js";
+import { SandboxClient, withLifecycleClient } from "./client.js";
 import {
   type ConnectDesktopOptions,
   Desktop,
@@ -66,6 +66,10 @@ import {
 import { nowMs, logSdkTimingEvent, sdkTimingPayloadsEnabled, logSdkTiming } from "./sdk-timings.js";
 import { explicitProxyUrlOverride, resolveProxyTarget } from "./url.js";
 import WebSocket, { type RawData } from "ws";
+
+// Only SandboxClient.connect supplies a private owner for lazy proxy routing.
+// Direct construction and proxy-only handles keep their existing semantics.
+export const routingClient = Symbol("routingClient");
 
 class SandboxProxyConnection {
   baseUrl = "";
@@ -634,16 +638,18 @@ export class Sandbox {
   private readonly proxy: SandboxProxyConnection;
   private ownsSandbox = false;
   private lifecycleClient: SandboxClient | null = null;
-  // A sandbox created by a caller's SandboxClient or collected through
-  // PendingSandbox.ready() can share its lifecycle client with other handles.
-  private ownsLifecycleClient = false;
+  private routingClient?: SandboxClient;
   private reopenLifecycle?: () => SandboxClient;
   private lifecycleIdentifier: string;
   private sandboxName: string | null = null;
 
   constructor(options: SandboxOptions) {
     this.lifecycleIdentifier = options.sandboxId;
-    this.proxy = new SandboxProxyConnection(this, options);
+    const { [routingClient]: owner, ...proxyOptions } = options as SandboxOptions & {
+      [routingClient]?: SandboxClient;
+    };
+    this.routingClient = owner;
+    this.proxy = new SandboxProxyConnection(this, proxyOptions);
   }
 
   /**
@@ -687,17 +693,21 @@ export class Sandbox {
   /** @internal Used by SandboxClient.createAndConnect to set ownership. */
   _setOwner(client: SandboxClient): void {
     this.ownsSandbox = true;
-    this.lifecycleClient = client;
+    this._setLifecycleClient(client);
   }
 
   /** @internal Used by PendingSandbox.ready for a non-owning handle. */
   _setLifecycleClient(client: SandboxClient): void {
     this.lifecycleClient = client;
+    this._takeLifecycleOwnership();
   }
 
-  /** @internal The factory created a dedicated client for this handle. */
+  /** @internal Promote the proxy's independent owner to serve lifecycle calls too. */
   _takeLifecycleOwnership(): void {
-    this.ownsLifecycleClient = true;
+    if (this.routingClient) {
+      this.lifecycleClient = this.routingClient;
+      this.routingClient = undefined;
+    }
   }
 
   // --- Static factory methods ---
@@ -734,8 +744,6 @@ export class Sandbox {
   static async create(
     options?: CreateAndConnectOptions & Partial<SandboxClientOptions>,
   ): Promise<PendingSandbox | Sandbox> {
-    // Dynamic import to break the circular dependency (client.ts imports Sandbox).
-    const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
     try {
       if (options?.wait === false) {
@@ -752,12 +760,9 @@ export class Sandbox {
           ownsSandbox: true,
         });
       }
-      const sandbox = await client.createAndConnect(options);
-      sandbox._takeLifecycleOwnership();
-      return sandbox;
-    } catch (error) {
+      return await client.createAndConnect(options);
+    } finally {
       client.close();
-      throw error;
     }
   }
 
@@ -773,7 +778,6 @@ export class Sandbox {
   static async connect(
     options: ConnectOptions & Partial<SandboxClientOptions>,
   ): Promise<Sandbox> {
-    const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
     try {
       const sandbox = client.connect(
@@ -782,12 +786,10 @@ export class Sandbox {
         options.routingHint,
         options.requestTimeout,
       );
-      sandbox.lifecycleClient = client;
       sandbox._takeLifecycleOwnership();
       return sandbox;
-    } catch (error) {
+    } finally {
       client.close();
-      throw error;
     }
   }
 
@@ -963,7 +965,6 @@ export class Sandbox {
     snapshotId: string,
     options?: Partial<SandboxClientOptions>,
   ): Promise<SnapshotInfo> {
-    const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
     try {
       return await client.getSnapshot(snapshotId);
@@ -977,7 +978,6 @@ export class Sandbox {
     snapshotId: string,
     options?: Partial<SandboxClientOptions>,
   ): Promise<void> {
-    const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
     try {
       await client.deleteSnapshot(snapshotId);
@@ -990,7 +990,6 @@ export class Sandbox {
   static async list(
     options?: Partial<SandboxClientOptions>,
   ): Promise<SandboxInfo[]> {
-    const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
     try {
       return await client.list();
@@ -1003,7 +1002,6 @@ export class Sandbox {
   static async listSnapshots(
     options?: Partial<SandboxClientOptions>,
   ): Promise<SnapshotInfo[]> {
-    const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
     try {
       return await client.listSnapshots();
@@ -1021,7 +1019,6 @@ export class Sandbox {
           "and will fail in a future release. Use Sandbox.connect() to get a new handle.",
       );
       this.lifecycleClient = this.reopenLifecycle();
-      this.ownsLifecycleClient = true;
       this.reopenLifecycle = undefined;
     }
     return this.lifecycleClient;
@@ -1040,7 +1037,10 @@ export class Sandbox {
 
   /** Fetch the current sandbox information from the server on demand. */
   async info(): Promise<Traced<SandboxInfo>> {
-    const client = this.requireLifecycleClient("info");
+    return this.fetchInfo(this.requireLifecycleClient("info"));
+  }
+
+  private async fetchInfo(client: SandboxClient): Promise<Traced<SandboxInfo>> {
     const info = await client.get(this.lifecycleIdentifier);
     this._setLifecycleIdentifier(info.sandboxId);
     this._setName(info.name ?? null);
@@ -1130,16 +1130,17 @@ export class Sandbox {
   private async resumeAndRefresh(
     options?: Omit<SuspendResumeOptions, "wait">,
   ): Promise<Traced<SandboxInfo>> {
-    const client = this.requireLifecycleClient("resume");
-    const timeout = options?.timeout ?? 300;
-    const pollInterval = options?.pollInterval ?? 1;
-    const deadline = Date.now() + timeout * 1000;
-    await client.resume(this.lifecycleIdentifier, {
-      ...options,
-      wait: true,
-      timeout: Math.max(0, (deadline - Date.now()) / 1000),
+    return withLifecycleClient(this.requireLifecycleClient("resume"), async (client) => {
+      const timeout = options?.timeout ?? 300;
+      const pollInterval = options?.pollInterval ?? 1;
+      const deadline = Date.now() + timeout * 1000;
+      await client.resume(this.lifecycleIdentifier, {
+        ...options,
+        wait: true,
+        timeout: Math.max(0, (deadline - Date.now()) / 1000),
+      });
+      return this.refreshRoutingWhenRunning(deadline, pollInterval, timeout, client);
     });
-    return this.refreshRoutingWhenRunning(deadline, pollInterval, timeout);
   }
 
   private async seedProxyFromInfo(info: Traced<SandboxInfo>): Promise<void> {
@@ -1178,10 +1179,8 @@ export class Sandbox {
     deadline: number,
     pollInterval: number,
     timeout: number,
+    client = this.requireLifecycleClient("refresh proxy routing"),
   ): Promise<Traced<SandboxInfo>> {
-    // A close while resume() was in flight must not trigger the legacy fallback.
-    if (this.proxy.isClosed) throw new SandboxError("Sandbox connection is closed");
-    const client = this.requireLifecycleClient("refresh proxy routing");
     let last: SandboxInfo | undefined;
     while (Date.now() < deadline) {
       const info = await client.get(this.lifecycleIdentifier);
@@ -1189,7 +1188,7 @@ export class Sandbox {
         info.status === SandboxStatus.RUNNING &&
         (info.sandboxUrl != null || this.proxy.hasExplicitProxyUrl())
       ) {
-        await this.proxy.refreshFromInfo(info);
+        if (!this.proxy.isClosed) await this.proxy.refreshFromInfo(info);
         return info;
       }
       if (info.status === SandboxStatus.TERMINATED) {
@@ -1304,17 +1303,22 @@ export class Sandbox {
    * Release local proxy and lifecycle clients owned by this handle. The
    * sandbox keeps running. Safe to repeat. Native cleanup runs on the worker.
    *
-   * Proxy and lifecycle operations are unsupported after close(). Use
+   * In-flight lifecycle operations can finish. New proxy and lifecycle
+   * operations are unsupported after close(). Use
    * Sandbox.connect() for a new handle. For compatibility only, lifecycle
    * calls temporarily recreate a client and warn. This behavior is deprecated.
    */
   close(): void {
     this.proxy.close();
     const client = this.lifecycleClient;
-    if (!client) return;
+    if (!client) {
+      this.routingClient?.close();
+      this.routingClient = undefined;
+      return;
+    }
     this.reopenLifecycle = client._lifecycleFactory();
     this.lifecycleClient = null;
-    if (this.ownsLifecycleClient) client.close();
+    client.close();
   }
 
   /** Delete the sandbox and release this handle's clients even if deletion fails. */
@@ -1326,7 +1330,9 @@ export class Sandbox {
     try {
       await client?.delete(this.lifecycleIdentifier);
     } finally {
-      if (this.ownsLifecycleClient) client?.close();
+      client?.close();
+      this.routingClient?.close();
+      this.routingClient = undefined;
     }
   }
 
@@ -1450,16 +1456,18 @@ export class Sandbox {
   async getLogs(
     options?: GetSandboxLogsOptions,
   ): Promise<Traced<SandboxLogsResponse>> {
-    const client = this.requireLifecycleClient("get_logs");
-    const info = await this.info();
-    return client.getLogs(info.sandboxId, options);
+    return withLifecycleClient(this.requireLifecycleClient("get_logs"), async (client) => {
+      const info = await this.fetchInfo(client);
+      return client.getLogs(info.sandboxId, options);
+    });
   }
 
   /** List processes available as persisted-log filters for this sandbox. */
   async listLogProcesses(): Promise<Traced<SandboxProcessLogFiltersResponse>> {
-    const client = this.requireLifecycleClient("list_log_processes");
-    const info = await this.info();
-    return client.listLogProcesses(info.sandboxId);
+    return withLifecycleClient(this.requireLifecycleClient("list_log_processes"), async (client) => {
+      const info = await this.fetchInfo(client);
+      return client.listLogProcesses(info.sandboxId);
+    });
   }
 
   /** Get current status and metadata for a process. `process` is a PID or process name given on creation. */

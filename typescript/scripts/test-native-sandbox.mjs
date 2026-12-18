@@ -16,6 +16,10 @@ if (!process.argv.includes("--child")) {
   await import("./test-native-stream-lifetime.mjs");
   await import("./test-native-ready-timeout.mjs");
   await import("./test-native-auto-resume.mjs");
+  const ownership = spawnSync(process.execPath, [
+    fileURLToPath(new URL("./test-native-lifecycle-ownership.mjs", import.meta.url)),
+  ], { stdio: "inherit", timeout: 30_000 });
+  assert.equal(ownership.status, 0, "Native lifecycle ownership regression failed");
   if (!["linux", "darwin"].includes(process.platform)) {
     console.log("Forbidden certificate I/O regression requires Linux or macOS FIFOs.");
   } else {

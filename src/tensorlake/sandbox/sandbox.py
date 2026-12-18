@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Mapping
-from contextlib import ExitStack
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING, Any, Literal, overload
 from urllib.parse import urlparse
 
@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from tensorlake._tracing import USER_AGENT, Traced, TracedIterator, inject_traceparent
 
 from . import _defaults
-from ._handle import _SandboxHandle
+from ._handle import _acquire_lifecycle_client, _SandboxHandle
 from .exceptions import (
     RemoteAPIError,
     SandboxConnectionError,
@@ -228,6 +228,7 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
                 )
             proxy_url = _proxy_rust_client.base_url()
 
+        super().__init__()
         self._identifier = sandbox_identifier
         self._sandbox_id: str | None = None
         self._bind_outcome: GetOrCreateOutcome | None = None
@@ -286,9 +287,11 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         else:
             self._proxy_headers["X-Tensorlake-Sandbox-Id"] = sandbox_identifier
 
-    def _rebind_proxy(self, info: SandboxInfo) -> None:
-        self._require_open_proxy()
-        client = self._require_lifecycle_client("refresh proxy routing")
+    def _rebind_proxy(
+        self, info: SandboxInfo, client: SandboxClient | None = None
+    ) -> None:
+        if client is None:
+            client = self._require_lifecycle_client("refresh proxy routing")
         if info.status != SandboxStatus.RUNNING:
             raise SandboxError(
                 f"Sandbox {info.sandbox_id!r} is {info.status.value}; cannot refresh proxy routing"
@@ -316,19 +319,25 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         except Exception as e:
             _raise_as_sandbox_error(e)
 
-        self._rust_client = new_rust_client
-        self._base_url = self._rust_client.base_url()
-        self._set_proxy_transport(proxy_url, info.sandbox_id)
-        self._cached_info = info
-        self._sandbox_id = info.sandbox_id
+        # A concurrent close wins over installing new proxy state.
+        with self._handle_lock:
+            if self._closed:
+                new_rust_client.close()
+                return
+            self._rust_client = new_rust_client
+            self._base_url = self._rust_client.base_url()
+            self._set_proxy_transport(proxy_url, info.sandbox_id)
+            self._cached_info = info
+            self._sandbox_id = info.sandbox_id
 
     def _fresh_running_info_for_rebind(
         self,
         deadline: float,
         poll_interval: float,
+        client: SandboxClient | None = None,
     ) -> SandboxInfo:
-        self._require_open_proxy()
-        client = self._require_lifecycle_client("refresh proxy routing")
+        if client is None:
+            client = self._require_lifecycle_client("refresh proxy routing")
         identifier = self._lifecycle_identifier()
         started = time.monotonic()
         last: SandboxInfo | None = None
@@ -1170,10 +1179,10 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
             SandboxError: If the sandbox does not suspend within timeout,
                 or terminates unexpectedly.
         """
-        self._require_lifecycle_client("suspend")
-        self._lifecycle_client.suspend(
-            self.sandbox_id, wait=wait, timeout=timeout, poll_interval=poll_interval
-        )
+        with self._lifecycle_target("suspend") as (client, sandbox_id):
+            client.suspend(
+                sandbox_id, wait=wait, timeout=timeout, poll_interval=poll_interval
+            )
 
     def _resume_and_rebind(
         self,
@@ -1181,18 +1190,21 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         poll_interval: float = 1.0,
     ) -> SandboxInfo:
         """Resume this sandbox, wait until Running, rebind proxy routing, and return the info."""
-        self._require_lifecycle_client("resume")
-        deadline = time.monotonic() + timeout
-        remaining = max(0.0, deadline - time.monotonic())
-        self._lifecycle_client.resume(
-            self._lifecycle_identifier(),
-            wait=True,
-            timeout=remaining,
-            poll_interval=poll_interval,
-        )
-        info = self._fresh_running_info_for_rebind(deadline, poll_interval)
-        self._rebind_proxy(info)
-        return info
+        with _acquire_lifecycle_client(
+            self._require_lifecycle_client("resume")
+        ) as client:
+            deadline = time.monotonic() + timeout
+            remaining = max(0.0, deadline - time.monotonic())
+            client.resume(
+                self._lifecycle_identifier(),
+                wait=True,
+                timeout=remaining,
+                poll_interval=poll_interval,
+            )
+            info = self._fresh_running_info_for_rebind(deadline, poll_interval, client)
+            if not self._closed:
+                self._rebind_proxy(info, client)
+            return info
 
     def resume(
         self,
@@ -1222,8 +1234,8 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
                 or terminates unexpectedly.
         """
         if not wait or self._closed:
-            self._require_lifecycle_client("resume")
-            self._lifecycle_client.resume(
+            client = self._require_lifecycle_client("resume")
+            client.resume(
                 self._lifecycle_identifier(),
                 wait=wait,
                 timeout=max(0.0, timeout),
@@ -1262,8 +1274,8 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         Returns:
             Traced[SandboxInfo] with this sandbox's updated file systems.
         """
-        self._require_lifecycle_client("attach_file_system")
-        traced = self._lifecycle_client.attach_file_system(
+        client = self._require_lifecycle_client("attach_file_system")
+        traced = client.attach_file_system(
             self._lifecycle_identifier(),
             file_system_id,
             mount_path,
@@ -1286,10 +1298,8 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         Returns:
             Traced[SandboxInfo] with this sandbox's updated file systems.
         """
-        self._require_lifecycle_client("detach_file_system")
-        traced = self._lifecycle_client.detach_file_system(
-            self._lifecycle_identifier(), mount_path
-        )
+        client = self._require_lifecycle_client("detach_file_system")
+        traced = client.detach_file_system(self._lifecycle_identifier(), mount_path)
         self._sandbox_id = traced.sandbox_id
         self._cached_info = traced.value
         return traced
@@ -1301,8 +1311,8 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
             The file systems mounted into this sandbox, each with its
             ``file_system_id`` and guest ``mount_path``.
         """
-        self._require_lifecycle_client("list_file_systems")
-        info = self._lifecycle_client.get(self._lifecycle_identifier()).value
+        client = self._require_lifecycle_client("list_file_systems")
+        info = client.get(self._lifecycle_identifier()).value
         self._sandbox_id = info.sandbox_id
         self._cached_info = info
         return info.file_systems
@@ -1323,8 +1333,8 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         Returns:
             Traced[CopySandboxResponse] with copy results.
         """
-        self._require_lifecycle_client("copy")
-        return self._lifecycle_client.copy(
+        client = self._require_lifecycle_client("copy")
+        return client.copy(
             self._lifecycle_identifier(),
             times=times,
             request_timeout=request_timeout,
@@ -1357,22 +1367,32 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         Raises:
             SandboxError: If the snapshot fails or times out.
         """
-        self._require_lifecycle_client("checkpoint")
-        snapshot_type = (
-            SnapshotType(checkpoint_type.value) if checkpoint_type is not None else None
-        )
-        if not wait:
-            self._lifecycle_client.snapshot(
-                self.sandbox_id, snapshot_type=snapshot_type
+        with self._lifecycle_target("checkpoint") as (client, sandbox_id):
+            snapshot_type = (
+                SnapshotType(checkpoint_type.value)
+                if checkpoint_type is not None
+                else None
             )
-            return None
-        return self._lifecycle_client.snapshot_and_wait(
-            self.sandbox_id,
-            timeout=timeout,
-            poll_interval=poll_interval,
-            snapshot_type=snapshot_type,
-            wait_until=wait_until,
-        ).value
+            if not wait:
+                client.snapshot(sandbox_id, snapshot_type=snapshot_type)
+                return None
+            return client.snapshot_and_wait(
+                sandbox_id,
+                timeout=timeout,
+                poll_interval=poll_interval,
+                snapshot_type=snapshot_type,
+                wait_until=wait_until,
+            ).value
+
+    @contextmanager
+    def _lifecycle_target(self, operation: str) -> Iterator[tuple[SandboxClient, str]]:
+        """Keep name resolution and the following request on the same transport."""
+        with _acquire_lifecycle_client(
+            self._require_lifecycle_client(operation)
+        ) as client:
+            if self._sandbox_id is None and self._cached_info is None:
+                self._cached_info = client.get(self._identifier).value
+            yield client, self._lifecycle_identifier()
 
     def list_snapshots(self) -> TracedIterator[SnapshotInfo]:
         """List snapshots taken from this sandbox.
@@ -1380,8 +1400,8 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         Returns:
             TracedIterator[SnapshotInfo] — iterable over this sandbox's snapshots.
         """
-        self._require_lifecycle_client("list_snapshots")
-        return self._lifecycle_client.list_sandbox_snapshots(self.sandbox_id)
+        with self._lifecycle_target("list_snapshots") as (client, sandbox_id):
+            return client.list_sandbox_snapshots(sandbox_id)
 
     def get_logs(
         self,
@@ -1394,32 +1414,32 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         body: str | None = None,
     ) -> Traced[SandboxLogsResponse]:
         """Read persisted logs for this sandbox."""
-        self._require_lifecycle_client("get_logs")
-        traced = self._lifecycle_client.get_logs(
-            self.sandbox_id,
-            levels=levels,
-            process_ids=process_ids,
-            next_token=next_token,
-            head=head,
-            tail=tail,
-            body=body,
-        )
-        self._trace_id = traced.trace_id
-        return traced
+        with self._lifecycle_target("get_logs") as (client, sandbox_id):
+            traced = client.get_logs(
+                sandbox_id,
+                levels=levels,
+                process_ids=process_ids,
+                next_token=next_token,
+                head=head,
+                tail=tail,
+                body=body,
+            )
+            self._trace_id = traced.trace_id
+            return traced
 
     def list_log_processes(self) -> Traced[SandboxProcessLogFiltersResponse]:
         """List processes available as persisted-log filters for this sandbox."""
-        self._require_lifecycle_client("list_log_processes")
-        traced = self._lifecycle_client.list_log_processes(self.sandbox_id)
-        self._trace_id = traced.trace_id
-        return traced
+        with self._lifecycle_target("list_log_processes") as (client, sandbox_id):
+            traced = client.list_log_processes(sandbox_id)
+            self._trace_id = traced.trace_id
+            return traced
 
     def _fetch_info(self) -> SandboxInfo:
         """Fetch and cache sandbox info from the server (lazy, once per instance)."""
         if self._cached_info is None:
-            self._require_lifecycle_client("resolve sandbox info")
+            client = self._require_lifecycle_client("resolve sandbox info")
             lookup_id = self._sandbox_id or self._identifier
-            self._cached_info = self._lifecycle_client.get(lookup_id).value
+            self._cached_info = client.get(lookup_id).value
         return self._cached_info
 
     def info(self) -> SandboxInfo:
@@ -1431,10 +1451,8 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         Raises:
             SandboxError: If no lifecycle client is available.
         """
-        self._require_lifecycle_client("info")
-        self._cached_info = self._lifecycle_client.get(
-            self._lifecycle_identifier()
-        ).value
+        client = self._require_lifecycle_client("info")
+        self._cached_info = client.get(self._lifecycle_identifier()).value
         self._sandbox_id = self._cached_info.sandbox_id
         return self._cached_info
 
@@ -1502,8 +1520,8 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
     @property
     def status(self) -> SandboxStatus:
         """Current sandbox status fetched fresh from the server."""
-        self._require_lifecycle_client("read_status")
-        info = self._lifecycle_client.get(self._lifecycle_identifier()).value
+        client = self._require_lifecycle_client("read_status")
+        info = client.get(self._lifecycle_identifier()).value
         self._sandbox_id = info.sandbox_id
         self._cached_info = info
         return info.status
@@ -1577,7 +1595,7 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
             RemoteAPIError: The API rejected the request.
             SandboxConnectionError: The server is unreachable.
         """
-        self._require_lifecycle_client("update")
+        client = self._require_lifecycle_client("update")
         resource_options = (
             dict(
                 cpus=cpus,
@@ -1590,7 +1608,7 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
             if any(value is not None for value in (cpus, memory_mb, disk_mb))
             else {}
         )
-        traced = self._lifecycle_client.update_sandbox(
+        traced = client.update_sandbox(
             self._lifecycle_identifier(),
             **resource_options,
             name=name,
@@ -1630,8 +1648,8 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
             RemoteAPIError: The API rejected the request.
             SandboxConnectionError: The server is unreachable.
         """
-        self._require_lifecycle_client("wait_for_resource_resize")
-        traced = self._lifecycle_client.wait_for_resource_resize(
+        client = self._require_lifecycle_client("wait_for_resource_resize")
+        traced = client.wait_for_resource_resize(
             self._lifecycle_identifier(),
             generation,
             timeout=timeout,

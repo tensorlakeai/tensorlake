@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from copy import copy
-from functools import partial
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from functools import partial, wraps
+from inspect import iscoroutinefunction
+from threading import RLock
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
 from .exceptions import SandboxError
 
@@ -20,8 +23,46 @@ _Client = TypeVar("_Client", "SandboxClient", "AsyncSandboxClient")
 def _fork_lifecycle_client(client: _Client) -> _Client:
     """Give each returned handle its own close state, sharing the native HTTP pool."""
     child = copy(client)
-    child._rust_client = copy(client._rust_client)
+    try:
+        child._rust_client = copy(client._rust_client)
+    except Exception as error:
+        from .client import _raise_as_sandbox_error
+
+        _raise_as_sandbox_error(error)
     return child
+
+
+@contextmanager
+def _acquire_lifecycle_client(client: _Client) -> Iterator[_Client]:
+    """Pin the shared transport across requests and awaits, including cancellation."""
+    owned = _fork_lifecycle_client(client)
+    try:
+        yield owned
+    finally:
+        # Both bindings release the native reference synchronously without I/O.
+        owned._rust_client.close()
+
+
+_Method = TypeVar("_Method", bound=Callable[..., Any])
+
+
+def _lifecycle_operation(method: _Method) -> _Method:
+    """Run a multi-step client method on its own independently closeable owner."""
+    if iscoroutinefunction(method):
+
+        @wraps(method)
+        async def run_async(self, *args, **kwargs):
+            with _acquire_lifecycle_client(self) as client:
+                return await method(client, *args, **kwargs)
+
+        return cast(_Method, run_async)
+
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with _acquire_lifecycle_client(self) as client:
+            return method(client, *args, **kwargs)
+
+    return cast(_Method, run)
 
 
 class _SandboxHandle(Generic[_Client]):
@@ -31,6 +72,10 @@ class _SandboxHandle(Generic[_Client]):
     _closed = False
     # Only controls automatic deletion on context exit.
     _owns_sandbox = False
+
+    def __init__(self) -> None:
+        # Only serialize local ownership changes. Never hold this over a request.
+        self._handle_lock = RLock()
 
     def _require_open_proxy(self) -> None:
         if self._closed:
@@ -44,34 +89,37 @@ class _SandboxHandle(Generic[_Client]):
     def close(self) -> None:
         """Release this handle's local clients. The remote sandbox keeps running.
 
-        Calling close() again is safe. Proxy and lifecycle operations are
+        Lifecycle operations already in progress can finish. Closing again
+        is safe. New proxy and lifecycle operations are
         unsupported after close(). Use connect() for a new handle. For backward
         compatibility, lifecycle calls currently recreate a client and issue
         a warning. This behavior is deprecated.
         """
-        self._close_proxy()
-        client = self._lifecycle_client
-        if client is None:
-            return
-        # Keep only constructor arguments, never the transport or a bound method.
-        self._reopen_lifecycle = partial(type(client), **client._client_options)
-        self._lifecycle_client = None
-        # AsyncSandbox.close() is synchronous too. Native close requires no I/O.
-        client._rust_client.close()
+        with self._handle_lock:
+            self._close_proxy()
+            client = self._lifecycle_client
+            if client is None:
+                return
+            # Keep only constructor arguments, never the transport or a bound method.
+            self._reopen_lifecycle = partial(type(client), **client._client_options)
+            self._lifecycle_client = None
+            # AsyncSandbox.close() is synchronous too. Native close requires no I/O.
+            client._rust_client.close()
 
     def _get_lifecycle_client(self, *, warn: bool = True) -> _Client | None:
-        if self._reopen_lifecycle is not None:
-            if warn:
-                warnings.warn(
-                    f"Calling lifecycle methods after {type(self).__name__}.close() "
-                    "is deprecated and will fail in a future release. "
-                    f"Use {type(self).__name__}.connect() to get a new handle.",
-                    FutureWarning,
-                    stacklevel=4,
-                )
-            self._lifecycle_client = self._reopen_lifecycle()
-            self._reopen_lifecycle = None
-        return self._lifecycle_client
+        with self._handle_lock:
+            if self._reopen_lifecycle is not None:
+                if warn:
+                    warnings.warn(
+                        f"Calling lifecycle methods after {type(self).__name__}.close() "
+                        "is deprecated and will fail in a future release. "
+                        f"Use {type(self).__name__}.connect() to get a new handle.",
+                        FutureWarning,
+                        stacklevel=4,
+                    )
+                self._lifecycle_client = self._reopen_lifecycle()
+                self._reopen_lifecycle = None
+            return self._lifecycle_client
 
     def _require_lifecycle_client(self, operation: str) -> _Client:
         client = self._get_lifecycle_client()
@@ -84,9 +132,10 @@ class _SandboxHandle(Generic[_Client]):
         return client
 
     def _take_client_for_termination(self, *, automatic: bool) -> _Client | None:
-        # Internal cleanup must still delete owned sandboxes under -Werror.
-        client = self._get_lifecycle_client(warn=not automatic)
-        self._owns_sandbox = False
-        self._lifecycle_client = None
-        self._close_proxy()
-        return client
+        with self._handle_lock:
+            # Internal cleanup must still delete owned sandboxes under -Werror.
+            client = self._get_lifecycle_client(warn=not automatic)
+            self._owns_sandbox = False
+            self._lifecycle_client = None
+            self._close_proxy()
+            return client

@@ -1311,11 +1311,12 @@ impl CloudSandboxClient {
     }
 
     /// Share the HTTP pool while giving each Python handle its own close state.
-    fn __copy__(&self) -> Self {
-        Self {
-            client: self.client.clone(),
+    fn __copy__(&self) -> PyResult<Self> {
+        // Acquire atomically with respect to close. Never return a closed owner.
+        Ok(Self {
+            client: ClientHandle::new(self.client.get().map_err(into_sandbox_py_error)?),
             api_url: self.api_url.clone(),
-        }
+        })
     }
 
     fn close(&self) {
