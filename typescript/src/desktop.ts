@@ -84,6 +84,7 @@ export class DesktopSession<T extends DesktopTransport> {
   private buttonMask = 0;
   private framebufferVersion = 0;
   private closed = false;
+  private closePromise: Promise<void> | null = null;
   private updateLoopError: Error | null = null;
   private readonly updateSignal = createDeferredSignal();
   private updateLoopPromise: Promise<void> | null = null;
@@ -137,18 +138,38 @@ export class DesktopSession<T extends DesktopTransport> {
   }
 
   async close(): Promise<void> {
+    if (this.closed) return this.closePromise ?? undefined;
     this.closed = true;
     this.updateSignal.resolve();
-    await this.transport.close();
-    await this.updateLoopPromise;
+    this.closePromise = this.stopUpdates().finally(() => {
+      // The public Desktop can outlive its session. Drop the backing store
+      // even when a transport fails to close.
+      this.framebuffer = new Uint8Array(0);
+      this.closePromise = null;
+    });
+    await this.closePromise;
+  }
+
+  private async stopUpdates(): Promise<void> {
+    try {
+      await this.transport.close();
+    } finally {
+      await this.updateLoopPromise;
+    }
+  }
+
+  private ensureOpen(): void {
+    if (this.closed) throw new SandboxError("desktop session is closed");
   }
 
   async screenshot(timeoutSeconds = 5): Promise<Uint8Array> {
+    this.ensureOpen();
     await this.waitForFramebufferVersion(
       1,
       timeoutSeconds,
       `timed out waiting for initial desktop framebuffer after ${timeoutSeconds.toFixed(2)}s`,
     );
+    this.ensureOpen();
     return encodePng(this.width, this.height, this.framebuffer);
   }
 
@@ -157,6 +178,7 @@ export class DesktopSession<T extends DesktopTransport> {
   }
 
   async screenshotAfter(frameVersion: number, timeoutSeconds = 1): Promise<Uint8Array> {
+    this.ensureOpen();
     const minimumVersion = validateNonNegativeInteger(frameVersion, "frame version") + 1;
 
     if (this.framebufferVersion < minimumVersion) {
@@ -167,6 +189,7 @@ export class DesktopSession<T extends DesktopTransport> {
       );
     }
 
+    this.ensureOpen();
     return encodePng(this.width, this.height, this.framebuffer);
   }
 
@@ -375,11 +398,9 @@ export class DesktopSession<T extends DesktopTransport> {
     const deadline = Date.now() + timeoutMs;
 
     while (this.framebufferVersion < minimumVersion) {
+      this.ensureOpen();
       if (this.updateLoopError) {
         throw this.updateLoopError;
-      }
-      if (this.closed) {
-        throw new SandboxError("desktop session is closed");
       }
 
       const observedVersion = this.framebufferVersion;
@@ -432,11 +453,14 @@ export class DesktopSession<T extends DesktopTransport> {
       const width = await readU16(this.transport);
       const height = await readU16(this.transport);
       const encoding = await readI32(this.transport);
+      // A late read from a failed transport must never recreate the buffer.
+      this.ensureOpen();
 
       if (encoding === ENCODING_RAW) {
         const bytesPerPixel = this.pixelFormat.bytesPerPixel();
         const length = width * height * bytesPerPixel;
         const data = await this.transport.readExactly(length);
+        this.ensureOpen();
         this.blitRawRectangle(x, y, width, height, data);
         sawRaw = true;
         continue;

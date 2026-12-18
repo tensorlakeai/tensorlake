@@ -435,6 +435,47 @@ describe("DesktopSession", () => {
     expect(parsePng(png).width).toBe(2);
   });
 
+  it.each([false, true])(
+    "releases a retained 4K framebuffer on close (transport error: %s)",
+    async (failClose) => {
+      MockWebSocket.nextIncomingFrames = [
+        Buffer.concat([
+          Buffer.from("RFB 003.008\n", "ascii"),
+          Buffer.from([1, 1]),
+          u32(0),
+          serverInitBytes(3840, 2160, true),
+          rawFramebufferUpdate(1, 1, [[1, 2, 3, 255]]),
+        ]),
+      ];
+      const sandbox = new Sandbox({
+        sandboxId: "sbx-1",
+        proxyUrl: "https://sandbox.tensorlake.ai",
+      });
+      const desktop = await sandbox.connectDesktop();
+      await vi.waitFor(() => expect(desktop.getFrameVersion()).toBe(1));
+      const session = Reflect.get(desktop, "session");
+      expect(session.framebuffer.byteLength).toBe(3840 * 2160 * 4);
+      const close = session.transport.close.bind(session.transport);
+      const cleanup = vi.spyOn(session.transport, "close").mockImplementation(async () => {
+        await close();
+        if (failClose) throw new Error("transport cleanup failed");
+      });
+      if (failClose) {
+        await expect(desktop.close()).rejects.toThrow("transport cleanup failed");
+      } else {
+        await desktop.close();
+      }
+      expect(session.framebuffer.buffer.byteLength).toBe(0);
+      await desktop.close();
+      expect(cleanup).toHaveBeenCalledOnce();
+      await expect(desktop.screenshot()).rejects.toThrow("desktop session is closed");
+      await expect(desktop.screenshotAfter(0)).rejects.toThrow("desktop session is closed");
+      await expect(desktop.screenshotAfter(1)).rejects.toThrow("desktop session is closed");
+      expect(MockWebSocket.instances).toHaveLength(1);
+      sandbox.close();
+    },
+  );
+
   it("reconnects screenshot operations after the desktop tunnel drops", async () => {
     MockWebSocket.nextConnectionBehaviors = [
       (socket) => {

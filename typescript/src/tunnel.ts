@@ -220,6 +220,9 @@ export class TunnelByteStream {
   }
 
   async close(): Promise<void> {
+    // Unblock the desktop reader even if initiating WebSocket close fails.
+    clearInterval(this.keepAliveInterval);
+    this.fail(new SandboxError("desktop tunnel is closed"));
     this.readBuffer = Buffer.alloc(0);
     if (this.closePromise) {
       return this.closePromise;
@@ -244,6 +247,7 @@ export class TunnelByteStream {
   }
 
   private pushBytes(chunk: Buffer): void {
+    if (this.closeError) return;
     this.readBuffer =
       this.readBuffer.length === 0
         ? chunk
