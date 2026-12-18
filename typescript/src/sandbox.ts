@@ -407,12 +407,17 @@ export interface CreatePtyOptions
   extends CreatePtySessionOptions,
     PtyConnectionOptions {}
 
-// A connected PTY can still kill its session after the sandbox handle closes.
-const ptyOwners = new WeakMap<Pty, ProxyOwner>();
+// Keep the route across disconnects, but only hold a transport while connected.
+const ptyRoutes = new WeakMap<Pty, {
+  acquire: () => ProxyOwner;
+  owner?: ProxyOwner;
+}>();
 
-function releasePtyOwner(pty: Pty): void {
-  ptyOwners.get(pty)?.close();
-  ptyOwners.delete(pty);
+function releasePtyOwner(pty: Pty, expected?: ProxyOwner): void {
+  const route = ptyRoutes.get(pty);
+  if (!route?.owner || (expected && route.owner !== expected)) return;
+  route.owner.close();
+  route.owner = undefined;
 }
 
 export class Pty {
@@ -472,6 +477,9 @@ export class Pty {
       return this.connectPromise;
     }
 
+    const route = ptyRoutes.get(this);
+    if (route) route.owner ??= route.acquire();
+    const owner = route?.owner;
     this.intentionalDisconnect = false;
 
     this.connectPromise = new Promise<this>((resolve, reject) => {
@@ -492,6 +500,7 @@ export class Pty {
       });
 
       socket.on("message", (message: RawData) => {
+        if (this.socket !== socket) return;
         const bytes = normalizePtyMessage(message);
         const opcode = bytes[0];
 
@@ -513,10 +522,9 @@ export class Pty {
           ? reason.toString("utf8")
           : String(reason);
 
-        if (this.socket === socket) {
-          releasePtyOwner(this);
-          this.socket = null;
-        }
+        if (this.socket !== socket) return;
+        releasePtyOwner(this, owner);
+        this.socket = null;
         this.connectPromise = null;
 
         if (this.exitCode != null) {
@@ -561,7 +569,18 @@ export class Pty {
       });
     });
 
-    return this.connectPromise;
+    const connecting = this.connectPromise;
+    try {
+      return await connecting;
+    } catch (error) {
+      // A failed upgrade or READY send may reject before the close event.
+      if (this.connectPromise === connecting) {
+        this.connectPromise = null;
+        releasePtyOwner(this, owner);
+        this.disconnect();
+      }
+      throw error;
+    }
   }
 
   async sendInput(input: string | Uint8Array): Promise<void> {
@@ -577,6 +596,8 @@ export class Pty {
   disconnect(code = 1000, reason = "client disconnect"): void {
     if (!this.socket) return;
     this.intentionalDisconnect = true;
+    releasePtyOwner(this);
+    this.connectPromise = null;
     this.socket.close(code, reason);
   }
 
@@ -585,10 +606,10 @@ export class Pty {
   }
 
   async kill(): Promise<void> {
-    const owner = ptyOwners.get(this);
+    const owner = ptyRoutes.get(this)?.owner;
     if (!owner) return this.killSession();
     await owner.request((proxy) => proxy.deletePtySession(this.sessionId));
-    releasePtyOwner(this);
+    releasePtyOwner(this, owner);
   }
 
   private requireOpenSocket(): WebSocket {
@@ -1736,26 +1757,27 @@ export class Sandbox {
     token: string,
     options?: PtyConnectionOptions,
   ): Promise<Pty> {
+    const acquire = route.owner.reconnectFactory();
     const pty = new Pty({
       sessionId,
       token,
       wsUrl: ptyWebSocketUrl(route.baseUrl, sessionId),
       wsHeaders: { ...route.wsHeaders, "X-PTY-Token": token },
       killSession: async () => {
-        await this.proxy.request((proxy) => proxy.deletePtySession(sessionId));
+        // A detached PTY can still be killed on its original route.
+        const owner = acquire();
+        try {
+          await owner.request((proxy) => proxy.deletePtySession(sessionId));
+        } finally {
+          owner.close();
+        }
       },
     });
 
     if (options?.onData) pty.onData(options.onData);
     if (options?.onExit) pty.onExit(options.onExit);
-    ptyOwners.set(pty, new ProxyOwner(route.owner));
-    try {
-      return await pty.connect();
-    } catch (error) {
-      releasePtyOwner(pty);
-      pty.disconnect();
-      throw error;
-    }
+    ptyRoutes.set(pty, { acquire, owner: new ProxyOwner(route.owner) });
+    return pty.connect();
   }
 
   /** Open a TCP tunnel to a port inside the sandbox and return the local listener. */

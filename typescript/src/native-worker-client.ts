@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { Worker, type WorkerOptions } from "node:worker_threads";
 import { nativeBindingAsset } from "./native-binding.js";
-import type { NativeEmit, NativeSandboxBinding } from "./native-sandbox.js";
+import type { NativeEmit, NativeSandboxBinding, NativeSandboxProxyClient } from "./native-sandbox.js";
 import {
   cancelNativeCall,
   closeNativeHandle,
@@ -12,6 +12,14 @@ import {
   type WorkerResponse,
 } from "./native-worker-protocol.js";
 import { resolveProxyTarget } from "./url.js";
+
+export const reopenNativeProxy = Symbol.for("tensorlake.native.reopenProxy.v1");
+
+export function nativeProxyFactory(proxy: NativeSandboxProxyClient): () => NativeSandboxProxyClient {
+  const descriptor = proxy as { [reopenNativeProxy]?: () => NativeSandboxProxyClient };
+  // Injected clients without a worker descriptor are caller-owned.
+  return descriptor[reopenNativeProxy] ?? (() => proxy);
+}
 
 interface PendingCall {
   resolve: (value: any) => void;
@@ -61,6 +69,10 @@ export class NativeWorkerClient {
               this.finalizers.unregister(handle);
               this.release(handle.id);
             };
+          // A PTY can reconnect after its original proxy was released. Reuse
+          // only the route and credential descriptors, never the old handle ID.
+          if (method === reopenNativeProxy && kind === "NativeSandboxProxyClient")
+            return () => this.handle(kind, args, parent);
           if (method === "connectProxy")
             return (...proxyArgs: unknown[]) => {
               if (handle.closed) throw new Error("Tensorlake native client is closed");

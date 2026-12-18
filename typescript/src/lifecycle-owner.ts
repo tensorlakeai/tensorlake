@@ -5,7 +5,7 @@ import {
   type NativeSandboxClient,
   type NativeSandboxProxyClient,
 } from "./native-sandbox.js";
-import { releaseNativeHandle } from "./native-worker-client.js";
+import { nativeProxyFactory, releaseNativeHandle } from "./native-worker-client.js";
 import { cancelNativeCall, type NativeCall } from "./native-worker-protocol.js";
 
 interface SharedClient<Client extends object = object> {
@@ -91,6 +91,12 @@ export class LifecycleOwner extends NativeClientOwner<NativeSandboxClient> {
 /** Buffered requests pin their proxy. Live output streams end on close. */
 export class ProxyOwner extends NativeClientOwner<NativeSandboxProxyClient> {
   private streams?: Set<NativeCall<string>>;
+
+  /** Preserve the original PTY route without keeping its HTTP pool alive. */
+  reconnectFactory(): () => ProxyOwner {
+    const reopen = nativeProxyFactory(this.requireOpen().native);
+    return () => new ProxyOwner(reopen());
+  }
 
   stream(
     start: (proxy: NativeSandboxProxyClient) => NativeCall<string>,

@@ -244,6 +244,86 @@ try {
     await released(sandbox, operation);
   }
 
+  // The PTY always reconnects to A, even when the sandbox now routes to B.
+  for (const stage of ["close", "refresh", "refreshClose", "retry", "direct"]) {
+    const otherRequests = [];
+    const other = createServer((req, res) => {
+      otherRequests.push(req.method);
+      res.end('{"healthy":true}');
+    });
+    other.listen(0, "127.0.0.1");
+    await once(other, "listening");
+    const replacement = { ...info, sandbox_url: "http://127.0.0.1:" + other.address().port };
+    const ws = new WebSocketServer({ noServer: true });
+    const input = Promise.withResolvers();
+    let upgrades = 0;
+    const upgrade = (req, socket, head) => {
+      assert.equal(req.url, "/api/v1/pty/sess/ws");
+      assert.equal(req.headers["x-pty-token"], "secret");
+      upgrades++;
+      if (stage === "retry" && upgrades === 2) {
+        socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      ws.handleUpgrade(req, socket, head, client => {
+        client.on("message", data => {
+          if (data[0] === 0) input.resolve(data.subarray(1).toString());
+        });
+      });
+    };
+    server.on("upgrade", upgrade);
+    try {
+      const refresh = stage.startsWith("refresh");
+      const direct = stage === "direct";
+      script(
+        ...(direct ? [] : [info]),
+        { session_id: "sess", token: "secret" },
+        ...(refresh ? [{}, replacement] : []),
+        (req, res) => {
+          assert.equal(req.method, "DELETE");
+          assert.equal(req.url, "/api/v1/pty/sess");
+          assert.equal(req.headers.authorization, "Bearer test");
+          res.end("{}");
+        });
+      const sandbox = direct
+        ? new Sandbox({ sandboxId: "sb-1", apiKey: "test", proxyUrl: apiUrl })
+        : await Sandbox.connect({ ...options, sandboxId: "sb-1" });
+      const pty = await sandbox.createPty({ command: "sh" });
+      const closed = once(pty.socket, "close");
+      pty.disconnect();
+      await closed;
+      if (refresh) {
+        await sandbox.resume();
+        assert.equal((await sandbox.health()).healthy, true);
+        assert.deepEqual(otherRequests, ["GET"]);
+      }
+      if (direct) sandbox.close();
+      if (stage === "retry") {
+        sandbox.close();
+        await assert.rejects(pty.connect(), /403/);
+        assert.equal(await handles(), 0);
+      }
+      await pty.connect();
+      if (stage !== "refresh") sandbox.close();
+      await pty.sendInput("echo hello\n");
+      assert.equal(await input.promise, "echo hello\n");
+      await pty.kill();
+      assert.equal(upgrades, stage === "retry" ? 3 : 2);
+      assert.deepEqual(otherRequests, refresh ? ["GET"] : []);
+      const ended = once(pty.socket, "close");
+      pty.disconnect();
+      await ended;
+      sandbox.close();
+      await released(sandbox, pty);
+    } finally {
+      server.off("upgrade", upgrade);
+      for (const client of ws.clients) client.terminate();
+      ws.close();
+      other.closeAllConnections();
+      other.close();
+    }
+  }
+
   // Retain every original error and its traceback through the release checks.
   {
     const client = new APIClient(options);
