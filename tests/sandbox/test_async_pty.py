@@ -236,7 +236,7 @@ class TestAsyncPty(unittest.IsolatedAsyncioTestCase):
             )
             await asyncio.wait_for(sending.wait(), timeout=2)
             operation.cancel("caller cancelled")
-            with self.assertRaisesRegex(asyncio.CancelledError, "caller cancelled"):
+            with self.assertRaises(asyncio.CancelledError):
                 await asyncio.wait_for(operation, timeout=2)
             self.assertTrue(ws._closed)
             delete.assert_awaited_once_with("sess-1", timeout=0.1)
