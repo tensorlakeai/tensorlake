@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from tensorlake._tracing import USER_AGENT, Traced, TracedIterator, inject_traceparent
 
 from . import _defaults
+from ._handle import _SandboxHandle
 from .exceptions import (
     RemoteAPIError,
     SandboxConnectionError,
@@ -179,7 +180,7 @@ _GET_OR_CREATE_ATTEMPTS = 4
 _GET_OR_CREATE_RETRY_DELAY_SEC = 0.5
 
 
-class Sandbox:
+class Sandbox(_SandboxHandle["SandboxClient"]):
     """Client for interacting with a running sandbox.
 
     Provides process management, file operations, and I/O streaming
@@ -232,8 +233,6 @@ class Sandbox:
         self._bind_info: SandboxInfo | None = None
         self._trace_id: str | None = None
         self._cached_info: SandboxInfo | None = None
-        self._owns_sandbox: bool = False
-        self._lifecycle_client: SandboxClient | None = None
         self._proxy_url = proxy_url
         self._api_key = api_key
         self._organization_id = organization_id
@@ -287,6 +286,7 @@ class Sandbox:
             self._proxy_headers["X-Tensorlake-Sandbox-Id"] = sandbox_identifier
 
     def _rebind_proxy(self, info: SandboxInfo) -> None:
+        self._require_open_proxy()
         self._require_lifecycle_client("refresh proxy routing")
         if info.status != SandboxStatus.RUNNING:
             raise SandboxError(
@@ -328,6 +328,7 @@ class Sandbox:
         deadline: float,
         poll_interval: float,
     ) -> SandboxInfo:
+        self._require_open_proxy()
         self._require_lifecycle_client("refresh proxy routing")
         identifier = self._lifecycle_identifier()
         started = time.monotonic()
@@ -643,7 +644,7 @@ class Sandbox:
                 request_timeout=effective_request_timeout,
                 owns_sandbox=True,
             )
-        return client.create_and_connect(
+        sandbox = client.create_and_connect(
             image=image,
             cpus=cpus,
             memory_mb=memory_mb,
@@ -669,6 +670,8 @@ class Sandbox:
             auto_resume=auto_resume,
             cancel_on_timeout=cancel_on_timeout,
         )
+        sandbox._owns_lifecycle_client = True
+        return sandbox
 
     @classmethod
     def connect(
@@ -724,12 +727,14 @@ class Sandbox:
             oidc_audience=oidc_audience,
             _internal=True,
         )
-        return client.connect(
+        sandbox = client.connect(
             sandbox_id,
             proxy_url=proxy_url,
             routing_hint=routing_hint,
             request_timeout=request_timeout,
         )
+        sandbox._owns_lifecycle_client = True
+        return sandbox
 
     @classmethod
     def get_or_create(
@@ -1143,13 +1148,6 @@ class Sandbox:
 
     # --- Instance lifecycle methods ---
 
-    def _require_lifecycle_client(self, operation: str) -> None:
-        if self._lifecycle_client is None:
-            raise SandboxError(
-                f"Cannot {operation}: no lifecycle client available. "
-                "Use Sandbox.create() or Sandbox.connect() to get a lifecycle-aware handle."
-            )
-
     def suspend(
         self,
         wait: bool = True,
@@ -1222,11 +1220,11 @@ class Sandbox:
             SandboxError: If the sandbox does not resume within timeout,
                 or terminates unexpectedly.
         """
-        if not wait:
+        if not wait or self._closed:
             self._require_lifecycle_client("resume")
             self._lifecycle_client.resume(
                 self._lifecycle_identifier(),
-                wait=False,
+                wait=wait,
                 timeout=max(0.0, timeout),
                 poll_interval=poll_interval,
             )
@@ -1418,11 +1416,7 @@ class Sandbox:
     def _fetch_info(self) -> SandboxInfo:
         """Fetch and cache sandbox info from the server (lazy, once per instance)."""
         if self._cached_info is None:
-            if self._lifecycle_client is None:
-                raise SandboxError(
-                    "Cannot resolve sandbox info: no lifecycle client available. "
-                    "Connect via SandboxClient.connect() to enable sandbox_id and name lookup."
-                )
+            self._require_lifecycle_client("resolve sandbox info")
             lookup_id = self._sandbox_id or self._identifier
             self._cached_info = self._lifecycle_client.get(lookup_id).value
         return self._cached_info
@@ -1661,19 +1655,15 @@ class Sandbox:
         else:
             self.close()
 
-    def close(self):
-        """Close the client connection. The sandbox keeps running."""
-        self._rust_client.close()
-
-    def terminate(self):
-        """Terminate the sandbox and close the connection."""
-        lifecycle_client = self._lifecycle_client
-        delete_identifier = self._sandbox_id or self._identifier
-        self._owns_sandbox = False
-        self._lifecycle_client = None
-        self.close()
-        if lifecycle_client is not None:
-            lifecycle_client.delete(delete_identifier)
+    def terminate(self) -> None:
+        """Delete the sandbox and release owned clients even if deletion fails."""
+        client = self._take_client_for_termination()
+        if client is not None:
+            try:
+                client.delete(self._sandbox_id or self._identifier)
+            finally:
+                if self._owns_lifecycle_client:
+                    client.close()
 
     @staticmethod
     def _build_command_payload(
@@ -2376,6 +2366,7 @@ class Sandbox:
         connect_timeout: float = 10.0,
     ):
         """Attach to an existing PTY session and return a high-level handle."""
+        self._require_open_proxy()
         from .pty import build_pty_connection
 
         pty = build_pty_connection(
@@ -2456,6 +2447,7 @@ class Sandbox:
         ``remote_port``; pass ``0`` to bind an ephemeral port. Close the
         returned :class:`~tensorlake.sandbox.TcpTunnel` when done.
         """
+        self._require_open_proxy()
         return TcpTunnel.listen(
             base_url=self._base_url,
             ws_headers=self._proxy_headers,
@@ -2473,6 +2465,7 @@ class Sandbox:
         connect_timeout: float = 10.0,
     ):
         """Connect to a sandbox VNC session for programmatic desktop control."""
+        self._require_open_proxy()
         from .desktop import Desktop
 
         if RustCloudSandboxDesktopClient is None:

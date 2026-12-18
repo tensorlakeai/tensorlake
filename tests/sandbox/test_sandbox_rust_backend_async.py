@@ -611,13 +611,15 @@ class TestAsyncSandboxRustBackend(unittest.IsolatedAsyncioTestCase):
 
     async def test_aexit_only_closes_when_not_owned(self):
         sandbox, _ = _make_async_sandbox()
-        sandbox._lifecycle_client = AsyncMock()
-        sandbox._lifecycle_client.delete = AsyncMock()
+        client = AsyncMock(_client_options={})
+        sandbox._lifecycle_client = client
 
         async with sandbox:
             pass
 
-        sandbox._lifecycle_client.delete.assert_not_awaited()
+        self.assertIsNone(sandbox._lifecycle_client)
+        client.delete.assert_not_awaited()
+        client.close.assert_not_awaited()
 
 
 if __name__ == "__main__":

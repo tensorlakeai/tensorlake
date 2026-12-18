@@ -168,6 +168,10 @@ class SandboxProxyConnection {
     return this.explicitProxyUrl != null;
   }
 
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   /**
    * Seed proxy routing from an existing info response.
    *
@@ -630,6 +634,10 @@ export class Sandbox {
   private readonly proxy: SandboxProxyConnection;
   private ownsSandbox = false;
   private lifecycleClient: SandboxClient | null = null;
+  // A sandbox created by a caller's SandboxClient or collected through
+  // PendingSandbox.ready() can share its lifecycle client with other handles.
+  private ownsLifecycleClient = false;
+  private reopenLifecycle?: () => SandboxClient;
   private lifecycleIdentifier: string;
   private sandboxName: string | null = null;
 
@@ -687,6 +695,11 @@ export class Sandbox {
     this.lifecycleClient = client;
   }
 
+  /** @internal The factory created a dedicated client for this handle. */
+  _takeLifecycleOwnership(): void {
+    this.ownsLifecycleClient = true;
+  }
+
   // --- Static factory methods ---
 
   /**
@@ -739,7 +752,9 @@ export class Sandbox {
           ownsSandbox: true,
         });
       }
-      return await client.createAndConnect(options);
+      const sandbox = await client.createAndConnect(options);
+      sandbox._takeLifecycleOwnership();
+      return sandbox;
     } catch (error) {
       client.close();
       throw error;
@@ -768,6 +783,7 @@ export class Sandbox {
         options.requestTimeout,
       );
       sandbox.lifecycleClient = client;
+      sandbox._takeLifecycleOwnership();
       return sandbox;
     } catch (error) {
       client.close();
@@ -913,10 +929,7 @@ export class Sandbox {
       } catch (err) {
         if (!(err instanceof SandboxNotFoundError)) throw err;
       } finally {
-        if (sandbox && !bound) {
-          sandbox.close();
-          sandbox.lifecycleClient?.close();
-        }
+        if (sandbox && !bound) sandbox.close();
       }
       try {
         const created = await Sandbox.create({ ...createOptions, name });
@@ -1001,14 +1014,28 @@ export class Sandbox {
 
   // --- Instance lifecycle methods ---
 
+  private getLifecycleClient(): SandboxClient | null {
+    if (this.reopenLifecycle) {
+      console.warn(
+        "[tensorlake] Calling lifecycle methods after Sandbox.close() is deprecated " +
+          "and will fail in a future release. Use Sandbox.connect() to get a new handle.",
+      );
+      this.lifecycleClient = this.reopenLifecycle();
+      this.ownsLifecycleClient = true;
+      this.reopenLifecycle = undefined;
+    }
+    return this.lifecycleClient;
+  }
+
   private requireLifecycleClient(operation: string): SandboxClient {
-    if (!this.lifecycleClient) {
+    const client = this.getLifecycleClient();
+    if (!client) {
       throw new SandboxError(
         `Cannot ${operation}: no lifecycle client available. ` +
           "Use Sandbox.create() or Sandbox.connect() to get a lifecycle-aware handle.",
       );
     }
-    return this.lifecycleClient;
+    return client;
   }
 
   /** Fetch the current sandbox information from the server on demand. */
@@ -1092,7 +1119,7 @@ export class Sandbox {
    * reconnect before issuing process/file/PTY operations.
    */
   async resume(options?: SuspendResumeOptions): Promise<void> {
-    if (options?.wait === false) {
+    if (options?.wait === false || this.proxy.isClosed) {
       const client = this.requireLifecycleClient("resume");
       await client.resume(this.lifecycleIdentifier, options);
       return;
@@ -1152,6 +1179,8 @@ export class Sandbox {
     pollInterval: number,
     timeout: number,
   ): Promise<Traced<SandboxInfo>> {
+    // A close while resume() was in flight must not trigger the legacy fallback.
+    if (this.proxy.isClosed) throw new SandboxError("Sandbox connection is closed");
     const client = this.requireLifecycleClient("refresh proxy routing");
     let last: SandboxInfo | undefined;
     while (Date.now() < deadline) {
@@ -1271,19 +1300,33 @@ export class Sandbox {
     return client.listSandboxSnapshots(this.lifecycleIdentifier);
   }
 
-  /** Close the proxy connection. The sandbox keeps running. */
+  /**
+   * Release local proxy and lifecycle clients owned by this handle. The
+   * sandbox keeps running. Safe to repeat. Native cleanup runs on the worker.
+   *
+   * Proxy and lifecycle operations are unsupported after close(). Use
+   * Sandbox.connect() for a new handle. For compatibility only, lifecycle
+   * calls temporarily recreate a client and warn. This behavior is deprecated.
+   */
   close(): void {
     this.proxy.close();
+    const client = this.lifecycleClient;
+    if (!client) return;
+    this.reopenLifecycle = client._lifecycleFactory();
+    this.lifecycleClient = null;
+    if (this.ownsLifecycleClient) client.close();
   }
 
-  /** Terminate the sandbox and release all resources. */
+  /** Delete the sandbox and release this handle's clients even if deletion fails. */
   async terminate(): Promise<void> {
-    const client = this.lifecycleClient;
+    const client = this.getLifecycleClient();
     this.ownsSandbox = false;
     this.lifecycleClient = null;
-    this.close();
-    if (client) {
-      await client.delete(this.lifecycleIdentifier);
+    this.proxy.close();
+    try {
+      await client?.delete(this.lifecycleIdentifier);
+    } finally {
+      if (this.ownsLifecycleClient) client?.close();
     }
   }
 

@@ -162,6 +162,10 @@ function gpuRequest(
   return [{ count: gpus, model: gpuModel }];
 }
 
+// Internal copies must keep the original caller's credentials even if the
+// process environment changes before the next request.
+const resolvedCredentials = Symbol("resolvedCredentials");
+
 /**
  * Client for managing TensorLake sandboxes, pools, and snapshots.
  *
@@ -172,11 +176,7 @@ function gpuRequest(
  */
 export class SandboxClient {
   private readonly native: NativeSandboxClient;
-  private readonly apiUrl: string;
-  private readonly apiKey: string | undefined;
-  private readonly organizationId: string | undefined;
-  private readonly projectId: string | undefined;
-  private readonly namespace: string;
+  readonly #clientOptions: SandboxClientOptions & { [resolvedCredentials]: true };
   private readonly requestTimeoutMs: number;
 
   /** @internal Pass `true` to suppress the deprecation warning when used by `Sandbox.create()` / `Sandbox.connect()`. */
@@ -186,14 +186,13 @@ export class SandboxClient {
         "[tensorlake] SandboxClient is deprecated; use Sandbox.create() / Sandbox.connect() instead.",
       );
     }
-    this.apiUrl = options?.apiUrl ?? defaults.API_URL;
-    this.apiKey =
-      options?.apiKey?.trim() ||
-      process.env.TENSORLAKE_API_KEY?.trim() ||
-      undefined;
-    this.organizationId = options?.organizationId;
-    this.projectId = options?.projectId;
-    this.namespace = options?.namespace ?? defaults.NAMESPACE;
+    const resolved = options != null && resolvedCredentials in options;
+    const apiUrl = options?.apiUrl ?? defaults.API_URL;
+    const apiKey = resolved
+      ? options.apiKey
+      : options?.apiKey?.trim() || process.env.TENSORLAKE_API_KEY?.trim() || undefined;
+    const { organizationId, projectId } = options ?? {};
+    const namespace = options?.namespace ?? defaults.NAMESPACE;
     this.requestTimeoutMs = resolveRequestTimeoutMs(options);
 
     let effectiveOidcToken = options?.oidcToken?.trim() || undefined;
@@ -203,11 +202,11 @@ export class SandboxClient {
     // Forward live per-invocation env tokens to the persistent native worker
     // thread when no API key is configured (skipping token files so Rust
     // re-reads rotating files from disk on refresh).
-    if (!this.apiKey && !isLocalhostUrl(this.apiUrl)) {
+    if (!resolved && !apiKey && !isLocalhostUrl(apiUrl)) {
       const explicitOidc = Boolean(
         effectiveOidcToken || effectiveOidcPolicyId || effectiveOidcAudience,
       );
-      if (explicitOidc || hasAmbientOidcEnv(this.projectId)) {
+      if (explicitOidc || hasAmbientOidcEnv(projectId)) {
         if (!effectiveOidcToken && !process.env.TENSORLAKE_OIDC_TOKEN_FILE?.trim()) {
           effectiveOidcToken =
             process.env.TENSORLAKE_OIDC_TOKEN?.trim() ||
@@ -225,17 +224,29 @@ export class SandboxClient {
       }
     }
 
+    this.#clientOptions = {
+      [resolvedCredentials]: true,
+      apiUrl,
+      apiKey,
+      organizationId,
+      projectId,
+      namespace,
+      timeoutMs: this.requestTimeoutMs,
+      oidcToken: effectiveOidcToken,
+      oidcPolicyId: effectiveOidcPolicyId,
+      oidcAudience: effectiveOidcAudience,
+    };
     const binding = loadNativeSandboxBinding();
     const hasOidcArgs = Boolean(
       effectiveOidcToken || effectiveOidcPolicyId || effectiveOidcAudience,
     );
     this.native = hasOidcArgs
       ? new binding.NativeSandboxClient(
-          this.apiUrl,
-          this.apiKey ?? null,
-          this.organizationId ?? null,
-          this.projectId ?? null,
-          this.namespace,
+          apiUrl,
+          apiKey ?? null,
+          organizationId ?? null,
+          projectId ?? null,
+          namespace,
           null,
           this.requestTimeoutMs / 1000,
           effectiveOidcToken ?? null,
@@ -243,11 +254,11 @@ export class SandboxClient {
           effectiveOidcAudience ?? null,
         )
       : new binding.NativeSandboxClient(
-          this.apiUrl,
-          this.apiKey ?? null,
-          this.organizationId ?? null,
-          this.projectId ?? null,
-          this.namespace,
+          apiUrl,
+          apiKey ?? null,
+          organizationId ?? null,
+          projectId ?? null,
+          namespace,
           null,
           this.requestTimeoutMs / 1000,
         );
@@ -300,6 +311,12 @@ export class SandboxClient {
     releaseNativeHandle(this.native);
   }
 
+  /** @internal Recreate a lifecycle client without retaining its transport. */
+  _lifecycleFactory(): () => SandboxClient {
+    const options = this.#clientOptions;
+    return () => new SandboxClient(options, true);
+  }
+
   private withRequestTimeout(
     requestTimeout: number | undefined,
   ): SandboxClient {
@@ -310,17 +327,7 @@ export class SandboxClient {
     if (timeoutMs === this.requestTimeoutMs) {
       return this;
     }
-    return new SandboxClient(
-      {
-        apiUrl: this.apiUrl,
-        apiKey: this.apiKey,
-        organizationId: this.organizationId,
-        projectId: this.projectId,
-        namespace: this.namespace,
-        timeoutMs,
-      },
-      /* _internal */ true,
-    );
+    return new SandboxClient({ ...this.#clientOptions, timeoutMs }, true);
   }
 
   // --- Native marshalling helpers ---
@@ -1307,9 +1314,9 @@ export class SandboxClient {
       sandboxId: identifier,
       proxyUrl,
       explicitProxyUrl: resolvedExplicitProxyUrl,
-      apiKey: this.apiKey,
-      organizationId: this.organizationId,
-      projectId: this.projectId,
+      apiKey: this.#clientOptions.apiKey,
+      organizationId: this.#clientOptions.organizationId,
+      projectId: this.#clientOptions.projectId,
       routingHint,
       resolveProxyInfo: async (currentIdentifier) =>
         this.resolveRoutingInfo(currentIdentifier, requestTimeout),
@@ -1350,7 +1357,12 @@ export class SandboxClient {
       this.requestTimeoutMs / 1000;
     const requestClient = this.withRequestTimeout(requestTimeout);
     try {
-      return await requestClient.createAndConnectWithin(options, requestTimeout);
+      const sandbox = await requestClient.createAndConnectWithin(
+        options,
+        requestTimeout,
+      );
+      if (requestClient !== this) sandbox._takeLifecycleOwnership();
+      return sandbox;
     } catch (error) {
       if (requestClient !== this) requestClient.close();
       throw error;

@@ -197,6 +197,20 @@ if (!process.argv.includes("--child")) {
     writeFileSync(certFile, "not a CA certificate\n");
     const invalidRoots = new SandboxClient({ apiUrl: url }, true);
     await invalidRoots.list();
+
+    // A status-only handle never opens a proxy. Its lifecycle connection
+    // must close even if the caller still holds the JS object after an error.
+    const missing = await Sandbox.connect({ sandboxId: "missing", apiUrl: url, apiKey: "test" });
+    const connected = once(server, "connection", { signal: AbortSignal.timeout(2000) });
+    failNextRequest = true;
+    await assert.rejects(missing.status(), { statusCode: 400 });
+    const [socket] = await connected;
+    assert.ok(!socket.destroyed);
+    const disconnected = once(socket, "close", { signal: AbortSignal.timeout(2000) });
+    missing.close();
+    await disconnected;
+    await assert.rejects(missing.listProcesses(), /closed/);
+
     for (const handle of [...handles, direct, standalone, cjsSandbox]) handle.close();
     client.close(); other.close(); retry.close(); invalidRoots.close();
     console.log(`Native sandbox regression passed: ${setupMs.toFixed(1)} ms setup, ${ticks} timer ticks, worker-only addon loading, no platform CA discovery, shared transport, stream cancellation and request retry verified.`);

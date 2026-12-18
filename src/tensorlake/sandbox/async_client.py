@@ -142,6 +142,20 @@ class AsyncSandboxClient:
         self._max_retries = max_retries
         self._retry_backoff_sec = retry_backoff_sec
         self._request_timeout = request_timeout
+        self._client_options = dict(
+            api_url=api_url,
+            api_key=normalized_api_key,
+            organization_id=organization_id,
+            project_id=project_id,
+            namespace=namespace,
+            max_retries=max_retries,
+            retry_backoff_sec=retry_backoff_sec,
+            request_timeout=request_timeout,
+            oidc_token=oidc_token,
+            oidc_policy_id=oidc_policy_id,
+            oidc_audience=oidc_audience,
+            _internal=True,
+        )
         if not _RUST_SANDBOX_CLIENT_AVAILABLE:
             raise SandboxError(
                 "Rust Cloud SDK sandbox client is required but unavailable. "
@@ -247,15 +261,7 @@ class AsyncSandboxClient:
         if request_timeout == self._request_timeout:
             return self
         return AsyncSandboxClient(
-            api_url=self._api_url,
-            api_key=self._api_key,
-            organization_id=self._organization_id,
-            project_id=self._project_id,
-            namespace=self._namespace,
-            max_retries=self._max_retries,
-            retry_backoff_sec=self._retry_backoff_sec,
-            request_timeout=request_timeout,
-            _internal=True,
+            **{**self._client_options, "request_timeout": request_timeout}
         )
 
     # --- Sandbox lifecycle ---
@@ -1599,7 +1605,7 @@ class AsyncSandboxClient:
             )
             sandbox._sandbox_id = result.sandbox_id
             sandbox._owns_sandbox = True
-            sandbox._lifecycle_client = request_client
+            sandbox._owns_lifecycle_client = request_client is not self
             sandbox._trace_id = result.trace_id
             sandbox._cached_info = SandboxInfo.model_construct(
                 sandbox_id=result.sandbox_id,
@@ -1630,7 +1636,7 @@ class AsyncSandboxClient:
         observed = await request_client._wait_for_sandbox(
             sandbox_id, remaining, poll_interval
         )
-        return await request_client._settle_wait(
+        sandbox = await request_client._settle_wait(
             observed,
             budget=wait_timeout,
             proxy_url=proxy_url,
@@ -1640,3 +1646,5 @@ class AsyncSandboxClient:
             owns_sandbox=True,
             trace_id=trace_id,
         )
+        sandbox._owns_lifecycle_client = request_client is not self
+        return sandbox

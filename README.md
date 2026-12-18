@@ -220,6 +220,25 @@ support live resize. Resource arguments match create, and updates wait for
 confirmed completion by default.
 See [sandbox resource resize](docs/sandbox-resize.md).
 
+### Closing a sandbox handle
+
+Call `sandbox.close()` when you are done with a handle and want the remote
+sandbox to keep running. This releases the handle's local proxy and lifecycle
+clients. Shared clients stay usable by their other owners. Calling `close()`
+more than once is safe. The call is synchronous in Python (including
+`AsyncSandbox`) and TypeScript. In Node.js, the worker finishes cleanup in
+the background.
+
+After `close()`, both proxy operations (such as running a command) and lifecycle
+operations (such as checking status) are unsupported on that handle. Save the
+sandbox ID before closing and use `Sandbox.connect()` or `AsyncSandbox.connect()`
+to get a new handle. During the deprecation period, a lifecycle call on a
+closed handle issues a warning and recreates only the lifecycle client.
+This fallback will be removed in a future release.
+
+To delete the remote sandbox, call `terminate()` on an open handle instead.
+Python context managers that own the sandbox still terminate it on exit.
+
 ### CAS and legacy sandbox images
 
 `tl sbx image create`, `tl sbx image import` and the SDK build and import calls

@@ -19,6 +19,7 @@ import httpx
 from tensorlake._tracing import USER_AGENT, Traced, TracedIterator, inject_traceparent
 
 from . import _defaults
+from ._handle import _SandboxHandle
 from .exceptions import (
     RemoteAPIError,
     SandboxError,
@@ -77,7 +78,7 @@ if TYPE_CHECKING:
     from .async_client import AsyncSandboxClient
 
 
-class AsyncSandbox:
+class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
     """Async client for interacting with a running sandbox.
 
     Use :class:`AsyncSandboxClient` to create or connect, then call methods
@@ -127,8 +128,6 @@ class AsyncSandbox:
         self._bind_info: SandboxInfo | None = None
         self._trace_id: str | None = None
         self._cached_info: SandboxInfo | None = None
-        self._owns_sandbox: bool = False
-        self._lifecycle_client: "AsyncSandboxClient | None" = None
         self._proxy_url = proxy_url
         self._api_key = api_key
         self._organization_id = organization_id
@@ -182,6 +181,7 @@ class AsyncSandbox:
             self._proxy_headers["X-Tensorlake-Sandbox-Id"] = sandbox_identifier
 
     def _rebind_proxy(self, info: SandboxInfo) -> None:
+        self._require_open_proxy()
         self._require_lifecycle_client("refresh proxy routing")
         if info.status != SandboxStatus.RUNNING:
             raise SandboxError(
@@ -223,6 +223,7 @@ class AsyncSandbox:
         deadline: float,
         poll_interval: float,
     ) -> SandboxInfo:
+        self._require_open_proxy()
         self._require_lifecycle_client("refresh proxy routing")
         identifier = self._lifecycle_identifier()
         loop = asyncio.get_running_loop()
@@ -451,7 +452,7 @@ class AsyncSandbox:
                 request_timeout=effective_request_timeout,
                 owns_sandbox=True,
             )
-        return await client.create_and_connect(
+        sandbox = await client.create_and_connect(
             image=image,
             cpus=cpus,
             memory_mb=memory_mb,
@@ -477,6 +478,8 @@ class AsyncSandbox:
             auto_resume=auto_resume,
             cancel_on_timeout=cancel_on_timeout,
         )
+        sandbox._owns_lifecycle_client = True
+        return sandbox
 
     @classmethod
     async def connect(
@@ -513,12 +516,14 @@ class AsyncSandbox:
             oidc_audience=oidc_audience,
             _internal=True,
         )
-        return await client.connect(
+        sandbox = await client.connect(
             sandbox_id,
             proxy_url=proxy_url,
             routing_hint=routing_hint,
             request_timeout=request_timeout,
         )
+        sandbox._owns_lifecycle_client = True
+        return sandbox
 
     @classmethod
     async def get_or_create(
@@ -755,14 +760,6 @@ class AsyncSandbox:
 
     # --- Lifecycle ---
 
-    def _require_lifecycle_client(self, operation: str) -> None:
-        if self._lifecycle_client is None:
-            raise SandboxError(
-                f"Cannot {operation}: no lifecycle client available. "
-                "Use AsyncSandbox.create() or AsyncSandbox.connect() to get a "
-                "lifecycle-aware handle."
-            )
-
     async def suspend(
         self,
         wait: bool = True,
@@ -815,11 +812,11 @@ class AsyncSandbox:
         sandbox is running and reconnect to get fresh routing before issuing
         process/file/PTY operations.
         """
-        if not wait:
+        if not wait or self._closed:
             self._require_lifecycle_client("resume")
             await self._lifecycle_client.resume(
                 self._lifecycle_identifier(),
-                wait=False,
+                wait=wait,
                 timeout=max(0.0, timeout),
                 poll_interval=poll_interval,
             )
@@ -978,10 +975,7 @@ class AsyncSandbox:
 
     async def _fetch_info(self) -> SandboxInfo:
         if self._cached_info is None:
-            if self._lifecycle_client is None:
-                raise SandboxError(
-                    "Cannot resolve sandbox info: no lifecycle client available."
-                )
+            self._require_lifecycle_client("resolve sandbox info")
             lookup_id = self._sandbox_id or self._identifier
             self._cached_info = (await self._lifecycle_client.get(lookup_id)).value
         return self._cached_info
@@ -1190,17 +1184,15 @@ class AsyncSandbox:
         else:
             self.close()
 
-    def close(self) -> None:
-        self._rust_client.close()
-
     async def terminate(self) -> None:
-        lifecycle_client = self._lifecycle_client
-        delete_identifier = self._sandbox_id or self._identifier
-        self._owns_sandbox = False
-        self._lifecycle_client = None
-        self.close()
-        if lifecycle_client is not None:
-            await lifecycle_client.delete(delete_identifier)
+        """Delete the sandbox and release owned clients even if deletion fails."""
+        client = self._take_client_for_termination()
+        if client is not None:
+            try:
+                await client.delete(self._sandbox_id or self._identifier)
+            finally:
+                if self._owns_lifecycle_client:
+                    await client.close()
 
     # --- High-level convenience ---
 
@@ -1621,6 +1613,7 @@ class AsyncSandbox:
         connect_timeout: float = 10.0,
     ):
         """Attach to an existing PTY session and return a connected async handle."""
+        self._require_open_proxy()
         from .pty import build_async_pty_connection
 
         pty = build_async_pty_connection(
@@ -1705,6 +1698,7 @@ class AsyncSandbox:
         ``remote_port``; pass ``0`` to bind an ephemeral port. Close the
         returned :class:`~tensorlake.sandbox.AsyncTcpTunnel` when done.
         """
+        self._require_open_proxy()
         return await AsyncTcpTunnel.listen(
             base_url=self._base_url,
             ws_headers=self._proxy_headers,
