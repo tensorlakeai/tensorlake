@@ -55,7 +55,21 @@ const BUTTON_SCROLL_DOWN_MASK: u8 = 1 << 4;
 
 #[derive(Clone)]
 pub struct SandboxDesktopClient {
-    session: Arc<Mutex<Option<DesktopSession<TunnelConnection>>>>,
+    session: Arc<Mutex<DesktopState>>,
+}
+
+enum DesktopState {
+    Open(Box<DesktopSession<TunnelConnection>>),
+    Closed { width: u16, height: u16 },
+}
+
+impl DesktopState {
+    fn dimensions(&self) -> (u16, u16) {
+        match self {
+            Self::Open(session) => (session.width, session.height),
+            Self::Closed { width, height } => (*width, *height),
+        }
+    }
 }
 
 impl SandboxDesktopClient {
@@ -94,13 +108,16 @@ impl SandboxDesktopClient {
         })??;
 
         Ok(Self {
-            session: Arc::new(Mutex::new(Some(session))),
+            session: Arc::new(Mutex::new(DesktopState::Open(Box::new(session)))),
         })
     }
 
     pub async fn close(&self) -> Result<(), SdkError> {
-        let mut session = self.session.lock().await;
-        if let Some(mut session) = session.take() {
+        let mut state = self.session.lock().await;
+        // Save the last negotiated size even if shutdown fails or is cancelled.
+        let (width, height) = state.dimensions();
+        let closed = DesktopState::Closed { width, height };
+        if let DesktopState::Open(mut session) = std::mem::replace(&mut *state, closed) {
             session.close().await?;
         }
         Ok(())
@@ -109,8 +126,11 @@ impl SandboxDesktopClient {
     async fn session(
         &self,
     ) -> Result<MappedMutexGuard<'_, DesktopSession<TunnelConnection>>, SdkError> {
-        MutexGuard::try_map(self.session.lock().await, Option::as_mut)
-            .map_err(|_| SdkError::ClientError("desktop session is closed".into()))
+        MutexGuard::try_map(self.session.lock().await, |state| match state {
+            DesktopState::Open(session) => Some(session.as_mut()),
+            DesktopState::Closed { .. } => None,
+        })
+        .map_err(|_| SdkError::ClientError("desktop session is closed".into()))
     }
 
     pub async fn screenshot(&self, timeout: Duration) -> Result<Vec<u8>, SdkError> {
@@ -190,8 +210,7 @@ impl SandboxDesktopClient {
     }
 
     pub async fn dimensions(&self) -> Result<(u16, u16), SdkError> {
-        let session = self.session().await?;
-        Ok((session.width, session.height))
+        Ok(self.session.lock().await.dimensions())
     }
 }
 
@@ -1391,7 +1410,7 @@ mod tests {
             WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(socket), Role::Client, None)
                 .await;
         let client = SandboxDesktopClient {
-            session: Arc::new(Mutex::new(Some(DesktopSession {
+            session: Arc::new(Mutex::new(DesktopState::Open(Box::new(DesktopSession {
                 transport: TunnelConnection {
                     ws_stream,
                     read_buffer: Vec::new(),
@@ -1403,8 +1422,15 @@ mod tests {
                 pointer_x: 0,
                 pointer_y: 0,
                 button_mask: 0,
-            }))),
+            })))),
         };
+        let other = client.clone();
+        client
+            .session()
+            .await
+            .unwrap()
+            .resize_framebuffer(13, 7)
+            .unwrap();
         client.close().await.unwrap();
 
         // The peer never replies to the WebSocket close frame.
@@ -1414,8 +1440,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!frame.is_empty());
-        assert!(client.dimensions().await.is_err());
+        assert_eq!(other.dimensions().await.unwrap(), (13, 7));
+        assert!(client.screenshot(Duration::from_secs(1)).await.is_err());
         client.close().await.unwrap();
+        assert_eq!(client.dimensions().await.unwrap(), (13, 7));
     }
 
     struct MockTransport {
