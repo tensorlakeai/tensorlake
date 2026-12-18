@@ -3,7 +3,7 @@ import { Sandbox } from "../src/sandbox.js";
 import { SandboxClient } from "../src/client.js";
 import { CommandExitReason, ProcessStatus, SandboxStatus } from "../src/models.js";
 import { SandboxError } from "../src/errors.js";
-import { closeNativeHandle } from "../src/native-worker-protocol.js";
+import { cancelNativeCall, closeNativeHandle } from "../src/native-worker-protocol.js";
 import { clearNativeStub, installNativeStub } from "./native-stub.js";
 
 // Every sandbox/lifecycle op is served by the Rust core; install a fake native
@@ -61,6 +61,52 @@ describe("Sandbox", () => {
       expect(releaseClient).toHaveBeenCalledOnce();
       expect(stub.client.deleteSandbox).not.toHaveBeenCalled();
       expect(warn).not.toHaveBeenCalled();
+    });
+
+    it("pins concurrent buffered proxy requests through failure and repeated close", async () => {
+      const { stub, releaseProxy } = setup();
+      const sandbox = makeSandbox();
+      const pending = Promise.withResolvers<string>();
+      stub.proxy.writeFile.mockReturnValueOnce(pending.promise);
+      stub.proxy.getProcess.mockRejectedValueOnce(new Error("process missing"));
+
+      const write = sandbox.writeFile("/result", Buffer.from("data"));
+      const lookup = sandbox.getProcess("missing");
+      sandbox.close();
+      sandbox.close();
+
+      await expect(lookup).rejects.toThrow("process missing");
+      await expect(sandbox.health()).rejects.toThrow("closed");
+      expect(stub.proxy.health).not.toHaveBeenCalled();
+      expect(releaseProxy).not.toHaveBeenCalled();
+      pending.resolve("trace");
+      await write;
+      expect(releaseProxy).toHaveBeenCalledOnce();
+    });
+
+    it("cancels every live stream while a buffered run is still pending", async () => {
+      const { stub, releaseProxy } = setup();
+      const sandbox = makeSandbox();
+      const run = Promise.withResolvers<{ traceId: string; events: string[] }>();
+      stub.proxy.runProcess.mockReturnValueOnce(run.promise);
+      const streams = [stub.proxy.followStdout, stub.proxy.followStderr].map((follow) => {
+        const { promise, resolve } = Promise.withResolvers<string>();
+        const cancel = vi.fn(() => resolve("trace"));
+        follow.mockReturnValueOnce(Object.assign(promise, { [cancelNativeCall]: cancel }));
+        return cancel;
+      });
+      const command = sandbox.run("sleep");
+      const stdout = sandbox.followStdout(1)[Symbol.asyncIterator]().next();
+      const stderr = sandbox.followStderr(1)[Symbol.asyncIterator]().next();
+      sandbox.close();
+      sandbox.close();
+      for (const cancel of streams) expect(cancel).toHaveBeenCalledOnce();
+      expect(releaseProxy).not.toHaveBeenCalled();
+      expect((await stdout).done).toBe(true);
+      expect((await stderr).done).toBe(true);
+      run.resolve({ traceId: "trace", events: [] });
+      await command;
+      expect(releaseProxy).toHaveBeenCalledOnce();
     });
 
     it("recreates only the lifecycle client on first deprecated use", async () => {

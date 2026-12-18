@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
+import { setImmediate as tick } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { MessageChannel } from "node:worker_threads";
 import { build } from "esbuild";
@@ -49,6 +50,7 @@ const server = createServer(async (req, res) => {
   const response = responses.shift();
   assert.ok(response, `unexpected ${req.method} ${req.url}`);
   await onRequest?.(requests.length);
+  if (typeof response === "function") return response(req, res);
   res.writeHead(response.code ?? 200, { "Content-Type": "application/json" });
   res.end(JSON.stringify(response));
 });
@@ -116,6 +118,91 @@ try {
       if (method === "get" || method === "create") assert.equal(result.sandboxId, "sb-1");
     }
     await released();
+  }
+
+  // Exercise both same-turn close and close just after worker dispatch.
+  const data = Buffer.from("data");
+  const write = sandbox => sandbox.writeFile("/result", data);
+  for (const [method, verb, start, reply] of [
+    ["health", "GET", s => s.health(), { healthy: true }],
+    ["readFile", "GET", s => s.readFile("/result"), (_, res) => res.end(data)],
+    ["writeFile", "PUT", write, {}],
+    ["deleteFile", "DELETE", s => s.deleteFile("/result"), {}],
+    ["Promise.all", "PUT", write, {}],
+  ]) {
+    const count = 240;
+    script(...Array(count).fill(reply));
+    for (let i = 0; i < count; i++) {
+      const sandbox = await connect();
+      const operation = start(sandbox);
+      try {
+        if (method === "Promise.all") {
+          const sibling = tick().then(() => { throw new Error("sibling failed"); });
+          await assert.rejects(Promise.all([operation, sibling]), /sibling failed/);
+        } else if (i % 2) {
+          await tick();
+        }
+      } finally {
+        sandbox.close();
+      }
+      const result = await operation;
+      retained.push(sandbox, operation);
+      assert.equal(requests.length, i + 1, method);
+      assert.equal(requests[i], verb);
+      if (method === "health") assert.equal(result.healthy, true);
+      if (method === "readFile") assert.deepEqual(Buffer.from(result), data);
+    }
+    await released();
+  }
+
+  {
+    const sandbox = await connect();
+    script(denied);
+    const operation = write(sandbox);
+    sandbox.close();
+    await assert.rejects(operation, { statusCode: 403 });
+    assert.deepEqual(requests, ["PUT"]);
+    await released(sandbox, operation);
+  }
+
+  // The write cannot finish until the old stream disconnects. Both close
+  // and a routing refresh must cancel the stream independently of the write.
+  for (const action of ["close", "refresh"]) {
+    const sandbox = await connect();
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    let disconnected;
+    script(
+      (_, res) => {
+        disconnected = once(res, "close", { signal: AbortSignal.timeout(3000) });
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write('data: {"line":"alive","timestamp":0}\n\n');
+      },
+      async (_, res) => {
+        started.resolve();
+        await finish.promise;
+        res.end("{}");
+      },
+      ...(action === "refresh" ? [{}, info, { healthy: true }] : []),
+    );
+    const stream = sandbox.followStdout("quiet")[Symbol.asyncIterator]();
+    assert.equal((await stream.next()).value.line, "alive");
+    const next = stream.next();
+    const operation = write(sandbox);
+    await started.promise;
+    if (action === "refresh") {
+      await sandbox.resume();
+      assert.equal((await sandbox.health()).healthy, true);
+      assert.equal(await handles(), 3); // lifecycle, old proxy, new proxy
+    }
+    if (action === "close") sandbox.close();
+    await disconnected;
+    assert.equal((await next).done, true);
+    sandbox.close();
+    assert.equal(await handles(), 1, "only the old write should still own a proxy");
+    finish.resolve();
+    await operation;
+    await released(sandbox, stream, next, operation);
   }
 
   // A real HTTP error must survive same-turn close and retain its status.
@@ -268,7 +355,7 @@ try {
     await assert.rejects(sandbox.health(), /closed/);
     await released(sandbox, operation);
   }
-  console.log("Native lifecycle ownership passed. All worker handles and sockets returned to zero.");
+  console.log("Native lifecycle and proxy ownership passed. All worker handles and sockets returned to zero.");
 } finally {
   server.closeAllConnections();
   server.close();

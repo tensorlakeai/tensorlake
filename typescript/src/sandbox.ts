@@ -1,6 +1,5 @@
-import { releaseNativeHandle } from "./native-worker-client.js";
 import { SandboxClient, withLifecycleClient } from "./client.js";
-import type { LifecycleOwner } from "./lifecycle-owner.js";
+import { type LifecycleOwner, ProxyOwner } from "./lifecycle-owner.js";
 import {
   type ConnectDesktopOptions,
   Desktop,
@@ -14,9 +13,9 @@ import {
 import { type Traced } from "./traced.js";
 import {
   assembleCommandResult,
-  callNative,
   loadNativeSandboxBinding,
   nativeEventStream,
+  type NativeEmit,
   type NativeSandboxClient,
   type NativeSandboxProxyClient,
 } from "./native-sandbox.js";
@@ -77,7 +76,7 @@ class SandboxProxyConnection {
   baseUrl = "";
   wsHeaders: Record<string, string> = {};
 
-  private nativeProxy: NativeSandboxProxyClient | null = null;
+  private owner: ProxyOwner | null = null;
   private resolveProxyInfo?: (
     identifier: string,
   ) => Promise<Traced<SandboxInfo>>;
@@ -93,17 +92,17 @@ class SandboxProxyConnection {
   constructor(
     private readonly sandbox: Sandbox,
     options: SandboxOptions,
-    owner?: LifecycleOwner,
+    routingOwner?: LifecycleOwner,
   ) {
     const { resolveProxyInfo, nativeClient, ...proxyOptions } = options;
     this.options = proxyOptions;
-    this.router = owner ?? nativeClient;
+    this.router = routingOwner ?? nativeClient;
     this.routingHint = options.routingHint;
     this.optionRoutingHint = options.routingHint;
     this.explicitProxyUrl = options.explicitProxyUrl ?? explicitProxyUrlOverride() ?? undefined;
     this.resolveProxyInfo = resolveProxyInfo;
     if (options.proxyUrl != null) {
-      this.nativeProxy = this.configureProxy(
+      this.owner = this.configureProxy(
         options.proxyUrl,
         options.sandboxId,
         options.routingHint,
@@ -117,7 +116,7 @@ class SandboxProxyConnection {
 
   async ensureResolved(): Promise<void> {
     if (this.closed) throw new SandboxError("Sandbox connection is closed");
-    if (this.nativeProxy != null) {
+    if (this.owner != null) {
       return;
     }
     if (this.resolveProxyInfo == null) {
@@ -156,7 +155,7 @@ class SandboxProxyConnection {
         this.sandbox._setLifecycleIdentifier(info.sandboxId);
         this.sandbox._setName(info.name ?? null);
         this.routingHint = info.routingHint ?? this.optionRoutingHint;
-        this.nativeProxy = this.configureProxy(
+        this.owner = this.configureProxy(
           proxyUrl,
           info.sandboxId,
           this.routingHint,
@@ -193,7 +192,7 @@ class SandboxProxyConnection {
   async seedFromInfo(info: Traced<SandboxInfo>): Promise<void> {
     if (
       this.closed ||
-      this.nativeProxy != null ||
+      this.owner != null ||
       this.resolvePromise != null ||
       (!info.sandboxUrl?.trim() && !this.hasExplicitProxyUrl())
     ) {
@@ -226,8 +225,8 @@ class SandboxProxyConnection {
     );
     this.resolvePromise = null;
     this.routingHint = routingHint;
-    releaseNativeHandle(this.nativeProxy);
-    this.nativeProxy = state.nativeProxy;
+    this.owner?.close();
+    this.owner = state.owner;
     this.baseUrl = state.baseUrl;
     this.wsHeaders = state.wsHeaders;
     this.sandbox.traceId = info.traceId;
@@ -235,23 +234,43 @@ class SandboxProxyConnection {
     this.sandbox._setName(info.name ?? null);
   }
 
-  /** Await proxy resolution and return the Rust-backed proxy client. */
-  async client(): Promise<NativeSandboxProxyClient> {
-    await this.ensureResolved();
+  async request<T>(
+    dispatch: (proxy: NativeSandboxProxyClient) => Promise<T>,
+  ): Promise<T> {
+    // Pin an already resolved proxy in the caller's turn, before close or
+    // a routing refresh can drop this connection's reference.
+    if (!this.owner) await this.ensureResolved();
+    return this.requireOwner().request(dispatch, { sandboxId: this.sandbox.sandboxId });
+  }
+
+  async *stream(
+    start: (proxy: NativeSandboxProxyClient, emit: NativeEmit) => Promise<string>,
+    signal?: AbortSignal,
+  ): AsyncGenerator<Record<string, unknown>> {
+    if (!this.owner) await this.ensureResolved();
+    const owner = this.requireOwner();
+    yield* nativeEventStream(
+      (emit) => owner.stream((proxy) => start(proxy, emit)),
+      { sandboxId: this.sandbox.sandboxId },
+      signal,
+    );
+  }
+
+  private requireOwner(): ProxyOwner {
     if (this.closed) throw new SandboxError("Sandbox connection is closed");
-    if (this.nativeProxy == null) {
+    if (this.owner == null) {
       throw new SandboxError(
         "server response did not include sandbox_url; refusing to derive a proxy URL",
       );
     }
-    return this.nativeProxy;
+    return this.owner;
   }
 
   close(): void {
     this.closed = true;
     this.resolveGeneration += 1;
-    releaseNativeHandle(this.nativeProxy);
-    this.nativeProxy = null;
+    this.owner?.close();
+    this.owner = null;
     this.resolveProxyInfo = undefined;
     this.router = undefined;
   }
@@ -260,11 +279,11 @@ class SandboxProxyConnection {
     proxyUrl: string,
     sandboxId: string,
     routingHint?: string,
-  ): NativeSandboxProxyClient {
+  ): ProxyOwner {
     const state = this.buildProxyState(proxyUrl, sandboxId, routingHint);
     this.baseUrl = state.baseUrl;
     this.wsHeaders = state.wsHeaders;
-    return state.nativeProxy;
+    return state.owner;
   }
 
   private buildProxyState(
@@ -272,7 +291,7 @@ class SandboxProxyConnection {
     sandboxId: string,
     routingHint?: string,
   ): {
-    nativeProxy: NativeSandboxProxyClient;
+    owner: ProxyOwner;
     baseUrl: string;
     wsHeaders: Record<string, string>;
   } {
@@ -322,7 +341,7 @@ class SandboxProxyConnection {
         this.proxyRequestTimeoutSec(),
       );
     }
-    return { nativeProxy, baseUrl, wsHeaders };
+    return { owner: new ProxyOwner(nativeProxy), baseUrl, wsHeaders };
   }
 
   private proxyRequestTimeoutSec(): number | null {
@@ -1311,10 +1330,11 @@ export class Sandbox {
    * Release local proxy and lifecycle clients owned by this handle. The
    * sandbox keeps running. Safe to repeat. Native cleanup runs on the worker.
    *
-   * In-flight lifecycle operations can finish. New proxy and lifecycle
-   * operations are unsupported after close(). Use
-   * Sandbox.connect() for a new handle. For compatibility only, lifecycle
-   * calls temporarily recreate a client and warn. This behavior is deprecated.
+   * In-flight lifecycle operations and dispatched buffered proxy requests can
+   * finish. Active output streams are cancelled. New proxy and lifecycle
+   * operations are unsupported after close(). Use Sandbox.connect() for a
+   * new handle. For compatibility only, lifecycle calls temporarily recreate
+   * a client and warn. This behavior is deprecated.
    */
   close(): void {
     this.proxy.close();
@@ -1374,12 +1394,10 @@ export class Sandbox {
       command_length: command.length,
     });
 
-    const proxy = await this.proxy.client();
-    const { traceId, events, outputTruncated } = await callNative(
-      () => maxOutputBytes === undefined
+    const { traceId, events, outputTruncated } = await this.proxy.request(
+      (proxy) => maxOutputBytes === undefined
         ? proxy.runProcess(JSON.stringify(body))
         : proxy.runProcessWithOutputLimit(JSON.stringify(body), maxOutputBytes),
-      { sandboxId: this.sandboxId },
     );
     const { exitCode, stdout, stderr, reason } = assembleCommandResult(events);
     logSdkTiming("sandbox.run", "complete", opStart, {
@@ -1439,20 +1457,15 @@ export class Sandbox {
       payload.health_check = toSnakeKeys(options.healthCheck);
     }
 
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.startProcess(JSON.stringify(payload)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.startProcess(JSON.stringify(payload)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as ProcessInfo, { traceId });
   }
 
   /** List all processes (running and exited) tracked by the sandbox daemon. */
   async listProcesses(): Promise<Traced<ProcessInfo[]>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(() => proxy.listProcesses(), {
-      sandboxId: this.sandboxId,
-    });
+    const { traceId, json } = await this.proxy.request((proxy) => proxy.listProcesses());
     const parsed = JSON.parse(json) as { processes?: Record<string, unknown>[] };
     const processes = (parsed.processes ?? []).map(
       (p) => fromSnakeKeys(p) as ProcessInfo,
@@ -1480,28 +1493,23 @@ export class Sandbox {
 
   /** Get current status and metadata for a process. `process` is a PID or process name given on creation. */
   async getProcess(process: number | string): Promise<Traced<ProcessInfo>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.getProcess(String(process)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.getProcess(String(process)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as ProcessInfo, { traceId });
   }
 
   /** Send SIGKILL to a process (or stop a managed process). `process` is a PID or process name given on creation. */
   async killProcess(process: number | string): Promise<void> {
-    const proxy = await this.proxy.client();
-    await callNative(() => proxy.killProcess(String(process)), {
-      sandboxId: this.sandboxId,
-    });
+    await this.proxy.request(
+      (proxy) => proxy.killProcess(String(process)),
+    );
   }
 
   /** Restart a managed process. `process` is a PID or process name given on creation. */
   async restartProcess(process: number | string): Promise<Traced<ProcessInfo>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.restartProcess(String(process)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.restartProcess(String(process)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as ProcessInfo, { traceId });
   }
@@ -1511,10 +1519,8 @@ export class Sandbox {
     process: number | string,
     signal: number,
   ): Promise<Traced<SendSignalResponse>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.sendSignal(String(process), signal),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.sendSignal(String(process), signal),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as SendSignalResponse, {
       traceId,
@@ -1525,46 +1531,38 @@ export class Sandbox {
 
   /** Write bytes to a process's stdin (must be started with `stdinMode: StdinMode.PIPE`). `process` is a PID or process name given on creation. */
   async writeStdin(process: number | string, data: Uint8Array): Promise<void> {
-    const proxy = await this.proxy.client();
-    await callNative(() => proxy.writeStdin(String(process), Buffer.from(data)), {
-      sandboxId: this.sandboxId,
-    });
+    await this.proxy.request(
+      (proxy) => proxy.writeStdin(String(process), Buffer.from(data)),
+    );
   }
 
   /** Close a process's stdin pipe, signalling EOF. `process` is a PID or process name given on creation. */
   async closeStdin(process: number | string): Promise<void> {
-    const proxy = await this.proxy.client();
-    await callNative(() => proxy.closeStdin(String(process)), {
-      sandboxId: this.sandboxId,
-    });
+    await this.proxy.request(
+      (proxy) => proxy.closeStdin(String(process)),
+    );
   }
 
   /** Return all captured stdout lines produced so far. `process` is a PID or process name given on creation. */
   async getStdout(process: number | string): Promise<Traced<OutputResponse>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.getStdout(String(process)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.getStdout(String(process)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as OutputResponse, { traceId });
   }
 
   /** Return all captured stderr lines produced so far. `process` is a PID or process name given on creation. */
   async getStderr(process: number | string): Promise<Traced<OutputResponse>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.getStderr(String(process)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.getStderr(String(process)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as OutputResponse, { traceId });
   }
 
   /** Return all captured stdout+stderr lines produced so far. `process` is a PID or process name given on creation. */
   async getOutput(process: number | string): Promise<Traced<OutputResponse>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.getOutput(String(process)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.getOutput(String(process)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as OutputResponse, { traceId });
   }
@@ -1576,10 +1574,8 @@ export class Sandbox {
     process: number | string,
     options?: { signal?: AbortSignal },
   ): AsyncIterable<OutputEvent> {
-    const proxy = await this.proxy.client();
-    for await (const raw of nativeEventStream(
-      (emit) => proxy.followStdout(String(process), emit),
-      { sandboxId: this.sandboxId },
+    for await (const raw of this.proxy.stream(
+      (proxy, emit) => proxy.followStdout(String(process), emit),
       options?.signal,
     )) {
       yield fromSnakeKeys(raw) as OutputEvent;
@@ -1591,10 +1587,8 @@ export class Sandbox {
     process: number | string,
     options?: { signal?: AbortSignal },
   ): AsyncIterable<OutputEvent> {
-    const proxy = await this.proxy.client();
-    for await (const raw of nativeEventStream(
-      (emit) => proxy.followStderr(String(process), emit),
-      { sandboxId: this.sandboxId },
+    for await (const raw of this.proxy.stream(
+      (proxy, emit) => proxy.followStderr(String(process), emit),
       options?.signal,
     )) {
       yield fromSnakeKeys(raw) as OutputEvent;
@@ -1606,10 +1600,8 @@ export class Sandbox {
     process: number | string,
     options?: { signal?: AbortSignal },
   ): AsyncIterable<OutputEvent> {
-    const proxy = await this.proxy.client();
-    for await (const raw of nativeEventStream(
-      (emit) => proxy.followOutput(String(process), emit),
-      { sandboxId: this.sandboxId },
+    for await (const raw of this.proxy.stream(
+      (proxy, emit) => proxy.followOutput(String(process), emit),
       options?.signal,
     )) {
       yield fromSnakeKeys(raw) as OutputEvent;
@@ -1620,33 +1612,25 @@ export class Sandbox {
 
   /** Read a file from the sandbox and return its raw bytes. */
   async readFile(path: string): Promise<Traced<Uint8Array>> {
-    const proxy = await this.proxy.client();
-    const { traceId, data } = await callNative(() => proxy.readFile(path), {
-      sandboxId: this.sandboxId,
-    });
+    const { traceId, data } = await this.proxy.request((proxy) => proxy.readFile(path));
     return Object.assign(Uint8Array.from(data), { traceId });
   }
 
   /** Write raw bytes to a file in the sandbox, creating it if it does not exist. */
   async writeFile(path: string, content: Uint8Array): Promise<void> {
-    const proxy = await this.proxy.client();
-    await callNative(() => proxy.writeFile(path, Buffer.from(content)), {
-      sandboxId: this.sandboxId,
-    });
+    await this.proxy.request(
+      (proxy) => proxy.writeFile(path, Buffer.from(content)),
+    );
   }
 
   /** Delete a file from the sandbox. */
   async deleteFile(path: string): Promise<void> {
-    const proxy = await this.proxy.client();
-    await callNative(() => proxy.deleteFile(path), { sandboxId: this.sandboxId });
+    await this.proxy.request((proxy) => proxy.deleteFile(path));
   }
 
   /** List the contents of a directory in the sandbox. */
   async listDirectory(path: string): Promise<Traced<ListDirectoryResponse>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(() => proxy.listDirectory(path), {
-      sandboxId: this.sandboxId,
-    });
+    const { traceId, json } = await this.proxy.request((proxy) => proxy.listDirectory(path));
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as ListDirectoryResponse, {
       traceId,
     });
@@ -1667,10 +1651,8 @@ export class Sandbox {
     if (options.env != null) payload.env = options.env;
     if (options.workingDir != null) payload.working_dir = options.workingDir;
 
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.createPtySession(JSON.stringify(payload)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.createPtySession(JSON.stringify(payload)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as PtySessionInfo, { traceId });
   }
@@ -1683,8 +1665,7 @@ export class Sandbox {
       return await this.connectPty(session.sessionId, session.token, { onData, onExit });
     } catch (error) {
       try {
-        const proxy = await this.proxy.client();
-        await proxy.deletePtySession(session.sessionId);
+        await this.proxy.request((proxy) => proxy.deletePtySession(session.sessionId));
       } catch {}
       throw error;
     }
@@ -1706,8 +1687,7 @@ export class Sandbox {
         "X-PTY-Token": token,
       },
       killSession: async () => {
-        const proxy = await this.proxy.client();
-        await proxy.deletePtySession(sessionId);
+        await this.proxy.request((proxy) => proxy.deletePtySession(sessionId));
       },
     });
 
@@ -1827,19 +1807,13 @@ export class Sandbox {
 
   /** Check the sandbox daemon health. */
   async health(): Promise<Traced<HealthResponse>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(() => proxy.health(), {
-      sandboxId: this.sandboxId,
-    });
+    const { traceId, json } = await this.proxy.request((proxy) => proxy.health());
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as HealthResponse, { traceId });
   }
 
   /** Get sandbox daemon info (version, uptime, process counts). */
   async daemonInfo(): Promise<Traced<DaemonInfo>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(() => proxy.info(), {
-      sandboxId: this.sandboxId,
-    });
+    const { traceId, json } = await this.proxy.request((proxy) => proxy.info());
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as DaemonInfo, { traceId });
   }
 }

@@ -26,7 +26,10 @@ when you want to delete the remote sandbox.
 
 Lifecycle operations already in progress keep their connection until they
 settle. For example, closing a handle while a checkpoint is running still
-allows the checkpoint to poll for snapshot readiness.
+allows the checkpoint to poll for snapshot readiness. Buffered proxy requests
+already dispatched to the worker, such as a file write, can also finish.
+Closing the handle cancels live output streams immediately, even while a
+write is pending.
 
 Both proxy and lifecycle operations are unsupported after `close()`. Save
 `sandbox.sandboxId` and use `await Sandbox.connect({ sandboxId })` for further

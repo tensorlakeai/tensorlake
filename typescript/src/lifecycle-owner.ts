@@ -3,8 +3,10 @@ import {
   callNative,
   type NativeErrorContext,
   type NativeSandboxClient,
+  type NativeSandboxProxyClient,
 } from "./native-sandbox.js";
 import { releaseNativeHandle } from "./native-worker-client.js";
+import { cancelNativeCall, type NativeCall } from "./native-worker-protocol.js";
 
 interface SharedClient<Client extends object = object> {
   native: Client;
@@ -78,5 +80,32 @@ export class LifecycleOwner extends NativeClientOwner<NativeSandboxClient> {
   // This only creates a lazy descriptor in the calling isolate.
   connectProxy(...args: Parameters<NativeSandboxClient["connectProxy"]>) {
     return this.requireOpen().native.connectProxy(...args);
+  }
+}
+
+/** Buffered requests pin their proxy. Live output streams end on close. */
+export class ProxyOwner extends NativeClientOwner<NativeSandboxProxyClient> {
+  private streams?: Set<NativeCall<string>>;
+
+  stream(
+    start: (proxy: NativeSandboxProxyClient) => NativeCall<string>,
+  ): NativeCall<string> {
+    // Preserve the original promise's cancellation hook for nativeEventStream.
+    const call = start(this.requireOpen().native);
+    const streams = (this.streams ??= new Set());
+    streams.add(call);
+    const forget = () => streams.delete(call);
+    void call.then(forget, forget);
+    return call;
+  }
+
+  override close(): void {
+    // Worker release normally cancels streams. If buffered requests defer
+    // release, cancel the streams now, even if a write is stalled.
+    if (this.streams && this.requireOpen().references > 1) {
+      for (const stream of this.streams) stream[cancelNativeCall]?.();
+    }
+    this.streams = undefined;
+    super.close();
   }
 }
