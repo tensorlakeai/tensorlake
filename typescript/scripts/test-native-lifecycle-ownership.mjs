@@ -7,6 +7,7 @@ import { setImmediate as tick } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { MessageChannel } from "node:worker_threads";
 import { build } from "esbuild";
+import { WebSocketServer } from "ws";
 
 // Add a barrier only to a disposable copy of the real worker. Messages from
 // the same port are ordered, so the count includes every preceding release.
@@ -28,7 +29,7 @@ await build({
 });
 const { configureNativeWorker } = await import(pathToFileURL(configure).href);
 configureNativeWorker(() => worker);
-const { Sandbox, SandboxClient, RepositoryClient, UsageClient } = await import("../dist/index.js");
+const { APIClient, FilesystemAPIError, Sandbox, SandboxClient, RepositoryClient, UsageClient } = await import("../dist/index.js");
 
 async function handles() {
   const { port1, port2 } = new MessageChannel();
@@ -203,6 +204,68 @@ try {
     finish.resolve();
     await operation;
     await released(sandbox, stream, next, operation);
+  }
+
+  // The POST has reached the server when the parent closes. The PTY must
+  // still attach and support kill, or roll back the allocation on failure.
+  for (const accept of [true, false]) {
+    const sandbox = await connect();
+    const ws = new WebSocketServer({ noServer: true });
+    const ready = Promise.withResolvers();
+    server.once("upgrade", (req, socket, head) => {
+      assert.equal(req.url, "/api/v1/pty/sess/ws");
+      assert.equal(req.headers["x-pty-token"], "secret");
+      if (!accept) {
+        socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      ws.handleUpgrade(req, socket, head, client => {
+        client.once("message", data => ready.resolve(data));
+      });
+    });
+    script({ session_id: "sess", token: "secret" }, (req, res) => {
+      assert.equal(req.url, "/api/v1/pty/sess");
+      res.end("{}");
+    });
+    onRequest = index => { if (index === 1) sandbox.close(); };
+    const operation = sandbox.createPty({ command: "sh" });
+    if (accept) {
+      const pty = await operation;
+      assert.deepEqual(await ready.promise, Buffer.from([2]));
+      await pty.kill();
+      pty.disconnect();
+      retained.push(pty);
+    } else {
+      await assert.rejects(operation, /403/);
+    }
+    ws.close();
+    assert.deepEqual(requests, ["POST", "DELETE"]);
+    await assert.rejects(sandbox.createPty({ command: "sh" }), /closed/);
+    await released(sandbox, operation);
+  }
+
+  // Retain every original error and its traceback through the release checks.
+  {
+    const client = new APIClient(options);
+    const errors = [];
+    script(...Array(30).fill(denied));
+    for (let i = 0; i < 30; i++) {
+      await assert.rejects(client.listFileSystems(), error => {
+        errors.push(error);
+        return error instanceof FilesystemAPIError && error.statusCode === 403;
+      });
+    }
+    assert.equal(errors.length, 30);
+    assert.equal(requests.length, 30);
+    await released(client, errors);
+    const token = Buffer.from(JSON.stringify({ iss: "project_123" })).toString("base64url");
+    script({
+      token: "header." + token + ".signature", tokenType: "bearer",
+      expiresAt: "2099-01-01T00:00:00Z", gitUsername: "test", repoPattern: "*", scopes: [],
+    }, { project: "project_123", repos: [] });
+    assert.deepEqual(await client.listFileSystems(), []);
+    client.close();
+    await released(client);
   }
 
   // A real HTTP error must survive same-turn close and retain its status.

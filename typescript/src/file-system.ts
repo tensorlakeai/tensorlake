@@ -1,5 +1,5 @@
 import type { FileSystem } from "./cloud-models.js";
-import { FilesystemClient } from "./filesystem.js";
+import { createFilesystemName, withFilesystemClient } from "./filesystem.js";
 
 /**
  * Compatibility helpers for Artifact Storage filesystems.
@@ -16,17 +16,17 @@ import { FilesystemClient } from "./filesystem.js";
 
 /** Register a new file system for the current project. */
 export async function createFileSystem(
-    name: string,
+  name: string,
   description?: string,
   options: { region?: string } = {},
 ): Promise<FileSystem> {
   if (typeof name !== "string" || name.length === 0) {
     throw new TypeError("name must be a non-empty string");
   }
-  const filesystem = await new FilesystemClient().create(name, options);
+  const created = await createFilesystemName({}, name, options);
   return {
-    id: filesystem.name,
-    name: filesystem.name,
+    id: created,
+    name: created,
     description,
     status: "ready",
   };
@@ -34,7 +34,7 @@ export async function createFileSystem(
 
 /** List all registered file systems for the current project. */
 export async function listFileSystems(): Promise<FileSystem[]> {
-  const filesystems = await new FilesystemClient().list();
+  const filesystems = await withFilesystemClient({}, (client) => client.list());
   return filesystems.map((filesystem) => ({
     id: filesystem.name,
     name: filesystem.name,
@@ -49,5 +49,5 @@ export async function deleteFileSystem(
   if (typeof fileSystemId !== "string" || fileSystemId.length === 0) {
     throw new TypeError("fileSystemId must be a non-empty string");
   }
-  await new FilesystemClient().delete(fileSystemId);
+  await withFilesystemClient({}, (client) => client.delete(fileSystemId));
 }

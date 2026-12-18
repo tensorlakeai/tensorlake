@@ -24,6 +24,7 @@
  */
 
 import { randomBytes } from "node:crypto";
+import { NativeClientOwner } from "./lifecycle-owner.js";
 import { MountCli } from "./mount-cli.js";
 import * as defaults from "./defaults.js";
 import {
@@ -99,11 +100,13 @@ function translateNativeError(error: unknown, notFound?: FilesystemError): Error
 }
 
 async function callNative<T>(
+  target: FilesystemClient | Filesystem,
   fn: () => Promise<T>,
   notFound?: FilesystemError,
 ): Promise<T> {
   try {
-    return await fn();
+    const owner = owners.get(target);
+    return await (owner ? owner.requestRaw(fn) : fn());
   } catch (error) {
     throw translateNativeError(error, notFound);
   }
@@ -167,6 +170,38 @@ class FsCli extends MountCli {
   }
 }
 
+// Keep ownership private to this module. Injected clients remain caller-owned.
+const owners = new WeakMap<FilesystemClient | Filesystem, NativeClientOwner<NativeRepositoryClient>>();
+
+/** Run a compatibility operation without retaining its temporary transport. */
+export async function withFilesystemClient<T>(
+  options: FilesystemClientOptions,
+  operation: (client: FilesystemClient) => Promise<T>,
+): Promise<T> {
+  const client = new FilesystemClient(options);
+  try {
+    return await operation(client);
+  } finally {
+    owners.get(client)?.close();
+  }
+}
+
+/** Compatibility creates return metadata, so consume the handle here. */
+export async function createFilesystemName(
+  options: FilesystemClientOptions,
+  name: string,
+  createOptions: { region?: string },
+): Promise<string> {
+  return withFilesystemClient(options, async (client) => {
+    const filesystem = await client.create(name, createOptions);
+    try {
+      return filesystem.name;
+    } finally {
+      owners.get(filesystem)?.close();
+    }
+  });
+}
+
 /** Manages the filesystems of one Tensorlake project. */
 export class FilesystemClient {
   private readonly native: NativeRepositoryClient;
@@ -209,6 +244,7 @@ export class FilesystemClient {
         `tensorlake-typescript-sdk/${defaults.SDK_VERSION}`,
         null,
       );
+      owners.set(this, new NativeClientOwner(this.native));
     }
     const envOverrides: Record<string, string> = {
       TENSORLAKE_API_KEY: token,
@@ -240,7 +276,7 @@ export class FilesystemClient {
         "region must be a nonempty string without surrounding whitespace",
       );
     }
-    const raw = await callNative(() => region === undefined
+    const raw = await callNative(this, () => region === undefined
       ? this.native.createFilesystem(name)
       : this.native.createFilesystem(name, region));
     // The binding reports the effective default branch; it differs from
@@ -271,6 +307,7 @@ export class FilesystemClient {
       );
     }
     await callNative(
+      this,
       () =>
         this.native.forkFilesystem(
           name,
@@ -285,6 +322,7 @@ export class FilesystemClient {
   /** Return a handle to an existing filesystem (verifies it exists). */
   async get(name: string): Promise<Filesystem> {
     const traced = await callNative(
+      this,
       () => this.native.filesystemMeta(name),
       new FilesystemNotFoundError(name),
     );
@@ -306,7 +344,7 @@ export class FilesystemClient {
 
   /** List all filesystems in the project. */
   async list(): Promise<FilesystemInfo[]> {
-    const traced = await callNative(() => this.native.listFilesystems());
+    const traced = await callNative(this, () => this.native.listFilesystems());
     const page = JSON.parse(traced.json) as {
       repos?: Array<Record<string, unknown>>;
     };
@@ -321,6 +359,7 @@ export class FilesystemClient {
   /** Permanently delete a filesystem and all its snapshots. */
   async delete(name: string): Promise<void> {
     await callNative(
+      this,
       () => this.native.deleteFilesystem(name),
       new FilesystemNotFoundError(name),
     );
@@ -386,6 +425,9 @@ export class Filesystem {
   ) {
     this.client = client;
     this.native = native;
+    // A returned filesystem can outlive the client that looked it up.
+    const owner = owners.get(client);
+    if (owner) owners.set(this, new NativeClientOwner(owner));
     this.cli = cli;
     this.name = name;
     this.defaultBranch = defaultBranch;
@@ -399,6 +441,7 @@ export class Filesystem {
   private async branch(): Promise<string> {
     if (!this.defaultBranch) {
       const traced = await callNative(
+        this,
         () => this.native.filesystemMeta(this.name),
         new FilesystemNotFoundError(this.name),
       );
@@ -479,6 +522,7 @@ export class Filesystem {
       message || `write ${writes.length} local file(s) via SDK`;
     const branch = await this.branch();
     const traced = await callNative(
+      this,
       () =>
         this.native.pushFilesystemPaths(
           this.name,
@@ -551,6 +595,7 @@ export class Filesystem {
   ): Promise<FilesystemVersion> {
     const branch = await this.branch();
     const traced = await callNative(
+      this,
       () =>
         this.native.pushFilesystemFiles(
           this.name,
@@ -602,6 +647,7 @@ export class Filesystem {
   async snapshot(message = "snapshot via SDK"): Promise<FilesystemSnapshot> {
     const resolvedMessage = message || "snapshot via SDK";
     const traced = await callNative(
+      this,
       () =>
         this.native.retainFilesystemSnapshot(
           this.name,
@@ -623,6 +669,7 @@ export class Filesystem {
   /** List explicitly retained snapshots without reading filesystem contents. */
   async listSnapshots(): Promise<FilesystemSnapshotInfo[]> {
     const traced = await callNative(
+      this,
       () => this.native.listFilesystemSnapshots(this.name),
       new FilesystemNotFoundError(this.name),
     );
@@ -643,6 +690,7 @@ export class Filesystem {
   /** Delete one permanent retention point; shared/head-reachable bytes remain. */
   async deleteSnapshot(snapshot: string): Promise<void> {
     await callNative(
+      this,
       () => this.native.deleteFilesystemSnapshot(this.name, snapshot),
       new FilesystemNotFoundError(this.name),
     );
@@ -683,6 +731,7 @@ export class Filesystem {
     }
     const resolvedVersion = options.version || (await this.branch());
     const traced = await callNative(
+      this,
       () =>
         this.native.readFilesystemFile(
           this.name,
@@ -726,6 +775,7 @@ export class Filesystem {
   async listFiles(dirPath = "", version?: string): Promise<FileEntry[]> {
     const resolvedVersion = version || (await this.branch());
     const traced = await callNative(
+      this,
       () => this.native.listFilesystemTree(this.name, dirPath, resolvedVersion),
       new FileNotFoundInFilesystemError(this.name, dirPath || "/"),
     );
@@ -740,6 +790,7 @@ export class Filesystem {
   /** Remote status: identity plus the current native version. */
   async status(): Promise<FilesystemStatus> {
     const metaTraced = await callNative(
+      this,
       () => this.native.filesystemMeta(this.name),
       new FilesystemNotFoundError(this.name),
     );
@@ -751,7 +802,7 @@ export class Filesystem {
     try {
       // A 404 here means "no such ref yet" (an empty filesystem), so it is
       // deliberately NOT mapped to FilesystemNotFoundError.
-      const refTraced = await callNative(() =>
+      const refTraced = await callNative(this, () =>
         this.native.filesystemRefStatus(this.name, defaultBranch),
       );
       const ref = JSON.parse(refTraced.json) as Record<string, unknown>;

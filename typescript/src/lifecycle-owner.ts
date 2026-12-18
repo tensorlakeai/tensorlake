@@ -43,14 +43,19 @@ export class NativeClientOwner<Client extends object> {
    * Rust may first poll the N-API future after the worker processes close.
    * Retain the descriptor before dispatch, even for a single HTTP request.
    */
-  async request<T>(
+  request<T>(
     dispatch: (native: Client) => Promise<T>,
     context?: NativeErrorContext,
   ): Promise<T> {
+    return this.requestRaw((native) => callNative(() => dispatch(native), context));
+  }
+
+  /** For SDKs with their own native error translation, such as filesystems. */
+  async requestRaw<T>(dispatch: (native: Client) => Promise<T>): Promise<T> {
     const shared = this.requireOpen();
     shared.references++;
     try {
-      return await callNative(() => dispatch(shared.native), context);
+      return await dispatch(shared.native);
     } finally {
       release(shared);
     }

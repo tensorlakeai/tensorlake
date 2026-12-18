@@ -72,6 +72,12 @@ import WebSocket, { type RawData } from "ws";
 // Direct construction and proxy-only handles keep their existing semantics.
 export const routingClient = Symbol("routingClient");
 
+interface PtyRoute {
+  owner: ProxyOwner;
+  baseUrl: string;
+  wsHeaders: Record<string, string>;
+}
+
 class SandboxProxyConnection {
   baseUrl = "";
   wsHeaders: Record<string, string> = {};
@@ -243,6 +249,17 @@ class SandboxProxyConnection {
     return this.requireOwner().request(dispatch, { sandboxId: this.sandbox.sandboxId });
   }
 
+  async withPtyRoute<T>(operation: (route: PtyRoute) => Promise<T>): Promise<T> {
+    if (!this.owner) await this.ensureResolved();
+    // Capture routing and transport together before the allocation POST.
+    const owner = new ProxyOwner(this.requireOwner());
+    try {
+      return await operation({ owner, baseUrl: this.baseUrl, wsHeaders: this.wsHeaders });
+    } finally {
+      owner.close();
+    }
+  }
+
   async *stream(
     start: (proxy: NativeSandboxProxyClient, emit: NativeEmit) => Promise<string>,
     signal?: AbortSignal,
@@ -390,6 +407,14 @@ export interface CreatePtyOptions
   extends CreatePtySessionOptions,
     PtyConnectionOptions {}
 
+// A connected PTY can still kill its session after the sandbox handle closes.
+const ptyOwners = new WeakMap<Pty, ProxyOwner>();
+
+function releasePtyOwner(pty: Pty): void {
+  ptyOwners.get(pty)?.close();
+  ptyOwners.delete(pty);
+}
+
 export class Pty {
   readonly sessionId: string;
   readonly token: string;
@@ -489,6 +514,7 @@ export class Pty {
           : String(reason);
 
         if (this.socket === socket) {
+          releasePtyOwner(this);
           this.socket = null;
         }
         this.connectPromise = null;
@@ -559,7 +585,10 @@ export class Pty {
   }
 
   async kill(): Promise<void> {
-    await this.killSession();
+    const owner = ptyOwners.get(this);
+    if (!owner) return this.killSession();
+    await owner.request((proxy) => proxy.deletePtySession(this.sessionId));
+    releasePtyOwner(this);
   }
 
   private requireOpenSocket(): WebSocket {
@@ -572,6 +601,7 @@ export class Pty {
   private finishWait(exitCode: number): void {
     if (this.waitSettled) return;
     this.waitSettled = true;
+    releasePtyOwner(this);
     this.exitCode = exitCode;
     for (const handler of this.exitHandlers) {
       handler(exitCode);
@@ -584,6 +614,18 @@ export class Pty {
     this.waitSettled = true;
     this.rejectWait(error);
   }
+}
+
+function ptyWebSocketUrl(baseUrl: string, sessionId: string): string {
+  let wsBase: string;
+  if (baseUrl.startsWith("https://")) {
+    wsBase = "wss://" + baseUrl.slice(8);
+  } else if (baseUrl.startsWith("http://")) {
+    wsBase = "ws://" + baseUrl.slice(7);
+  } else {
+    wsBase = baseUrl;
+  }
+  return `${wsBase}/api/v1/pty/${sessionId}/ws`;
 }
 
 function normalizePtyMessage(message: RawData): Buffer {
@@ -1642,6 +1684,13 @@ export class Sandbox {
   async createPtySession(
     options: CreatePtySessionOptions,
   ): Promise<Traced<PtySessionInfo>> {
+    return this.proxy.withPtyRoute((route) => this.allocatePty(route, options));
+  }
+
+  private async allocatePty(
+    route: PtyRoute,
+    options: CreatePtySessionOptions,
+  ): Promise<Traced<PtySessionInfo>> {
     const payload: Record<string, unknown> = {
       command: options.command,
       rows: options.rows ?? 24,
@@ -1651,24 +1700,25 @@ export class Sandbox {
     if (options.env != null) payload.env = options.env;
     if (options.workingDir != null) payload.working_dir = options.workingDir;
 
-    const { traceId, json } = await this.proxy.request(
+    const { traceId, json } = await route.owner.request(
       (proxy) => proxy.createPtySession(JSON.stringify(payload)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as PtySessionInfo, { traceId });
   }
 
-  /** Create a PTY session and connect to it immediately. Cleans up the session if the WebSocket connection fails. */
+  /** Create a PTY session and connect to it immediately. Roll back allocation if attachment fails. */
   async createPty(options: CreatePtyOptions): Promise<Pty> {
-    const { onData, onExit, ...createOptions } = options;
-    const session = await this.createPtySession(createOptions);
-    try {
-      return await this.connectPty(session.sessionId, session.token, { onData, onExit });
-    } catch (error) {
+    return this.proxy.withPtyRoute(async (route) => {
+      const session = await this.allocatePty(route, options);
       try {
-        await this.proxy.request((proxy) => proxy.deletePtySession(session.sessionId));
-      } catch {}
-      throw error;
-    }
+        return await this.attachPty(route, session.sessionId, session.token, options);
+      } catch (error) {
+        try {
+          await route.owner.request((proxy) => proxy.deletePtySession(session.sessionId));
+        } catch {}
+        throw error;
+      }
+    });
   }
 
   /** Attach to an existing PTY session by ID and token and return a connected `Pty` handle. */
@@ -1677,29 +1727,35 @@ export class Sandbox {
     token: string,
     options?: PtyConnectionOptions,
   ): Promise<Pty> {
-    await this.proxy.ensureResolved();
+    return this.proxy.withPtyRoute((route) => this.attachPty(route, sessionId, token, options));
+  }
+
+  private async attachPty(
+    route: PtyRoute,
+    sessionId: string,
+    token: string,
+    options?: PtyConnectionOptions,
+  ): Promise<Pty> {
     const pty = new Pty({
       sessionId,
       token,
-      wsUrl: this.ptyWsUrl(sessionId),
-      wsHeaders: {
-        ...this.wsHeaders,
-        "X-PTY-Token": token,
-      },
+      wsUrl: ptyWebSocketUrl(route.baseUrl, sessionId),
+      wsHeaders: { ...route.wsHeaders, "X-PTY-Token": token },
       killSession: async () => {
         await this.proxy.request((proxy) => proxy.deletePtySession(sessionId));
       },
     });
 
-    if (options?.onData) {
-      pty.onData(options.onData);
+    if (options?.onData) pty.onData(options.onData);
+    if (options?.onExit) pty.onExit(options.onExit);
+    ptyOwners.set(pty, new ProxyOwner(route.owner));
+    try {
+      return await pty.connect();
+    } catch (error) {
+      releasePtyOwner(pty);
+      pty.disconnect();
+      throw error;
     }
-    if (options?.onExit) {
-      pty.onExit(options.onExit);
-    }
-
-    await pty.connect();
-    return pty;
   }
 
   /** Open a TCP tunnel to a port inside the sandbox and return the local listener. */
@@ -1792,15 +1848,7 @@ export class Sandbox {
    * header instead.
    */
   ptyWsUrl(sessionId: string): string {
-    let wsBase: string;
-    if (this.baseUrl.startsWith("https://")) {
-      wsBase = "wss://" + this.baseUrl.slice(8);
-    } else if (this.baseUrl.startsWith("http://")) {
-      wsBase = "ws://" + this.baseUrl.slice(7);
-    } else {
-      wsBase = this.baseUrl;
-    }
-    return `${wsBase}/api/v1/pty/${sessionId}/ws`;
+    return ptyWebSocketUrl(this.baseUrl, sessionId);
   }
 
   // --- Health ---
