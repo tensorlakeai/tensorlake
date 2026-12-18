@@ -1310,6 +1310,14 @@ impl CloudSandboxClient {
         })
     }
 
+    /// Share the HTTP pool while giving each Python handle its own close state.
+    fn __copy__(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            api_url: self.api_url.clone(),
+        }
+    }
+
     fn close(&self) {
         self.client.close();
     }

@@ -11,7 +11,7 @@ import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from tensorlake.sandbox import AsyncSandbox, Sandbox, SandboxClient
+from tensorlake.sandbox import AsyncSandbox, AsyncSandboxClient, Sandbox, SandboxClient
 from tensorlake.sandbox.exceptions import RemoteAPIError, SandboxError
 
 
@@ -21,6 +21,10 @@ class TestAutoResumeTransport(unittest.TestCase):
         self.flag = True
         self.status = "running"
         self.legacy = False
+        self.delete_status = 403
+        self.lookup_started = threading.Event()
+        self.continue_lookup = threading.Event()
+        self.continue_lookup.set()
         test = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -35,7 +39,13 @@ class TestAutoResumeTransport(unittest.TestCase):
                 code = 200
                 payload = {}
                 if self.command == "DELETE":
-                    code = 403
+                    code = test.delete_status
+                elif path.endswith("/snapshots"):
+                    payload = {"snapshots": []}
+                elif path.endswith("/logs"):
+                    payload = {"logs": []}
+                elif path.endswith("/processes"):
+                    payload = {"processes": []}
                 elif path.endswith("/resume"):
                     test.status = "running"
                 elif path.endswith("/suspend"):
@@ -50,6 +60,9 @@ class TestAutoResumeTransport(unittest.TestCase):
                     test.flag = body.get("auto_resume", True)
                     payload = {"sandbox_id": "sbx-1", "status": "running"}
                 else:
+                    if path.endswith("/parked-agent"):
+                        test.lookup_started.set()
+                        test.continue_lookup.wait(5)
                     if self.command == "PATCH":
                         test.flag = body.get("auto_resume", test.flag)
                     payload = {
@@ -81,9 +94,73 @@ class TestAutoResumeTransport(unittest.TestCase):
         self.thread.start()
 
     def tearDown(self):
+        self.continue_lookup.set()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=5)
+
+    def test_parent_can_close_before_owned_sandbox(self):
+        self.delete_status = 200
+        options = dict(api_url=self.url, api_key="test", _internal=True)
+        with SandboxClient(**options) as client:
+            sandbox = client.create_and_connect(proxy_url=self.url)
+            pending = client.create(wait=False)
+        with sandbox:
+            self.assertEqual(sandbox.status, "running")
+        pending.ready().close()
+        self.assertEqual(pending.status().status, "running")
+
+        async def run():
+            async with AsyncSandboxClient(**options) as client:
+                sandbox = await client.create_and_connect(proxy_url=self.url)
+                pending = await client.create(wait=False)
+            async with sandbox:
+                self.assertEqual(await sandbox.status(), "running")
+            (await pending.ready()).close()
+            self.assertEqual((await pending.status()).status, "running")
+
+        asyncio.run(run())
+        self.assertEqual(sum(m == "DELETE" for m, _, _ in self.requests), 2)
+
+    def test_automatic_termination_after_close_ignores_warning_filters(self):
+        self.delete_status = 200
+        options = dict(api_url=self.url, api_key="test", proxy_url=self.url)
+
+        async def run():
+            async with await AsyncSandbox.create(**options) as sandbox:
+                sandbox.close()
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            with Sandbox.create(**options) as sandbox:
+                sandbox.close()
+            asyncio.run(run())
+        self.assertEqual(sum(m == "DELETE" for m, _, _ in self.requests), 2)
+
+    def test_async_close_during_name_resolution(self):
+        async def run(operation, endpoint):
+            self.lookup_started.clear()
+            self.continue_lookup.clear()
+            sandbox = await AsyncSandbox.connect(
+                "parked-agent", api_url=self.url, api_key="test", proxy_url=self.url
+            )
+            task = asyncio.create_task(getattr(sandbox, operation)())
+            try:
+                self.assertTrue(await asyncio.to_thread(self.lookup_started.wait, 3))
+                sandbox.close()
+            finally:
+                self.continue_lookup.set()
+            await task
+            self.assertTrue(self.requests[-1][1].endswith(f"/sbx-1/{endpoint}"))
+            self.assertIsNone(sandbox._lifecycle_client)
+
+        for operation, endpoint in [
+            ("get_logs", "logs"),
+            ("list_snapshots", "snapshots"),
+            ("list_log_processes", "processes"),
+        ]:
+            with self.subTest(operation=operation):
+                asyncio.run(run(operation, endpoint))
 
     def test_close_releases_owned_clients_and_warns_on_legacy_reuse(self):
         sandbox = Sandbox.get_or_create(

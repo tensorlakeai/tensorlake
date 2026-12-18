@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 from tensorlake._tracing import USER_AGENT, Traced, TracedIterator
 
 from . import _defaults
+from ._handle import _fork_lifecycle_client
 from ._resize import resize_resources, validate_resize_wait
 from .exceptions import (
     PoolInUseError,
@@ -868,7 +869,7 @@ class SandboxClient:
         pending = PendingSandbox.model_validate_json(response_json)
         pending.trace_id = trace_id
         return pending._bind(
-            self,
+            _fork_lifecycle_client(self),
             proxy_url=proxy_url,
             request_timeout=request_timeout,
             requested_name=name,
@@ -942,7 +943,6 @@ class SandboxClient:
             )
             sandbox._sandbox_id = sandbox_id
             sandbox._owns_sandbox = owns_sandbox
-            sandbox._lifecycle_client = self
             sandbox._trace_id = trace_id or observed.trace_id
             sandbox._cached_info = observed.value
             if observed.name is None and requested_name is not None:
@@ -1055,6 +1055,9 @@ class SandboxClient:
             if _rust_status_code(e) == 404:
                 raise SandboxNotFoundError(sandbox_id) from None
             _raise_as_sandbox_error(e)
+        finally:
+            if client is not self:
+                client.close()
 
     def get(self, sandbox_id: str) -> Traced[SandboxInfo]:
         """Get information about a sandbox.
@@ -2201,7 +2204,7 @@ class SandboxClient:
             _proxy_rust_client=proxy_rust_client,
             _explicit_proxy_url=explicit_proxy_url,
         )
-        sandbox._lifecycle_client = self
+        sandbox._lifecycle_client = _fork_lifecycle_client(self)
         if info is not None:
             sandbox._sandbox_id = info.sandbox_id
             sandbox._trace_id = info.trace_id
@@ -2346,92 +2349,97 @@ class SandboxClient:
             )
         )
         request_client = self._with_request_timeout(wait_timeout)
-        deadline = time.monotonic() + wait_timeout
+        try:
+            deadline = time.monotonic() + wait_timeout
 
-        # claim() never sends `name` to the server, so only the create() path
-        # may fall back to the requested name when caching info locally.
-        if pool_id is not None and capabilities is not None:
-            raise SandboxError("capabilities cannot be set when claiming from a pool")
-        if pool_id is not None and auto_resume is not None:
-            raise SandboxError("auto_resume cannot be set when claiming from a pool")
-        requested_name = None if pool_id is not None else name
-        if pool_id is not None:
-            result = request_client.claim(pool_id, file_systems=file_systems)
-        else:
-            # The server waits on its own state changes and answers as soon
-            # as the sandbox runs, fails, or the request timeout (less a
-            # response grace) runs out. A timed-out sandbox stays queued.
-            result = request_client._create_and_wait(
-                image=image,
-                cpus=cpus,
-                memory_mb=memory_mb,
-                disk_mb=disk_mb,
-                gpus=gpus,
-                gpu_model=gpu_model,
-                timeout_secs=timeout_secs,
-                entrypoint=entrypoint,
-                allow_internet_access=allow_internet_access,
-                allow_out=allow_out,
-                deny_out=deny_out,
-                snapshot_id=snapshot_id,
-                allow_unauthenticated_access=allow_unauthenticated_access,
-                exposed_ports=exposed_ports,
-                name=name,
-                file_systems=file_systems,
-                gpu=gpu,
-                max_pending_secs=max_pending_secs,
-                capabilities=capabilities,
-                auto_resume=auto_resume,
+            # claim() never sends `name` to the server, so only the create() path
+            # may fall back to the requested name when caching info locally.
+            if pool_id is not None and capabilities is not None:
+                raise SandboxError(
+                    "capabilities cannot be set when claiming from a pool"
+                )
+            if pool_id is not None and auto_resume is not None:
+                raise SandboxError(
+                    "auto_resume cannot be set when claiming from a pool"
+                )
+            requested_name = None if pool_id is not None else name
+            if pool_id is not None:
+                result = request_client.claim(pool_id, file_systems=file_systems)
+            else:
+                # The server waits on its own state changes and answers as soon
+                # as the sandbox runs, fails, or the request timeout (less a
+                # response grace) runs out. A timed-out sandbox stays queued.
+                result = request_client._create_and_wait(
+                    image=image,
+                    cpus=cpus,
+                    memory_mb=memory_mb,
+                    disk_mb=disk_mb,
+                    gpus=gpus,
+                    gpu_model=gpu_model,
+                    timeout_secs=timeout_secs,
+                    entrypoint=entrypoint,
+                    allow_internet_access=allow_internet_access,
+                    allow_out=allow_out,
+                    deny_out=deny_out,
+                    snapshot_id=snapshot_id,
+                    allow_unauthenticated_access=allow_unauthenticated_access,
+                    exposed_ports=exposed_ports,
+                    name=name,
+                    file_systems=file_systems,
+                    gpu=gpu,
+                    max_pending_secs=max_pending_secs,
+                    capabilities=capabilities,
+                    auto_resume=auto_resume,
+                )
+            if result.status == SandboxStatus.RUNNING:
+                sandbox = request_client.connect(
+                    result.sandbox_id,
+                    proxy_url=proxy_url,
+                    routing_hint=result.routing_hint,
+                    request_timeout=wait_timeout,
+                    _routing_info=result,
+                )
+                sandbox._sandbox_id = result.sandbox_id
+                sandbox._owns_sandbox = True
+                sandbox._trace_id = result.trace_id
+                sandbox._cached_info = SandboxInfo.model_construct(
+                    sandbox_id=result.sandbox_id,
+                    status=result.status,
+                    ingress_endpoint=result.ingress_endpoint,
+                    sandbox_url=result.sandbox_url,
+                    name=result.name or requested_name,
+                )
+                return sandbox
+            if result.status in (
+                SandboxStatus.SUSPENDED,
+                SandboxStatus.TERMINATED,
+                SandboxStatus.FAILED,
+            ):
+                raise _startup_failure(
+                    result.sandbox_id,
+                    result.status,
+                    error_details=result.error_details,
+                    termination_reason=result.termination_reason or result.reason,
+                )
+            sandbox_id = result.sandbox_id
+            trace_id = result.trace_id
+
+            # A `timeout` answer: the sandbox exists and keeps its place in the
+            # queue. Poll it with whatever budget is left (a zero budget observes
+            # its state once without sleeping).
+            observed = request_client._wait_for_sandbox(
+                sandbox_id, _remaining_budget(deadline), poll_interval
             )
-        if result.status == SandboxStatus.RUNNING:
-            sandbox = request_client.connect(
-                result.sandbox_id,
+            return request_client._settle_wait(
+                observed,
+                budget=wait_timeout,
                 proxy_url=proxy_url,
-                routing_hint=result.routing_hint,
                 request_timeout=wait_timeout,
-                _routing_info=result,
+                cancel_on_timeout=cancel_on_timeout,
+                requested_name=requested_name,
+                owns_sandbox=True,
+                trace_id=trace_id,
             )
-            sandbox._sandbox_id = result.sandbox_id
-            sandbox._owns_sandbox = True
-            sandbox._owns_lifecycle_client = request_client is not self
-            sandbox._trace_id = result.trace_id
-            sandbox._cached_info = SandboxInfo.model_construct(
-                sandbox_id=result.sandbox_id,
-                status=result.status,
-                ingress_endpoint=result.ingress_endpoint,
-                sandbox_url=result.sandbox_url,
-                name=result.name or requested_name,
-            )
-            return sandbox
-        if result.status in (
-            SandboxStatus.SUSPENDED,
-            SandboxStatus.TERMINATED,
-            SandboxStatus.FAILED,
-        ):
-            raise _startup_failure(
-                result.sandbox_id,
-                result.status,
-                error_details=result.error_details,
-                termination_reason=result.termination_reason or result.reason,
-            )
-        sandbox_id = result.sandbox_id
-        trace_id = result.trace_id
-
-        # A `timeout` answer: the sandbox exists and keeps its place in the
-        # queue. Poll it with whatever budget is left (a zero budget observes
-        # its state once without sleeping).
-        observed = request_client._wait_for_sandbox(
-            sandbox_id, _remaining_budget(deadline), poll_interval
-        )
-        sandbox = request_client._settle_wait(
-            observed,
-            budget=wait_timeout,
-            proxy_url=proxy_url,
-            request_timeout=wait_timeout,
-            cancel_on_timeout=cancel_on_timeout,
-            requested_name=requested_name,
-            owns_sandbox=True,
-            trace_id=trace_id,
-        )
-        sandbox._owns_lifecycle_client = request_client is not self
-        return sandbox
+        finally:
+            if request_client is not self:
+                request_client.close()

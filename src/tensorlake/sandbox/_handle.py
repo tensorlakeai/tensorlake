@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
+from copy import copy
 from functools import partial
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
@@ -16,15 +17,20 @@ if TYPE_CHECKING:
 _Client = TypeVar("_Client", "SandboxClient", "AsyncSandboxClient")
 
 
+def _fork_lifecycle_client(client: _Client) -> _Client:
+    """Give each returned handle its own close state, sharing the native HTTP pool."""
+    child = copy(client)
+    child._rust_client = copy(client._rust_client)
+    return child
+
+
 class _SandboxHandle(Generic[_Client]):
     _rust_client: Any
     _lifecycle_client: _Client | None = None
     _reopen_lifecycle: Callable[[], _Client] | None = None
     _closed = False
-    # Context-manager deletion and ownership of a transport are independent.
-    # A caller or a PendingSandbox can still need the same lifecycle client.
+    # Only controls automatic deletion on context exit.
     _owns_sandbox = False
-    _owns_lifecycle_client = False
 
     def _require_open_proxy(self) -> None:
         if self._closed:
@@ -50,35 +56,36 @@ class _SandboxHandle(Generic[_Client]):
         # Keep only constructor arguments, never the transport or a bound method.
         self._reopen_lifecycle = partial(type(client), **client._client_options)
         self._lifecycle_client = None
-        if self._owns_lifecycle_client:
-            # AsyncSandbox.close() is synchronous too. Both SDKs own the
-            # same kind of native client, whose close() requires no I/O.
-            client._rust_client.close()
+        # AsyncSandbox.close() is synchronous too. Native close requires no I/O.
+        client._rust_client.close()
 
-    def _get_lifecycle_client(self) -> _Client | None:
+    def _get_lifecycle_client(self, *, warn: bool = True) -> _Client | None:
         if self._reopen_lifecycle is not None:
-            warnings.warn(
-                f"Calling lifecycle methods after {type(self).__name__}.close() "
-                "is deprecated and will fail in a future release. "
-                f"Use {type(self).__name__}.connect() to get a new handle.",
-                FutureWarning,
-                stacklevel=4,
-            )
+            if warn:
+                warnings.warn(
+                    f"Calling lifecycle methods after {type(self).__name__}.close() "
+                    "is deprecated and will fail in a future release. "
+                    f"Use {type(self).__name__}.connect() to get a new handle.",
+                    FutureWarning,
+                    stacklevel=4,
+                )
             self._lifecycle_client = self._reopen_lifecycle()
-            self._owns_lifecycle_client = True
             self._reopen_lifecycle = None
         return self._lifecycle_client
 
-    def _require_lifecycle_client(self, operation: str) -> None:
-        if self._get_lifecycle_client() is None:
+    def _require_lifecycle_client(self, operation: str) -> _Client:
+        client = self._get_lifecycle_client()
+        if client is None:
             name = type(self).__name__
             raise SandboxError(
                 f"Cannot {operation}: no lifecycle client available. "
                 f"Use {name}.create() or {name}.connect() to get a lifecycle-aware handle."
             )
+        return client
 
-    def _take_client_for_termination(self) -> _Client | None:
-        client = self._get_lifecycle_client()
+    def _take_client_for_termination(self, *, automatic: bool) -> _Client | None:
+        # Internal cleanup must still delete owned sandboxes under -Werror.
+        client = self._get_lifecycle_client(warn=not automatic)
         self._owns_sandbox = False
         self._lifecycle_client = None
         self._close_proxy()

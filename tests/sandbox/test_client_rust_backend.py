@@ -79,6 +79,10 @@ class _FakeRustClient:
         self.wait_calls: list[dict] = []
         self.delete_calls: list[str] = []
 
+    def __copy__(self):
+        # This spy has no close state. Copies record calls on the same backend.
+        return self
+
     def close(self):
         return None
 

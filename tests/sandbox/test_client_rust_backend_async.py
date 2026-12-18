@@ -66,6 +66,10 @@ class _FakeAsyncRustClient:
         # Whether a waiting suspend or resume answers that it completed.
         self.lifecycle_settled = True
 
+    def __copy__(self):
+        # This spy has no close state. Copies record calls on the same backend.
+        return self
+
     def close(self):
         return None
 
