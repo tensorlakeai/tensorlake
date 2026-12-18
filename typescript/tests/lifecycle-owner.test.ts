@@ -11,7 +11,7 @@ describe("lifecycle ownership", () => {
   function fixture() {
     const release = vi.fn();
     const native = { [closeNativeHandle]: release } as unknown as NativeSandboxClient;
-    return { owner: LifecycleOwner.create(native), native, release };
+    return { owner: new LifecycleOwner(native), native, release };
   }
 
   it("releases once and rejects acquisition after close", async () => {

@@ -289,7 +289,7 @@ export class SandboxClient {
           null,
           this.requestTimeoutMs / 1000,
         );
-    this.#owner = LifecycleOwner.create(native);
+    this.#owner = new LifecycleOwner(native);
   }
 
   /**

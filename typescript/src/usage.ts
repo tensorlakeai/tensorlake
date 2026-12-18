@@ -1,7 +1,7 @@
 import * as defaults from "./defaults.js";
 import { SandboxError } from "./errors.js";
-import { callNative, loadNativeSandboxBinding, type NativeUsageClient } from "./native-sandbox.js";
-import { releaseNativeHandle } from "./native-worker-client.js";
+import { loadNativeSandboxBinding, type NativeUsageClient } from "./native-sandbox.js";
+import { NativeClientOwner } from "./lifecycle-owner.js";
 
 /** How far back to read instead of the current billing period. */
 export type UsageLookback = "1d" | "7d" | "30d";
@@ -145,7 +145,7 @@ export interface SandboxUsageExport {
  * by the Rust SDK, the same as for Python and the CLI.
  */
 export class UsageClient {
-  private readonly native: NativeUsageClient;
+  private readonly owner: NativeClientOwner<NativeUsageClient>;
 
   constructor(options?: UsageClientOptions) {
     const apiKey = options?.apiKey ?? defaults.API_KEY;
@@ -165,22 +165,25 @@ export class UsageClient {
         "native binding does not export the usage client; rebuild with 'npm run build:native'",
       );
     }
-    this.native = new binding.NativeUsageClient(
+    const native = new binding.NativeUsageClient(
       options?.apiUrl ?? defaults.API_URL,
       apiKey,
       organizationId,
       `tensorlake-typescript-sdk/${defaults.SDK_VERSION}`,
       defaults.DEFAULT_HTTP_TIMEOUT_MS / 1000,
     );
+    this.owner = new NativeClientOwner(native);
   }
 
   close(): void {
-    releaseNativeHandle(this.native);
+    this.owner.close();
   }
 
   /** Organization usage totals for the window. */
   async summary(options?: UsageReadOptions): Promise<UsageSummary> {
-    const { json } = await callNative(() => this.native.summary(...nativeWindow(options)));
+    const { json } = await this.owner.request((native) =>
+      native.summary(...nativeWindow(options)),
+    );
     return JSON.parse(json) as UsageSummary;
   }
 
@@ -191,7 +194,9 @@ export class UsageClient {
    * response.
    */
   async sandboxes(options?: UsageReadOptions): Promise<SandboxUsageExport> {
-    const { json } = await callNative(() => this.native.sandboxes(...nativeWindow(options)));
+    const { json } = await this.owner.request((native) =>
+      native.sandboxes(...nativeWindow(options)),
+    );
     return JSON.parse(json) as SandboxUsageExport;
   }
 }

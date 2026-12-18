@@ -6,8 +6,8 @@ import {
 } from "./native-sandbox.js";
 import { releaseNativeHandle } from "./native-worker-client.js";
 
-interface SharedClient {
-  native: NativeSandboxClient;
+interface SharedClient<Client extends object = object> {
+  native: Client;
   references: number;
 }
 
@@ -20,20 +20,19 @@ function release(shared: SharedClient): void {
 const abandoned = new FinalizationRegistry<SharedClient>(release);
 
 /** One independently closeable reference to a lazy worker descriptor. */
-export class LifecycleOwner {
-  private shared?: SharedClient;
+export class NativeClientOwner<Client extends object> {
+  private shared?: SharedClient<Client>;
 
-  private constructor(shared: SharedClient) {
+  constructor(source: Client | NativeClientOwner<Client>) {
+    const shared = source instanceof NativeClientOwner
+      ? source.requireOpen()
+      : { native: source, references: 0 };
     this.shared = shared;
     shared.references++;
     abandoned.register(this, shared, this);
   }
 
-  static create(native: NativeSandboxClient): LifecycleOwner {
-    return new LifecycleOwner({ native, references: 0 });
-  }
-
-  private requireOpen(): SharedClient {
+  protected requireOpen(): SharedClient<Client> {
     if (!this.shared) throw new SandboxError("Tensorlake native client is closed");
     return this.shared;
   }
@@ -43,7 +42,7 @@ export class LifecycleOwner {
    * Retain the descriptor before dispatch, even for a single HTTP request.
    */
   async request<T>(
-    dispatch: (native: NativeSandboxClient) => Promise<T>,
+    dispatch: (native: Client) => Promise<T>,
     context?: NativeErrorContext,
   ): Promise<T> {
     const shared = this.requireOpen();
@@ -55,6 +54,21 @@ export class LifecycleOwner {
     }
   }
 
+  close(): void {
+    const shared = this.shared;
+    if (!shared) return;
+    this.shared = undefined;
+    abandoned.unregister(this);
+    release(shared);
+  }
+}
+
+/** Sandbox handles can share a client and mint lazy proxies from its pool. */
+export class LifecycleOwner extends NativeClientOwner<NativeSandboxClient> {
+  acquire(): LifecycleOwner {
+    return new LifecycleOwner(this);
+  }
+
   selectSandboxProxyUrl(
     ...args: Parameters<NativeSandboxClient["selectSandboxProxyUrl"]>
   ) {
@@ -64,17 +78,5 @@ export class LifecycleOwner {
   // This only creates a lazy descriptor in the calling isolate.
   connectProxy(...args: Parameters<NativeSandboxClient["connectProxy"]>) {
     return this.requireOpen().native.connectProxy(...args);
-  }
-
-  acquire(): LifecycleOwner {
-    return new LifecycleOwner(this.requireOpen());
-  }
-
-  close(): void {
-    const shared = this.shared;
-    if (!shared) return;
-    this.shared = undefined;
-    abandoned.unregister(this);
-    release(shared);
   }
 }

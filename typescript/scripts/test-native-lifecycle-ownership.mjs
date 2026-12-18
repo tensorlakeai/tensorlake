@@ -27,7 +27,7 @@ await build({
 });
 const { configureNativeWorker } = await import(pathToFileURL(configure).href);
 configureNativeWorker(() => worker);
-const { Sandbox, SandboxClient } = await import("../dist/index.js");
+const { Sandbox, SandboxClient, RepositoryClient, UsageClient } = await import("../dist/index.js");
 
 async function handles() {
   const { port1, port2 } = new MessageChannel();
@@ -119,13 +119,18 @@ try {
   }
 
   // A real HTTP error must survive same-turn close and retain its status.
-  {
+  // Repository and usage requests have the same asynchronous N-API boundary.
+  for (const [client, start] of [
+    [new SandboxClient(options, true), c => c.delete("sb-1")],
+    [new RepositoryClient(options), c => c.list()],
+    [new UsageClient({ ...options, organizationId: "org" }), c => c.summary()],
+  ]) {
     script(denied);
-    const client = new SandboxClient(options, true);
-    const operation = client.delete("sb-1");
+    onRequest = async () => assert.equal(await handles(), 1);
+    const operation = start(client);
     client.close();
     await assert.rejects(operation, { statusCode: 403 });
-    assert.deepEqual(requests, ["DELETE"]);
+    assert.equal(requests.length, 1);
     await released(client, operation);
   }
 
