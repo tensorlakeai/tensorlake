@@ -1034,12 +1034,16 @@ class SandboxLogSignal(BaseModel):
     level: int | None = None
     retention: int | None = None
 
+    model_config = {"populate_by_name": True}
+
 
 class SandboxLogsResponse(BaseModel):
     """Response from reading persisted sandbox logs."""
 
     logs: list[SandboxLogSignal]
     next_token: str | None = Field(default=None, alias="nextToken")
+
+    model_config = {"populate_by_name": True}
 
 
 class SandboxProcessLogFilter(BaseModel):
@@ -1053,6 +1057,8 @@ class SandboxProcessLogFilter(BaseModel):
     first_seen: int = Field(alias="firstSeen")
     last_seen: int = Field(alias="lastSeen")
     log_count: int = Field(alias="logCount")
+
+    model_config = {"populate_by_name": True}
 
 
 class SandboxProcessLogFiltersResponse(BaseModel):
