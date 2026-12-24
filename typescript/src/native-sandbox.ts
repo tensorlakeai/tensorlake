@@ -280,6 +280,11 @@ export interface NativeUsageClient {
     fromDate: string | null,
     toDate: string | null,
   ): Promise<TracedJson>;
+  snapshots(
+    last: string | null,
+    fromDate: string | null,
+    toDate: string | null,
+  ): Promise<TracedJson>;
 }
 
 interface NativeUsageClientCtor {

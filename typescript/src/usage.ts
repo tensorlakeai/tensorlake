@@ -115,25 +115,37 @@ export interface AttributedUsageCharge {
   basis: "invoice" | "current_price_estimate" | "unknown";
 }
 
-/** Every sandbox of a window with its usage and attributed charge. */
-export interface SandboxUsageExport {
+/** Inclusive, scoped totals shared by the sandbox and snapshot exports. */
+interface UsageExportWindow {
   windowStart: string;
   windowEnd: string;
   /**
-   * The organization's usage charge; the sandboxes' attributed amounts add up
-   * to it exactly. `null` when the organization has no metered price, and on
+   * The charge across both exports. `null` when the organization has no metered price, and on
    * plans with included usage when the window is not inside the current
    * billing period.
    */
   attributedUsageCharge: AttributedUsageCharge | null;
   includedUsage: IncludedUsage | null;
   /**
-   * The organization's usage at the plan's overage rate; the sandboxes' usage
-   * values add up to it exactly. Set for every window on plans with included
+   * Usage at the plan's overage rate. Set for every window on plans with included
    * usage.
    */
   attributedUsageValue: { currency: string; amountMinor: string } | null;
+}
+
+/** Compute, disk and network usage by sandbox. */
+export interface SandboxUsageExport extends UsageExportWindow {
   sandboxes: SandboxUsage[];
+}
+
+/** Billed storage for one logical snapshot. */
+export interface SnapshotUsage extends ResourceUsage {
+  snapshotId: string;
+  project: { projectId: string; projectName: string } | null;
+}
+
+export interface SnapshotUsageExport extends UsageExportWindow {
+  snapshots: SnapshotUsage[];
 }
 
 /**
@@ -198,5 +210,13 @@ export class UsageClient {
       native.sandboxes(...nativeWindow(options)),
     );
     return JSON.parse(json) as SandboxUsageExport;
+  }
+
+  /** Billed storage by logical snapshot, including retained shared data. */
+  async snapshots(options?: UsageReadOptions): Promise<SnapshotUsageExport> {
+    const { json } = await this.owner.request((native) =>
+      native.snapshots(...nativeWindow(options)),
+    );
+    return JSON.parse(json) as SnapshotUsageExport;
   }
 }

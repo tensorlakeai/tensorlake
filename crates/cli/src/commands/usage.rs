@@ -90,7 +90,8 @@ pub async fn sandboxes(ctx: &CliContext, window: UsageWindow, json: bool) -> Res
     }
 
     let window = &export.window;
-    println!("Window: {} to {}", window.window_start, window.window_end);
+    print_export_window(window);
+    println!("Run `tl usage snapshots` for storage by snapshot.");
     if export.sandboxes.is_empty() {
         println!("no sandbox usage found");
         return Ok(());
@@ -99,8 +100,103 @@ pub async fn sandboxes(ctx: &CliContext, window: UsageWindow, json: bool) -> Res
     Ok(())
 }
 
+pub async fn snapshots(ctx: &CliContext, window: UsageWindow, json: bool) -> Result<()> {
+    let export = usage_client(ctx)?
+        .snapshots(window)
+        .await
+        .map_err(map_sdk_error)?
+        .into_inner();
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&export)?);
+        return Ok(());
+    }
+
+    print_export_window(&export.window);
+    if export.snapshots.is_empty() {
+        println!("no snapshot storage usage found");
+        return Ok(());
+    }
+
+    let charge = export.window.attributed_usage_charge.as_ref();
+    let value = export.window.attributed_usage_value.as_ref();
+    let mut headers = vec!["Snapshot", "Project", "GiB-hours"];
+    if charge.is_some() {
+        headers.push("Charge");
+    }
+    if value.is_some() {
+        headers.push("Usage value");
+    }
+    let mut table = new_table(&headers);
+    for snapshot in &export.snapshots {
+        let project = snapshot
+            .project
+            .as_ref()
+            .map(|project| project.project_name.as_str());
+        let mut row = vec![
+            Cell::new(&snapshot.snapshot_id),
+            Cell::new(project.unwrap_or("-")),
+            Cell::new(&snapshot.storage.quantity),
+        ];
+        if let Some(charge) = charge {
+            row.push(Cell::new(
+                snapshot
+                    .storage
+                    .attributed_amount_minor
+                    .as_ref()
+                    .map_or_else(
+                        || "-".to_owned(),
+                        |amount| format_minor(amount, &charge.currency),
+                    ),
+            ));
+        }
+        if let Some(value) = value {
+            row.push(Cell::new(
+                snapshot
+                    .storage
+                    .usage_value_amount_minor
+                    .as_ref()
+                    .map_or_else(
+                        || "-".to_owned(),
+                        |amount| format_minor(amount, &value.currency),
+                    ),
+            ));
+        }
+        table.add_row(row);
+    }
+    println!("{table}");
+    if value.is_some() {
+        println!("{USAGE_VALUE_NOTE}");
+    }
+    println!(
+        "Shared data can remain billed under a deleted snapshot's ID while another billable snapshot or image in the project uses it."
+    );
+    Ok(())
+}
+
 const USAGE_VALUE_NOTE: &str =
     "Usage value is usage at the plan's overage rate, before included usage.";
+
+fn print_export_window(window: &SandboxUsageExportWindow) {
+    println!("Window: {} to {}", window.window_start, window.window_end);
+    if let Some(charge) = &window.attributed_usage_charge {
+        let basis = match charge.basis {
+            UsageChargeBasis::Invoice => "invoiced",
+            UsageChargeBasis::CurrentPriceEstimate => "estimated",
+            UsageChargeBasis::Unknown => "unknown basis",
+        };
+        println!(
+            "Window charge for sandboxes and snapshots ({basis}): {}",
+            format_minor(&charge.amount_minor, &charge.currency)
+        );
+    }
+    if let Some(value) = &window.attributed_usage_value {
+        println!(
+            "Window usage value for sandboxes and snapshots: {}",
+            format_minor(&value.amount_minor, &value.currency)
+        );
+    }
+}
 
 fn print_summary(summary: &UsageSummary) {
     println!(
@@ -170,7 +266,7 @@ fn print_summary(summary: &UsageSummary) {
         print_compute_units(summary);
         return;
     }
-    println!("Run `tl usage sandboxes` for cost per project and sandbox.");
+    println!("Run `tl usage sandboxes` or `tl usage snapshots` for itemized costs.");
 }
 
 fn print_compute_units(summary: &UsageSummary) {
@@ -227,7 +323,6 @@ fn print_sandboxes(sandboxes: &[SandboxUsage], window: &SandboxUsageExportWindow
         "vCPU-hours",
         "Memory GiB-hours",
         "Disk GiB-hours",
-        "Snapshot GiB-hours",
         "Egress GiB",
     ];
     headers.extend(money_headers());
@@ -240,7 +335,6 @@ fn print_sandboxes(sandboxes: &[SandboxUsage], window: &SandboxUsageExportWindow
             Cell::new(&resources.cpu.quantity),
             Cell::new(&resources.memory.quantity),
             Cell::new(&resources.sandbox_storage.quantity),
-            Cell::new(&resources.snapshot_storage.quantity),
             Cell::new(&resources.network_egress.quantity),
         ];
         row.extend(money_cells(
@@ -268,29 +362,7 @@ fn print_sandboxes(sandboxes: &[SandboxUsage], window: &SandboxUsageExportWindow
 
     let count = sandboxes.len();
     let noun = if count == 1 { "sandbox" } else { "sandboxes" };
-    let mut totals = Vec::new();
-    if let Some(charge) = charge {
-        let basis = match charge.basis {
-            UsageChargeBasis::Invoice => "invoiced",
-            UsageChargeBasis::CurrentPriceEstimate => "estimated",
-            UsageChargeBasis::Unknown => "unknown basis",
-        };
-        totals.push(format!(
-            "{} charge ({basis})",
-            format_minor(&charge.amount_minor, &charge.currency)
-        ));
-    }
-    if let Some(value) = value {
-        totals.push(format!(
-            "{} usage value",
-            format_minor(&value.amount_minor, &value.currency)
-        ));
-    }
-    if totals.is_empty() {
-        println!("{count} {noun}");
-    } else {
-        println!("{count} {noun}, {}", totals.join(", "));
-    }
+    println!("{count} {noun}");
     if charge.is_none() && value.is_some() {
         println!(
             "The window crosses the billing period start, so it has no charge; showing usage value."

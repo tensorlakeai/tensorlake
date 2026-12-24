@@ -136,21 +136,20 @@ pub struct SandboxUsage {
     pub resources: SandboxResourceUsage,
 }
 
-/// The window and pooled amounts an export's sandboxes share.
+/// The inclusive, scoped window and pooled amounts shared by both exports.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxUsageExportWindow {
     pub window_start: String,
     pub window_end: String,
-    /// The organization's usage charge; the sandboxes' attributed amounts add
-    /// up to it exactly. Null when the organization has no metered price, and
+    /// Charges from both detail exports add up to this amount. Null when the
+    /// organization has no metered price, and
     /// on plans with included usage when the window is not inside the current
     /// billing period.
     pub attributed_usage_charge: Option<AttributedUsageCharge>,
     pub included_usage: Option<IncludedUsage>,
-    /// The organization's usage at the plan's overage rate; the sandboxes'
-    /// usage values add up to it exactly. Set for every window on plans with
-    /// included usage.
+    /// Usage valued at the plan's overage rate. Set for every window on plans
+    /// with included usage.
     pub attributed_usage_value: Option<UsageAmount>,
 }
 
@@ -161,4 +160,24 @@ pub struct SandboxUsageExport {
     #[serde(flatten)]
     pub window: SandboxUsageExportWindow,
     pub sandboxes: Vec<SandboxUsage>,
+}
+
+/// Billed storage and attribution for one logical snapshot in a project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotUsage {
+    pub snapshot_id: String,
+    pub project: Option<UsageProjectRef>,
+    #[serde(flatten)]
+    pub storage: AttributedResourceUsage,
+}
+
+/// Shared data can remain billed under a deleted snapshot's ID while another
+/// billable snapshot or image in the project uses it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotUsageExport {
+    #[serde(flatten)]
+    pub window: SandboxUsageExportWindow,
+    pub snapshots: Vec<SnapshotUsage>,
 }

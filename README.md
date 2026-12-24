@@ -491,6 +491,19 @@ See [sandbox failure diagnostics](docs/sandbox-errors.md) for error handling exa
 
 ---
 
+
+### Sandbox and snapshot usage
+
+Run `tl usage` for organization totals, `tl usage sandboxes` for compute, disk,
+and network usage by sandbox, and `tl usage snapshots` for GiB-hours and cost by
+project and logical snapshot. Python's `UsageClient.snapshots()` and TypeScript's
+`UsageClient.snapshots()` return the same snapshot rows.
+
+Both detail exports include the window totals. Add the sandbox and snapshot
+row amounts for the same time range to reconcile them with those totals.
+Shared data can remain billed under a deleted snapshot's ID while another
+billable snapshot or image in the project uses it.
+
 ## Cloud Volumes
 
 `FilesystemClient` manages durable, versioned file trees without mounting them. SDK writes hash

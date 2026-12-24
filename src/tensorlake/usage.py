@@ -125,22 +125,37 @@ class AttributedUsageCharge(_Model):
     """``invoice`` for a finalized invoice, ``current_price_estimate`` otherwise."""
 
 
-class SandboxUsageExport(_Model):
-    """Every sandbox of a window with its usage and attributed charge."""
+class _UsageExportWindow(_Model):
+    """Inclusive totals shared by the sandbox and snapshot exports."""
 
     window_start: str
     window_end: str
     attributed_usage_charge: AttributedUsageCharge | None = None
-    """The organization's usage charge; the sandboxes' attributed amounts add
-    up to it exactly. ``None`` when the organization has no metered price, and
+    """The charge across both exports. ``None`` when the organization has no metered price, and
     on plans with included usage when the window is not inside the current
     billing period."""
     included_usage: IncludedUsage | None = None
     attributed_usage_value: UsageAmount | None = None
-    """The organization's usage at the plan's overage rate; the sandboxes'
-    usage values add up to it exactly. Set for every window on plans with
-    included usage."""
+    """Usage at the plan's overage rate. Set for every window on plans with included usage."""
+
+
+class SandboxUsageExport(_UsageExportWindow):
+    """Compute, disk and network usage by sandbox."""
+
     sandboxes: list[SandboxUsage]
+
+
+class SnapshotUsage(ResourceUsage):
+    """Billed storage for one logical snapshot."""
+
+    snapshot_id: str
+    project: UsageProject | None = None
+
+
+class SnapshotUsageExport(_UsageExportWindow):
+    """Storage usage by project and logical snapshot."""
+
+    snapshots: list[SnapshotUsage]
 
 
 def _non_empty_env(name: str) -> str | None:
@@ -228,6 +243,22 @@ class UsageClient:
             self._organization_id, *_window(last, from_date, to_date)
         )
         return SandboxUsageExport.model_validate(json.loads(raw))
+
+    def snapshots(
+        self,
+        last: UsageLookback | None = None,
+        from_date: datetime | None = None,
+        to_date: datetime | None = None,
+    ) -> SnapshotUsageExport:
+        """Billed storage by logical snapshot, including retained shared data.
+
+        The export header includes all sandbox and snapshot usage. Add the
+        detail amounts from both exports to reconcile with that total.
+        """
+        raw = self._client.snapshot_usage_export_json(
+            self._organization_id, *_window(last, from_date, to_date)
+        )
+        return SnapshotUsageExport.model_validate(json.loads(raw))
 
 
 def _window(

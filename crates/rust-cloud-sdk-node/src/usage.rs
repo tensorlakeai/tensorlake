@@ -11,7 +11,9 @@ fn usage_window(
     from: Option<&str>,
     to: Option<&str>,
 ) -> napi::Result<UsageWindow> {
-    UsageWindow::resolve(last, from, to).map_err(|error| usage_error(error.to_string()))
+    UsageWindow::resolve(last, from, to)
+        .map(UsageWindow::freeze_lookback)
+        .map_err(|error| usage_error(error.to_string()))
 }
 
 #[napi]
@@ -88,6 +90,29 @@ impl NativeUsageClient {
             5,
             move |client| async move {
                 let traced = client.sandboxes(window).await?;
+                Ok(TracedJson {
+                    json: serde_json::to_string(&*traced)?,
+                    trace_id: traced.trace_id,
+                })
+            },
+        )
+        .await
+    }
+
+    /// Billed storage and attribution per logical snapshot.
+    #[napi]
+    pub async fn snapshots(
+        &self,
+        last: Option<String>,
+        from_date: Option<String>,
+        to_date: Option<String>,
+    ) -> napi::Result<TracedJson> {
+        let window = usage_window(last.as_deref(), from_date.as_deref(), to_date.as_deref())?;
+        with_retry(
+            self.client.get().map_err(into_napi_error)?,
+            5,
+            move |client| async move {
+                let traced = client.snapshots(window).await?;
                 Ok(TracedJson {
                     json: serde_json::to_string(&*traced)?,
                     trace_id: traced.trace_id,
