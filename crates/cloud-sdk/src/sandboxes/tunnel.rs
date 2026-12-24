@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::error::SdkError;
+use crate::ws::{self, ProxyConfig, WsConnectError};
 
 const BUFFER_SIZE: usize = 16 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,12 +54,27 @@ pub struct TunnelConnectionError {
 
 impl TcpTunnel {
     pub async fn listen(options: TcpTunnelOptions) -> Result<Self, SdkError> {
-        Self::listen_with_connector(options, None).await
+        Self::listen_with_connector_and_proxy(options, None, None).await
     }
 
+    #[cfg(test)]
+    async fn listen_direct(options: TcpTunnelOptions) -> Result<Self, SdkError> {
+        Self::listen_with_connector_and_proxy(options, None, Some(ProxyConfig::disabled())).await
+    }
+
+    #[cfg(test)]
     async fn listen_with_connector(
         options: TcpTunnelOptions,
         connector: Option<Connector>,
+    ) -> Result<Self, SdkError> {
+        Self::listen_with_connector_and_proxy(options, connector, Some(ProxyConfig::disabled()))
+            .await
+    }
+
+    async fn listen_with_connector_and_proxy(
+        options: TcpTunnelOptions,
+        connector: Option<Connector>,
+        proxy: Option<ProxyConfig>,
     ) -> Result<Self, SdkError> {
         let request = tunnel_request(&options.base_url, &options.headers, options.remote_port)?;
         let listener = TcpListener::bind((options.local_host.as_str(), options.local_port))
@@ -91,11 +107,12 @@ impl TcpTunnel {
                             Ok((stream, peer_addr)) => {
                                 let request = request.clone();
                                 let connector = connector.clone();
+                                let proxy = proxy.clone();
                                 let errors = task_errors.clone();
                                 connections.spawn(async move {
                                     let _ = stream.set_nodelay(true);
                                     let (read, write) = stream.into_split();
-                                    let result = relay_one(request, options.connect_timeout, connector, read, write).await;
+                                    let result = relay_one(request, options.connect_timeout, connector, proxy, read, write).await;
                                     // A failed connection closes only its own local socket.
                                     if let Err(error) = result {
                                         let _ = errors.send(TunnelConnectionError { peer_addr, message: error.to_string() });
@@ -141,6 +158,7 @@ impl TcpTunnel {
         relay_one(
             request,
             connect_timeout,
+            None,
             None,
             tokio::io::stdin(),
             tokio::io::stdout(),
@@ -212,8 +230,6 @@ fn tunnel_request(
     for (name, value) in headers {
         request.headers_mut().insert(name, value.clone());
     }
-    // Also support opening a tunnel before any HTTP client exists.
-    let _ = rustls::crypto::ring::default_provider().install_default();
     Ok(request)
 }
 
@@ -223,6 +239,7 @@ async fn relay_one<R, W>(
     request: tungstenite::handshake::client::Request,
     connect_timeout: Duration,
     connector: Option<Connector>,
+    proxy: Option<ProxyConfig>,
     local_read: R,
     local_write: W,
 ) -> Result<(), SdkError>
@@ -230,13 +247,16 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let connect = tokio_tungstenite::connect_async_tls_with_config(request, None, true, connector);
-    match tokio::time::timeout(connect_timeout, connect).await {
-        Ok(Ok((websocket, _))) => relay(local_read, local_write, websocket).await,
-        Ok(Err(error)) => Err(ws_error(error)),
-        Err(_) => Err(SdkError::ClientError(
-            "tunnel websocket connection timed out".into(),
-        )),
+    let connected = match (proxy, connector) {
+        (None, None) => ws::connect_async_with_timeout(request, connect_timeout).await,
+        (proxy, connector) => {
+            let proxy = proxy.unwrap_or_else(ProxyConfig::from_env);
+            ws::connect_with_proxy_and_timeout(request, connect_timeout, connector, &proxy).await
+        }
+    };
+    match connected {
+        Ok((websocket, _)) => relay(local_read, local_write, websocket).await,
+        Err(error) => Err(ws_connect_error(error)),
     }
 }
 
@@ -338,6 +358,17 @@ fn expected_shutdown(error: &tungstenite::Error, local_closed: bool) -> bool {
                 )
         }
         _ => false,
+    }
+}
+
+fn ws_connect_error(error: WsConnectError) -> SdkError {
+    match error {
+        WsConnectError::Timeout => {
+            SdkError::ClientError("tunnel websocket connection timed out".into())
+        }
+        WsConnectError::Io(error) => SdkError::Io(error),
+        WsConnectError::WebSocket(error) => ws_error(error),
+        other => SdkError::ClientError(format!("tunnel {other}")),
     }
 }
 

@@ -8,15 +8,17 @@ use futures::{SinkExt, StreamExt};
 use png::{BitDepth, ColorType};
 use reqwest::header::{HOST, HeaderMap};
 use serde_json::json;
-use tokio::net::TcpStream;
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use url::Url;
 
 use super::{SandboxProxyClient, models::RunProcessEvent};
-use crate::{Client, error::SdkError};
+use crate::{
+    Client,
+    error::SdkError,
+    ws::{self, ProxyWebSocketStream, WsConnectError},
+};
 
 /// How long each individual `bash`-builtin port probe is allowed to run inside
 /// the sandbox before the daemon kills it. Two seconds comfortably covers a
@@ -251,7 +253,7 @@ async fn probe_port_once(proxy_client: &SandboxProxyClient, port: u16) -> Result
 }
 
 struct TunnelConnection {
-    ws_stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ws_stream: ProxyWebSocketStream,
     read_buffer: Vec<u8>,
 }
 
@@ -277,7 +279,9 @@ impl TunnelConnection {
             request.headers_mut().insert(name, value.clone());
         }
 
-        let (ws_stream, _) = connect_async(request).await.map_err(map_ws_connect_error)?;
+        let (ws_stream, _) = ws::connect_async(request)
+            .await
+            .map_err(map_ws_connect_error)?;
 
         Ok(Self {
             ws_stream,
@@ -1293,13 +1297,17 @@ fn build_tunnel_headers(
     Ok(headers)
 }
 
-fn map_ws_connect_error(error: tungstenite::Error) -> SdkError {
+fn map_ws_connect_error(error: WsConnectError) -> SdkError {
     match error {
-        tungstenite::Error::Http(response) => SdkError::ClientError(format!(
-            "desktop tunnel websocket handshake failed with HTTP {}",
-            response.status()
-        )),
-        other => map_ws_error(other),
+        WsConnectError::Io(io_error) => SdkError::Io(io_error),
+        WsConnectError::WebSocket(ws_error) => match ws_error {
+            tungstenite::Error::Http(response) => SdkError::ClientError(format!(
+                "desktop tunnel websocket handshake failed with HTTP {}",
+                response.status()
+            )),
+            other => map_ws_error(other),
+        },
+        other => SdkError::ClientError(format!("desktop tunnel {other}")),
     }
 }
 
@@ -1398,17 +1406,23 @@ mod tests {
 
     #[tokio::test]
     async fn closing_the_desktop_releases_the_socket_while_the_client_is_alive() {
-        use tokio::{io::AsyncReadExt, net::TcpListener};
-        use tokio_tungstenite::tungstenite::protocol::Role;
+        use tokio::{
+            io::AsyncReadExt,
+            net::{TcpListener, TcpStream},
+        };
+        use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::protocol::Role};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
-        let ws_stream =
-            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(socket), Role::Client, None)
-                .await;
+        let ws_stream = WebSocketStream::from_raw_socket(
+            MaybeTlsStream::Plain(crate::ws::WsTransport::plain(socket)),
+            Role::Client,
+            None,
+        )
+        .await;
         let client = SandboxDesktopClient {
             session: Arc::new(Mutex::new(DesktopState::Open(Box::new(DesktopSession {
                 transport: TunnelConnection {

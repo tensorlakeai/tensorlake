@@ -15,6 +15,7 @@ const OP_RESIZE: u8 = 0x01;
 const OP_READY: u8 = 0x02;
 const OP_EXIT: u8 = 0x03;
 const PTY_CLOSE_WAIT_TIMEOUT: Duration = Duration::from_millis(200);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Eq)]
 enum PtyBinaryFrame {
@@ -226,7 +227,7 @@ async fn attach_to_session_unchecked(
             .map_err(|e| CliError::Other(anyhow::anyhow!("invalid pty token header: {}", e)))?,
     );
 
-    let (ws_stream, _) = tokio_tungstenite::connect_async(request)
+    let (ws_stream, _) = tensorlake::ws::connect_async_with_timeout(request, WS_CONNECT_TIMEOUT)
         .await
         .map_err(|e| CliError::Other(anyhow::anyhow!("WebSocket connection failed: {}", e)))?;
 

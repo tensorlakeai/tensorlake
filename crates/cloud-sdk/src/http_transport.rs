@@ -5,13 +5,37 @@
 //! sockets use plaintext HTTP and an empty trust set, so HTTPS fails closed.
 //! Configure request policy on these builders; never construct a bare client.
 
-use std::sync::Once;
+use std::sync::{Arc, Once, OnceLock};
 
-fn ensure_rustls_provider() {
+pub(crate) fn ensure_rustls_provider() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
+}
+
+/// Rustls client configuration using the same bundled Mozilla roots as
+/// [`https_builder`], without consulting the host/guest CA store.
+pub(crate) fn rustls_client_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    Arc::clone(CONFIG.get_or_init(|| {
+        ensure_rustls_provider();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+            roots
+                .add(cert.clone())
+                .expect("bundled Mozilla root is a valid X.509 certificate");
+        }
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("ring provider supports safe default TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        )
+    }))
 }
 
 /// HTTP(S) transport with bundled Mozilla roots and normal certificate verification.
