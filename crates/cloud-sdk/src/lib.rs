@@ -47,6 +47,7 @@ pub mod sandbox_templates;
 pub mod sandboxes;
 pub mod sse;
 pub mod usage;
+pub mod ws;
 use artifact_storage::*;
 use sandbox_templates::*;
 use sandboxes::*;
