@@ -90,7 +90,8 @@ pub async fn sandboxes(ctx: &CliContext, window: UsageWindow, json: bool) -> Res
     }
 
     let window = &export.window;
-    println!("Window: {} to {}", window.window_start, window.window_end);
+    print_export_window(window);
+    println!("Run `tl usage snapshots` for storage by snapshot.");
     if export.sandboxes.is_empty() {
         println!("no sandbox usage found");
         return Ok(());
@@ -111,10 +112,7 @@ pub async fn snapshots(ctx: &CliContext, window: UsageWindow, json: bool) -> Res
         return Ok(());
     }
 
-    println!(
-        "Window: {} to {}",
-        export.window.window_start, export.window.window_end
-    );
+    print_export_window(&export.window);
     if export.snapshots.is_empty() {
         println!("no snapshot storage usage found");
         return Ok(());
@@ -171,13 +169,34 @@ pub async fn snapshots(ctx: &CliContext, window: UsageWindow, json: bool) -> Res
         println!("{USAGE_VALUE_NOTE}");
     }
     println!(
-        "Shared data can remain billed under a deleted snapshot's ID while another snapshot uses it."
+        "Shared data can remain billed under a deleted snapshot's ID while another billable snapshot or image in the project uses it."
     );
     Ok(())
 }
 
 const USAGE_VALUE_NOTE: &str =
     "Usage value is usage at the plan's overage rate, before included usage.";
+
+fn print_export_window(window: &SandboxUsageExportWindow) {
+    println!("Window: {} to {}", window.window_start, window.window_end);
+    if let Some(charge) = &window.attributed_usage_charge {
+        let basis = match charge.basis {
+            UsageChargeBasis::Invoice => "invoiced",
+            UsageChargeBasis::CurrentPriceEstimate => "estimated",
+            UsageChargeBasis::Unknown => "unknown basis",
+        };
+        println!(
+            "Window charge for sandboxes and snapshots ({basis}): {}",
+            format_minor(&charge.amount_minor, &charge.currency)
+        );
+    }
+    if let Some(value) = &window.attributed_usage_value {
+        println!(
+            "Window usage value for sandboxes and snapshots: {}",
+            format_minor(&value.amount_minor, &value.currency)
+        );
+    }
+}
 
 fn print_summary(summary: &UsageSummary) {
     println!(
@@ -345,29 +364,7 @@ fn print_sandboxes(sandboxes: &[SandboxUsage], window: &SandboxUsageExportWindow
 
     let count = sandboxes.len();
     let noun = if count == 1 { "sandbox" } else { "sandboxes" };
-    let mut totals = Vec::new();
-    if let Some(charge) = charge {
-        let basis = match charge.basis {
-            UsageChargeBasis::Invoice => "invoiced",
-            UsageChargeBasis::CurrentPriceEstimate => "estimated",
-            UsageChargeBasis::Unknown => "unknown basis",
-        };
-        totals.push(format!(
-            "{} charge ({basis})",
-            format_minor(&charge.amount_minor, &charge.currency)
-        ));
-    }
-    if let Some(value) = value {
-        totals.push(format!(
-            "{} usage value",
-            format_minor(&value.amount_minor, &value.currency)
-        ));
-    }
-    if totals.is_empty() {
-        println!("{count} {noun}");
-    } else {
-        println!("{count} {noun}, {}", totals.join(", "));
-    }
+    println!("{count} {noun}");
     if charge.is_none() && value.is_some() {
         println!(
             "The window crosses the billing period start, so it has no charge; showing usage value."

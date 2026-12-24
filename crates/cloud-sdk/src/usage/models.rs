@@ -172,8 +172,8 @@ pub struct SnapshotUsage {
     pub storage: AttributedResourceUsage,
 }
 
-/// Ongoing storage can remain under a deleted snapshot's ID while another
-/// snapshot still uses data stored by that snapshot.
+/// Shared data can remain billed under a deleted snapshot's ID while another
+/// billable snapshot or image in the project uses it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotUsageExport {

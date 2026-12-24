@@ -501,9 +501,8 @@ project and logical snapshot. Python's `UsageClient.snapshots()` and TypeScript'
 
 Both detail exports include the window totals. Add the sandbox and snapshot
 row amounts for the same time range to reconcile them with those totals.
-Snapshots can share stored data. If a surviving snapshot still uses data
-written by a deleted snapshot, that storage can remain billed under the
-deleted snapshot's ID.
+Shared data can remain billed under a deleted snapshot's ID while another
+billable snapshot or image in the project uses it.
 
 ## Cloud Volumes
 
