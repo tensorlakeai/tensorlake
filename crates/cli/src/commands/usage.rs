@@ -323,7 +323,6 @@ fn print_sandboxes(sandboxes: &[SandboxUsage], window: &SandboxUsageExportWindow
         "vCPU-hours",
         "Memory GiB-hours",
         "Disk GiB-hours",
-        "Snapshot GiB-hours",
         "Egress GiB",
     ];
     headers.extend(money_headers());
@@ -336,7 +335,6 @@ fn print_sandboxes(sandboxes: &[SandboxUsage], window: &SandboxUsageExportWindow
             Cell::new(&resources.cpu.quantity),
             Cell::new(&resources.memory.quantity),
             Cell::new(&resources.sandbox_storage.quantity),
-            Cell::new(&resources.snapshot_storage.quantity),
             Cell::new(&resources.network_egress.quantity),
         ];
         row.extend(money_cells(
