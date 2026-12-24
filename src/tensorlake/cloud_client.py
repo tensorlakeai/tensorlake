@@ -213,6 +213,23 @@ class CloudClient:
         except Exception as e:
             _raise_as_tensorlake_error(e)
 
+    def snapshot_usage_export_json(
+        self,
+        organization_id: str,
+        last: str | None = None,
+        from_date: str | None = None,
+        to_date: str | None = None,
+    ) -> str:
+        try:
+            return self._client.snapshot_usage_export_json(
+                organization_id=organization_id,
+                last=last,
+                from_date=from_date,
+                to_date=to_date,
+            )
+        except Exception as e:
+            _raise_as_tensorlake_error(e)
+
     # -- Git repository operations --
 
     def git_repo_url(self, project_id: str, repo: str) -> str:

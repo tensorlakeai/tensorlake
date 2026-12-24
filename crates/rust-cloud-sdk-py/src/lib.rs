@@ -244,6 +244,25 @@ impl CloudApiClient {
         })
     }
 
+    /// Billed storage and attribution per logical snapshot.
+    #[pyo3(signature = (organization_id, last=None, from_date=None, to_date=None))]
+    fn snapshot_usage_export_json(
+        &self,
+        organization_id: String,
+        last: Option<String>,
+        from_date: Option<String>,
+        to_date: Option<String>,
+    ) -> PyResult<String> {
+        let window = usage_window(last.as_deref(), from_date.as_deref(), to_date.as_deref())?;
+        self.run_with_retry(5, move |client| {
+            let usage = UsageClient::new(client, organization_id.clone());
+            async move {
+                let traced = usage.snapshots(window).await?;
+                serde_json::to_string(&*traced).map_err(SdkError::from)
+            }
+        })
+    }
+
     /// Return the project selected by ingress for Artifact Storage operations.
     ///
     /// This uses the ordinary short-lived Artifact Storage credential mint. It does not
@@ -3876,6 +3895,7 @@ where
 
 fn usage_window(last: Option<&str>, from: Option<&str>, to: Option<&str>) -> PyResult<UsageWindow> {
     UsageWindow::resolve(last, from, to)
+        .map(UsageWindow::freeze_lookback)
         .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
 }
 

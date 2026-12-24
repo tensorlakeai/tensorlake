@@ -18,7 +18,10 @@ use crate::{
 
 pub mod models;
 
-use models::{SandboxUsage, SandboxUsageExport, SandboxUsageExportWindow, UsageSummary};
+use models::{
+    SandboxUsage, SandboxUsageExport, SandboxUsageExportWindow, SnapshotUsage, SnapshotUsageExport,
+    UsageSummary,
+};
 
 /// The time window a usage read covers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,26 +76,36 @@ impl UsageWindow {
         }
     }
 
+    /// Resolve a lookback once, before a caller retries a usage request.
+    /// The server still resolves the current billing period when no dates are set.
+    pub fn freeze_lookback(self) -> Self {
+        self.lookback_at(Utc::now())
+    }
+
+    fn lookback_at(self, now: DateTime<Utc>) -> Self {
+        let days = match self {
+            Self::LastDay => 1,
+            Self::LastWeek => 7,
+            Self::Last30Days => 30,
+            _ => return self,
+        };
+        Self::Range {
+            from: now - Duration::days(days),
+            to: Some(now),
+        }
+    }
+
     /// The range query for this window. A lookback sends an exact range
     /// ending at `now`; the current period sends none, so the server resolves
     /// the billing period itself.
     fn range_query(self, now: DateTime<Utc>) -> Vec<(&'static str, String)> {
         let format = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Millis, true);
-        let days = match self {
-            Self::CurrentPeriod => return Vec::new(),
-            Self::Range { from, to } => {
-                let mut query = vec![("fromDate", format(from))];
-                query.extend(to.map(|to| ("toDate", format(to))));
-                return query;
-            }
-            Self::LastDay => 1,
-            Self::LastWeek => 7,
-            Self::Last30Days => 30,
+        let Self::Range { from, to } = self.lookback_at(now) else {
+            return Vec::new();
         };
-        vec![
-            ("fromDate", format(now - Duration::days(days))),
-            ("toDate", format(now)),
-        ]
+        let mut query = vec![("fromDate", format(from))];
+        query.extend(to.map(|to| ("toDate", format(to))));
+        query
     }
 }
 
@@ -118,38 +131,63 @@ impl FromStr for UsageWindow {
 enum ExportRecord {
     Window(Box<SandboxUsageExportWindow>),
     Sandbox(Box<SandboxUsage>),
+    Snapshot(Box<SnapshotUsage>),
     End { count: u64 },
 }
 
 /// Collect an export body, rejecting one that lacks its window header or its
 /// end record, or whose count disagrees: a stream cut short after the
 /// response started looks otherwise like a smaller, valid export.
-fn parse_export(body: &str) -> Result<SandboxUsageExport, SdkError> {
+fn parse_export_rows<T>(
+    body: &str,
+    kind: &str,
+    rows_name: &str,
+    detail: impl Fn(ExportRecord) -> Option<T>,
+) -> Result<(SandboxUsageExportWindow, Vec<T>), SdkError> {
     let incomplete =
-        |detail: &str| SdkError::ClientError(format!("incomplete sandbox usage export: {detail}"));
+        |error: &str| SdkError::ClientError(format!("incomplete {kind} usage export: {error}"));
     let mut lines = body.lines().filter(|line| !line.trim().is_empty());
     let window = match lines.next().map(serde_json::from_str::<ExportRecord>) {
         Some(Ok(ExportRecord::Window(window))) => *window,
         Some(Err(err)) => return Err(err.into()),
         _ => return Err(incomplete("missing window header")),
     };
-    let mut sandboxes = Vec::new();
-    for line in lines {
+    let mut rows = Vec::new();
+    while let Some(line) = lines.next() {
         match serde_json::from_str::<ExportRecord>(line)? {
-            ExportRecord::Sandbox(sandbox) => sandboxes.push(*sandbox),
-            ExportRecord::End { count } if count == sandboxes.len() as u64 => {
-                return Ok(SandboxUsageExport { window, sandboxes });
-            }
             ExportRecord::End { count } => {
-                return Err(incomplete(&format!(
-                    "expected {count} sandboxes, received {}",
-                    sandboxes.len()
-                )));
+                if usize::try_from(count).ok() != Some(rows.len()) {
+                    return Err(incomplete(&format!(
+                        "expected {count} {rows_name}, received {}",
+                        rows.len()
+                    )));
+                }
+                if lines.next().is_some() {
+                    return Err(incomplete("records follow the end record"));
+                }
+                return Ok((window, rows));
             }
             ExportRecord::Window(_) => return Err(incomplete("repeated window header")),
+            row => rows.push(detail(row).ok_or_else(|| incomplete("unexpected detail record"))?),
         }
     }
     Err(incomplete("missing end record"))
+}
+
+fn parse_export(body: &str) -> Result<SandboxUsageExport, SdkError> {
+    let (window, sandboxes) = parse_export_rows(body, "sandbox", "sandboxes", |row| match row {
+        ExportRecord::Sandbox(sandbox) => Some(*sandbox),
+        _ => None,
+    })?;
+    Ok(SandboxUsageExport { window, sandboxes })
+}
+
+fn parse_snapshot_export(body: &str) -> Result<SnapshotUsageExport, SdkError> {
+    let (window, snapshots) = parse_export_rows(body, "snapshot", "snapshots", |row| match row {
+        ExportRecord::Snapshot(snapshot) => Some(*snapshot),
+        _ => None,
+    })?;
+    Ok(SnapshotUsageExport { window, snapshots })
 }
 
 #[derive(Clone)]
@@ -194,7 +232,30 @@ impl UsageClient {
         &self,
         window: UsageWindow,
     ) -> Result<Traced<SandboxUsageExport>, SdkError> {
-        let path = self.endpoint("/sandboxes/export")?;
+        let body = self.export_body("/sandboxes/export", window).await?;
+        Ok(Traced::new(body.trace_id.clone(), parse_export(&body)?))
+    }
+
+    /// Billed GiB-hours and attributed cost by project and logical snapshot.
+    /// The header totals cover both detail exports. Sum snapshot and sandbox
+    /// row amounts to reconcile with the header.
+    pub async fn snapshots(
+        &self,
+        window: UsageWindow,
+    ) -> Result<Traced<SnapshotUsageExport>, SdkError> {
+        let body = self.export_body("/snapshots/export", window).await?;
+        Ok(Traced::new(
+            body.trace_id.clone(),
+            parse_snapshot_export(&body)?,
+        ))
+    }
+
+    async fn export_body(
+        &self,
+        suffix: &str,
+        window: UsageWindow,
+    ) -> Result<Traced<String>, SdkError> {
+        let path = self.endpoint(suffix)?;
         let query = window.range_query(Utc::now());
         let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let req = self
@@ -206,7 +267,7 @@ impl UsageClient {
         let traced = self.client.execute_traced(req).await?;
         let trace_id = traced.trace_id.clone();
         let body = traced.into_inner().text().await?;
-        Ok(Traced::new(trace_id, parse_export(&body)?))
+        Ok(Traced::new(trace_id, body))
     }
 }
 
@@ -283,6 +344,18 @@ mod tests {
     }
 
     const WINDOW: &str = r#"{"type":"window","windowStart":"2026-10-01T00:00:00.000Z","windowEnd":"2026-10-28T12:00:00.000Z","attributedUsageCharge":null,"includedUsage":null,"attributedUsageValue":null}"#;
+
+    #[test]
+    fn snapshot_export_validates_records_across_batches() {
+        let row = r#"{"type":"snapshot","snapshotId":"s1","project":null,"quantity":"16","unit":"GiB-hour","attributedAmountMinor":null,"usageValueAmountMinor":"2"}"#;
+        let complete = format!("{WINDOW}\n{row}\n{{\"type\":\"end\",\"count\":1}}\n");
+        let export = parse_snapshot_export(&complete).unwrap();
+        assert_eq!(export.snapshots[0].snapshot_id, "s1");
+        assert_eq!(export.snapshots[0].storage.quantity, "16");
+        assert!(parse_export(&complete).is_err());
+        assert!(parse_snapshot_export(&format!("{WINDOW}\n{row}\n")).is_err());
+        assert!(parse_snapshot_export(&format!("{complete}{row}\n")).is_err());
+    }
 
     #[test]
     fn export_requires_the_end_record_and_matching_count() {

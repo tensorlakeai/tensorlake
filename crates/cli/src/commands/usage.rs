@@ -99,6 +99,83 @@ pub async fn sandboxes(ctx: &CliContext, window: UsageWindow, json: bool) -> Res
     Ok(())
 }
 
+pub async fn snapshots(ctx: &CliContext, window: UsageWindow, json: bool) -> Result<()> {
+    let export = usage_client(ctx)?
+        .snapshots(window)
+        .await
+        .map_err(map_sdk_error)?
+        .into_inner();
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&export)?);
+        return Ok(());
+    }
+
+    println!(
+        "Window: {} to {}",
+        export.window.window_start, export.window.window_end
+    );
+    if export.snapshots.is_empty() {
+        println!("no snapshot storage usage found");
+        return Ok(());
+    }
+
+    let charge = export.window.attributed_usage_charge.as_ref();
+    let value = export.window.attributed_usage_value.as_ref();
+    let mut headers = vec!["Snapshot", "Project", "GiB-hours"];
+    if charge.is_some() {
+        headers.push("Charge");
+    }
+    if value.is_some() {
+        headers.push("Usage value");
+    }
+    let mut table = new_table(&headers);
+    for snapshot in &export.snapshots {
+        let project = snapshot
+            .project
+            .as_ref()
+            .map(|project| project.project_name.as_str());
+        let mut row = vec![
+            Cell::new(&snapshot.snapshot_id),
+            Cell::new(project.unwrap_or("-")),
+            Cell::new(&snapshot.storage.quantity),
+        ];
+        if let Some(charge) = charge {
+            row.push(Cell::new(
+                snapshot
+                    .storage
+                    .attributed_amount_minor
+                    .as_ref()
+                    .map_or_else(
+                        || "-".to_owned(),
+                        |amount| format_minor(amount, &charge.currency),
+                    ),
+            ));
+        }
+        if let Some(value) = value {
+            row.push(Cell::new(
+                snapshot
+                    .storage
+                    .usage_value_amount_minor
+                    .as_ref()
+                    .map_or_else(
+                        || "-".to_owned(),
+                        |amount| format_minor(amount, &value.currency),
+                    ),
+            ));
+        }
+        table.add_row(row);
+    }
+    println!("{table}");
+    if value.is_some() {
+        println!("{USAGE_VALUE_NOTE}");
+    }
+    println!(
+        "Shared data can remain billed under a deleted snapshot's ID while another snapshot uses it."
+    );
+    Ok(())
+}
+
 const USAGE_VALUE_NOTE: &str =
     "Usage value is usage at the plan's overage rate, before included usage.";
 
@@ -170,7 +247,7 @@ fn print_summary(summary: &UsageSummary) {
         print_compute_units(summary);
         return;
     }
-    println!("Run `tl usage sandboxes` for cost per project and sandbox.");
+    println!("Run `tl usage sandboxes` or `tl usage snapshots` for itemized costs.");
 }
 
 fn print_compute_units(summary: &UsageSummary) {

@@ -28,6 +28,8 @@ export type {
   ResourceUsage,
   SandboxUsage,
   SandboxUsageExport,
+  SnapshotUsage,
+  SnapshotUsageExport,
   UsageCharge,
   UsageClientOptions,
   UsageLookback,

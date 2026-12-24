@@ -210,6 +210,8 @@ struct UsageArgs {
 enum UsageCommands {
     /// List usage and attributed cost per sandbox
     Sandboxes,
+    /// List billed storage and attributed cost per logical snapshot
+    Snapshots,
 }
 
 use std::path::PathBuf;
@@ -2403,6 +2405,9 @@ async fn run_command(
                 None => commands::usage::summary(ctx, window, json).await,
                 Some(UsageCommands::Sandboxes) => {
                     commands::usage::sandboxes(ctx, window, json).await
+                }
+                Some(UsageCommands::Snapshots) => {
+                    commands::usage::snapshots(ctx, window, json).await
                 }
             }
         }

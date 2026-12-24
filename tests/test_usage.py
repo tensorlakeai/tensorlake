@@ -46,7 +46,7 @@ def _sandbox(sandbox_id: str, amount: str) -> dict:
     }
 
 
-def _export(sandboxes: list[dict], end: bool = True) -> bytes:
+def _export(rows: list[dict], end: bool = True, kind: str = "sandbox") -> bytes:
     records = [
         {
             "type": "window",
@@ -60,10 +60,10 @@ def _export(sandboxes: list[dict], end: bool = True) -> bytes:
             "includedUsage": None,
             "attributedUsageValue": None,
         },
-        *({"type": "sandbox", **sandbox} for sandbox in sandboxes),
+        *({"type": kind, **row} for row in rows),
     ]
     if end:
-        records.append({"type": "end", "count": len(sandboxes)})
+        records.append({"type": "end", "count": len(rows)})
     return "".join(json.dumps(record) + "\n" for record in records).encode()
 
 
@@ -97,10 +97,32 @@ class _UsageHandler(BaseHTTPRequestHandler):
                 ],
             }
         else:
-            body = _export(
-                [_sandbox("sb-1", "200"), _sandbox("sb-2", "100")],
-                end=not self.server.truncate_export,
-            )
+            if url.path.endswith("/snapshots/export"):
+                if self.server.snapshot_failures_remaining:
+                    self.server.snapshot_failures_remaining -= 1
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = _export(
+                    [
+                        {
+                            "snapshotId": "s1",
+                            "project": {
+                                "projectId": "proj-1",
+                                "projectName": "Default",
+                            },
+                            **_resource("16.000000000001", "GiB-hour", "300"),
+                        }
+                    ],
+                    end=not self.server.truncate_export,
+                    kind="snapshot",
+                )
+            else:
+                body = _export(
+                    [_sandbox("sb-1", "200"), _sandbox("sb-2", "100")],
+                    end=not self.server.truncate_export,
+                )
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.send_header("Content-Length", str(len(body)))
@@ -120,6 +142,7 @@ class TestUsageClient(unittest.TestCase):
         self.server = HTTPServer(("127.0.0.1", 0), _UsageHandler)
         self.server.requests = []
         self.server.truncate_export = False
+        self.server.snapshot_failures_remaining = 0
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.client = UsageClient(
@@ -132,6 +155,21 @@ class TestUsageClient(unittest.TestCase):
         self.client.close()
         self.server.shutdown()
         self.server.server_close()
+
+    def test_snapshot_storage_keeps_decimal_precision(self):
+        usage = self.client.snapshots()
+        self.assertEqual(len(usage.snapshots), 1)
+        self.assertEqual(usage.snapshots[0].snapshot_id, "s1")
+        self.assertEqual(usage.snapshots[0].quantity, Decimal("16.000000000001"))
+        self.assertEqual(usage.snapshots[0].attributed_amount_minor, 300)
+
+    def test_snapshot_export_retries_transient_status_in_same_window(self):
+        self.server.snapshot_failures_remaining = 1
+        self.assertEqual(
+            self.client.snapshots(last="7d").snapshots[0].snapshot_id, "s1"
+        )
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual(self.server.requests[0], self.server.requests[1])
 
     def test_summary_for_current_period_sends_no_dates(self):
         summary = self.client.summary()

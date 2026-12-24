@@ -13,7 +13,7 @@ type Call = {
 };
 
 /** Stand in for the napi NativeUsageClient; the Rust client owns the wire. */
-function installUsageStub(responses: { summary?: unknown; sandboxes?: unknown; error?: Error }) {
+function installUsageStub(responses: { summary?: unknown; sandboxes?: unknown; snapshots?: unknown; error?: Error }) {
   const calls: Call[] = [];
   let constructed: unknown[] = [];
   __setNativeSandboxBindingForTest({
@@ -30,6 +30,11 @@ function installUsageStub(responses: { summary?: unknown; sandboxes?: unknown; e
         calls.push({ method: "sandboxes", last, fromDate, toDate });
         if (responses.error) throw responses.error;
         return { traceId: "trace", json: JSON.stringify(responses.sandboxes) };
+      }
+      async snapshots(last: string | null, fromDate: string | null, toDate: string | null) {
+        calls.push({ method: "snapshots", last, fromDate, toDate });
+        if (responses.error) throw responses.error;
+        return { traceId: "trace", json: JSON.stringify(responses.snapshots) };
       }
     },
   } as unknown as NativeSandboxBinding);
@@ -64,6 +69,15 @@ describe("UsageClient", () => {
     expect(stub.calls).toEqual([{ method: "sandboxes", last: "30d", fromDate: null, toDate: null }]);
     expect(usage.sandboxes.map((s) => s.sandboxId)).toEqual(["sb-1", "sb-2"]);
     expect(usage.attributedUsageCharge?.basis).toBe("invoice");
+  });
+
+  it("reads billed snapshot storage with precise decimal quantities", async () => {
+    const snapshots = [{ snapshotId: "s1", quantity: "16.000000000001" }];
+    const stub = installUsageStub({ snapshots: { ...EXPORT, snapshots } });
+    const client = new UsageClient({ apiKey: "key", organizationId: "org-1" });
+
+    expect((await client.snapshots({ last: "7d" })).snapshots).toEqual(snapshots);
+    expect(stub.calls).toEqual([{ method: "snapshots", last: "7d", fromDate: null, toDate: null }]);
   });
 
   it("reads the current period summary without a lookback", async () => {
