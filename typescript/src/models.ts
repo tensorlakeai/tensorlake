@@ -151,6 +151,8 @@ export interface CreateNetworkOptions {
 }
 
 export interface NetworkInfo {
+  /** True for the built-in project network, which cannot be deleted. */
+  isDefault: boolean;
   id: string;
   namespace: string;
   cidr: string;

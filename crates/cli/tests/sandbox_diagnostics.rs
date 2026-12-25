@@ -386,3 +386,23 @@ async fn ls_quiet_keeps_ids_only_for_gpu_and_cpu_sandboxes() {
         assert_eq!(stdout, "sbx-gpu\nsbx-cpu\n");
     }
 }
+
+#[tokio::test]
+async fn network_list_includes_the_empty_default_and_describe_labels_virtual_ips() {
+    let list: Value = serde_json::from_str(r#"{"networks":[{"id":"default","namespace":"local","cidr":"100.64.0.0/10","is_default":true,"members":0,"vni":0,"created_at_ms":0}]}"#).unwrap();
+    let result = run_cli(&["network", "ls"], vec![(200, list)]).await;
+    assert!(result.status.success(), "{result:?}");
+    let output = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        output.contains("default") && output.contains("100.64.0.0/10"),
+        "{output}"
+    );
+    let detail: Value = serde_json::from_str(r#"{"id":"default","namespace":"local","cidr":"100.64.0.0/10","is_default":true,"members":1,"vni":0,"created_at_ms":0,"members_list":[{"sandbox_id":"sbx-1","address":"100.64.0.2"}]}"#).unwrap();
+    let result = run_cli(&["network", "describe", "default"], vec![(200, detail)]).await;
+    assert!(result.status.success(), "{result:?}");
+    let output = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        output.contains("Virtual IP") && output.contains("100.64.0.2"),
+        "{output}"
+    );
+}

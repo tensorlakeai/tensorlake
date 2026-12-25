@@ -1793,7 +1793,7 @@ class SandboxClient:
             _raise_as_sandbox_error(e)
 
     def list_networks(self) -> TracedIterator[NetworkInfo]:
-        """List private networks in the project."""
+        """List the default network and all custom networks in the project."""
         try:
             trace_id, response = self._rust_client.list_networks_json()
             data = ListNetworksResponse.model_validate_json(response)

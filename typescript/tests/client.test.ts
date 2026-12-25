@@ -73,12 +73,13 @@ describe("SandboxClient", () => {
   });
 
   it("keeps client credentials out of network payloads and decodes members", async () => {
-    const network = { id: "build-net", cidr: "10.42.0.0/24", created_at_ms: 123 };
+    const network = { id: "build-net", cidr: "10.42.0.0/24", created_at_ms: 123, is_default: false };
+    const builtin = { id: "default", cidr: "100.64.0.0/10", members: 1, is_default: true };
     const response = (data: object) => ({ traceId: "net", json: JSON.stringify(data) });
     const stub = installNativeStub({
       client: {
         createNetwork: vi.fn(async () => response(network)),
-        listNetworks: vi.fn(async () => response({ networks: [network] })),
+        listNetworks: vi.fn(async () => response({ networks: [builtin, network] })),
         getNetwork: vi.fn(async () => response({
           ...network,
           members_list: [{ sandbox_id: "sbx-1", address: "10.42.0.10" }],
@@ -91,7 +92,9 @@ describe("SandboxClient", () => {
     expect(created.createdAtMs).toBe(123);
     const list = await Sandbox.listNetworks(options);
     expect(list.traceId).toBe("net");
-    expect(list[0].id).toBe(created.id);
+    expect(list[0]).toMatchObject({ id: "default", cidr: "100.64.0.0/10", isDefault: true, members: 1 });
+    expect(list[1].id).toBe(created.id);
+    expect(list[1].isDefault).toBe(false);
     const details = await Sandbox.getNetwork(created.id, options);
     expect(details.membersList[0]).toEqual({ sandboxId: "sbx-1", address: "10.42.0.10" });
     await Sandbox.deleteNetwork(created.id, options);

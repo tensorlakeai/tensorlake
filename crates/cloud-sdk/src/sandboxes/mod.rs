@@ -1034,12 +1034,69 @@ impl SandboxesClient {
         self.client.execute_json(req).await
     }
 
+    /// Include the built-in project network. Follow its member pages without
+    /// retaining individual addresses when only the count is needed.
     pub async fn list_networks(&self) -> Result<Traced<ListNetworksResponse>, SdkError> {
         let req = self
             .client
             .request(Method::GET, &self.endpoint("networks"))
             .build()?;
-        self.client.execute_read_json(req).await
+        let mut list = self
+            .client
+            .execute_read_json::<ListNetworksResponse>(req)
+            .await?;
+        for network in &mut list.networks {
+            self.complete_network(network, None).await?;
+        }
+        Ok(list)
+    }
+
+    async fn complete_network(
+        &self,
+        network: &mut NetworkInfo,
+        mut addresses: Option<&mut Vec<models::NetworkMember>>,
+    ) -> Result<(), SdkError> {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(cursor) = network.next_cursor.take() {
+            if !network.is_default
+                || cursor.is_empty()
+                || seen.len() >= MAX_LIST_PAGES - 1
+                || !seen.insert(cursor.clone())
+            {
+                return Err(SdkError::ClientError(
+                    "invalid or excessive network pagination".into(),
+                ));
+            }
+            let req = self
+                .client
+                .request(Method::GET, &self.network_endpoint(&network.id)?)
+                .query(&[("cursor", cursor)])
+                .build()?;
+            let page = self
+                .client
+                .execute_read_json::<NetworkDetails>(req)
+                .await?
+                .into_inner();
+            if !page.network.is_default
+                || page.network.id != network.id
+                || page.network.namespace != network.namespace
+                || page.network.cidr != network.cidr
+                || usize::try_from(page.network.members).ok() != Some(page.members_list.len())
+            {
+                return Err(SdkError::ClientError(
+                    "inconsistent default network page".into(),
+                ));
+            }
+            network.members = network
+                .members
+                .checked_add(page.network.members)
+                .ok_or_else(|| SdkError::ClientError("network member count overflow".into()))?;
+            network.next_cursor = page.network.next_cursor;
+            if let Some(list) = addresses.as_mut() {
+                list.extend(page.members_list);
+            }
+        }
+        Ok(())
     }
 
     fn network_endpoint(&self, id: &str) -> Result<String, SdkError> {
@@ -1056,7 +1113,11 @@ impl SandboxesClient {
             .client
             .request(Method::GET, &self.network_endpoint(id)?)
             .build()?;
-        self.client.execute_read_json(req).await
+        let mut result = self.client.execute_read_json::<NetworkDetails>(req).await?;
+        let details = &mut *result;
+        self.complete_network(&mut details.network, Some(&mut details.members_list))
+            .await?;
+        Ok(result)
     }
 
     /// Delete an empty network.
