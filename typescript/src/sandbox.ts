@@ -1114,7 +1114,7 @@ export class Sandbox {
     }
   }
 
-  /** List private networks in the project. */
+  /** List the default network and all custom networks in the project. */
   static async listNetworks(
     options?: Partial<SandboxClientOptions>,
   ): Promise<Traced<NetworkInfo[]>> {

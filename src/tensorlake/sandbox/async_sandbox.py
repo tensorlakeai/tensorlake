@@ -306,7 +306,7 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
     async def list_networks(
         cls, **options: Unpack[_NetworkClientOptions]
     ) -> TracedIterator[NetworkInfo]:
-        """List private networks in the project."""
+        """List the default network and all custom networks in the project."""
         from .async_client import AsyncSandboxClient
 
         async with AsyncSandboxClient(_internal=True, **options) as client:

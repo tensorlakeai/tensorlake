@@ -91,13 +91,13 @@ pub enum Commands {
         #[arg(long)]
         cidr: Option<String>,
     },
-    /// List networks in the project
+    /// List the built-in default network and private networks in this project
     #[command(alias = "list")]
     Ls,
-    /// Show a network and its members' private addresses
+    /// Show a network and its members’ addresses, including default virtual IPs
     #[command(alias = "get")]
     Describe { id: String },
-    /// Delete an empty network
+    /// Delete an empty custom network
     #[command(alias = "delete")]
     Rm { id: String },
 }
@@ -116,7 +116,11 @@ pub async fn run(ctx: &CliContext, command: Commands) -> Result<()> {
             let mut table = new_table(&["Network", "CIDR", "Members"]);
             for network in &response.networks {
                 table.add_row(vec![
-                    Cell::new(&network.id),
+                    Cell::new(if network.is_default && network.id != "default" {
+                        format!("{} (built-in)", network.id)
+                    } else {
+                        network.id.clone()
+                    }),
                     Cell::new(&network.cidr),
                     Cell::new(network.members),
                 ]);
@@ -128,7 +132,12 @@ pub async fn run(ctx: &CliContext, command: Commands) -> Result<()> {
             println!("Network: {}", details.network.id);
             println!("CIDR: {}", details.network.cidr);
             println!("Members: {}", details.network.members);
-            let mut table = new_table(&["Sandbox ID", "Private IP"]);
+            let address = if details.network.is_default {
+                "Virtual IP"
+            } else {
+                "Private IP"
+            };
+            let mut table = new_table(&["Sandbox ID", address]);
             for member in &details.members_list {
                 table.add_row(vec![
                     Cell::new(&member.sandbox_id),

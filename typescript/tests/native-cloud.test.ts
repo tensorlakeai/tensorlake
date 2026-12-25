@@ -26,6 +26,26 @@ describe.skipIf(process.env.TENSORLAKE_TEST_NATIVE_CLOUD !== "1")("native sandbo
     await new Promise<void>((resolve) => server.close(() => resolve()));
     vi.restoreAllMocks();
   });
+  it("returns default network metadata and virtual IPs through the native client", async () => {
+    const network = {
+      id: "default", namespace: "local", cidr: "100.64.0.0/10", members: 1,
+      vni: 0, created_at_ms: 0, is_default: true,
+    };
+    handler = (request, response) => {
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify(request.url?.endsWith("/networks")
+        ? { networks: [network] }
+        : { ...network, members_list: [{ sandbox_id: "sb-1", address: "100.64.0.1" }] }));
+    };
+    const client = new SandboxClient({ apiUrl: url, apiKey: "test" }, true);
+    clients.push(client);
+    const [builtin] = await client.listNetworks();
+    expect(builtin).toMatchObject({ id: "default", isDefault: true, members: 1 });
+    const details = await client.getNetwork(builtin.id);
+    expect(details.isDefault).toBe(true);
+    expect(details.membersList).toEqual([{ sandboxId: "sb-1", address: "100.64.0.1" }]);
+  });
+
   it.each([ResizeStatus.WAITING_FOR_CAPACITY, ResizeStatus.MIGRATING])("waits through resize %s and a pending sandbox migration", async (admittedStatus) => {
     function observation(resizeStatus: string, sandboxStatus = "running") {
       return {

@@ -288,6 +288,12 @@ pub struct CreateNetworkRequest {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NetworkInfo {
+    /// Built-in project network. Omit membership at sandbox creation to join it.
+    #[serde(default)]
+    pub is_default: bool,
+    /// Continuation for the built-in network. Consumed by list/get.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub id: String,
     pub namespace: String,
     pub cidr: String,

@@ -16,6 +16,16 @@ NETWORK = {
     "members": 0,
     "created_at_ms": 123,
 }
+DEFAULT = {
+    "id": "default",
+    "namespace": "default",
+    "cidr": "100.64.0.0/10",
+    "is_default": True,
+    "vni": 0,
+    "members": 1,
+    "created_at_ms": 0,
+}
+VIP = {"sandbox_id": "sbx-2", "address": "100.64.0.19"}
 MEMBER = {"sandbox_id": "sbx-1", "address": "10.42.0.10"}
 
 
@@ -39,7 +49,9 @@ class TestNetworkTransport(unittest.TestCase):
                     if self.command == "POST":
                         status, data = 201, NETWORK
                     else:
-                        data = {"networks": [NETWORK]}
+                        data = {"networks": [DEFAULT, NETWORK]}
+                elif self.path.endswith("/networks/default"):
+                    data = {**DEFAULT, "members_list": [VIP]}
                 elif self.path.endswith("/networks/build-net"):
                     data = {**NETWORK, "members": 1, "members_list": [MEMBER]}
                 elif self.path.endswith("/sandboxes"):
@@ -87,7 +99,14 @@ class TestNetworkTransport(unittest.TestCase):
         self.assertEqual(
             self.requests[-1][2], {"id": "build-net", "cidr": NETWORK["cidr"]}
         )
-        self.assertEqual(list(Sandbox.list_networks(**self.options))[0].id, net.id)
+        default, custom = Sandbox.list_networks(**self.options)
+        self.assertTrue(default.is_default)
+        self.assertEqual(default.cidr, DEFAULT["cidr"])
+        self.assertEqual(custom.id, net.id)
+        self.assertFalse(custom.is_default)
+        builtin = Sandbox.get_network(default.id, **self.options)
+        self.assertTrue(builtin.is_default)
+        self.assertEqual(builtin.members_list[0].address, VIP["address"])
         details = Sandbox.get_network(net.id, **self.options)
         self.assertEqual(details.members_list[0].address, MEMBER["address"])
         Sandbox.delete_network(net.id, **self.options)
@@ -98,9 +117,12 @@ class TestNetworkTransport(unittest.TestCase):
         async def run():
             net = await AsyncSandbox.create_network(**self.options)
             self.assertEqual(self.requests[-1][2], {})
-            self.assertEqual(
-                list(await AsyncSandbox.list_networks(**self.options))[0].id, net.id
-            )
+            default, custom = await AsyncSandbox.list_networks(**self.options)
+            self.assertTrue(default.is_default)
+            self.assertFalse(custom.is_default)
+            self.assertEqual(custom.id, net.id)
+            builtin = await AsyncSandbox.get_network(default.id, **self.options)
+            self.assertEqual(builtin.members_list[0].sandbox_id, VIP["sandbox_id"])
             details = await AsyncSandbox.get_network(net.id, **self.options)
             self.assertEqual(details.members_list[0].sandbox_id, "sbx-1")
             await AsyncSandbox.delete_network(net.id, **self.options)

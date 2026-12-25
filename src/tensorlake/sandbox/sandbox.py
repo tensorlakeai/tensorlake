@@ -412,7 +412,7 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
     def list_networks(
         cls, **options: Unpack[_NetworkClientOptions]
     ) -> TracedIterator[NetworkInfo]:
-        """List private networks in the project."""
+        """List the default network and all custom networks in the project."""
         from .client import SandboxClient
 
         with SandboxClient(_internal=True, **options) as client:

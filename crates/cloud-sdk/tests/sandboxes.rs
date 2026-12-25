@@ -2681,6 +2681,56 @@ async fn auto_resume_unnamed_rejection_preserves_server_error() {
 }
 
 #[tokio::test]
+async fn default_network_follows_filtered_member_pages_for_list_and_describe() {
+    const LIST: &str = r#"{"networks":[{"id":"default","namespace":"local","cidr":"100.64.0.0/10","is_default":true,"members":1,"vni":0,"created_at_ms":0,"next_cursor":"p2"},{"id":"build-net","namespace":"local","cidr":"10.42.0.0/24","members":1,"vni":10,"created_at_ms":123}]}"#;
+    const FIRST: &str = r#"{"id":"default","namespace":"local","cidr":"100.64.0.0/10","is_default":true,"members":1,"vni":0,"created_at_ms":0,"members_list":[{"sandbox_id":"sbx-1","address":"100.64.0.1"}],"next_cursor":"p2"}"#;
+    const EMPTY: &str = r#"{"id":"default","namespace":"local","cidr":"100.64.0.0/10","is_default":true,"members":0,"vni":0,"created_at_ms":0,"members_list":[],"next_cursor":"p3"}"#;
+    const LAST: &str = r#"{"id":"default","namespace":"local","cidr":"100.64.0.0/10","is_default":true,"members":1,"vni":0,"created_at_ms":0,"members_list":[{"sandbox_id":"sbx-2","address":"100.64.0.2"}]}"#;
+    let (url, server) = scripted_server(vec![
+        (200, LIST),
+        (200, EMPTY),
+        (200, LAST),
+        (200, FIRST),
+        (200, EMPTY),
+        (200, LAST),
+    ])
+    .await;
+    let client = SandboxesClient::new(ClientBuilder::new(&url).build().unwrap(), "local", false);
+    let list = client.list_networks().await.unwrap();
+    assert!(list.networks[0].is_default);
+    assert_eq!(list.networks[0].members, 2);
+    assert!(list.networks[0].next_cursor.is_none());
+    assert!(!list.networks[1].is_default);
+    let details = client.get_network("default").await.unwrap();
+    assert_eq!(details.network, list.networks[0]);
+    assert_eq!(details.members_list.len(), 2);
+    assert_eq!(details.members_list[1].address, "100.64.0.2");
+    let requests = server.await.unwrap();
+    for index in [1, 4] {
+        assert_eq!(
+            request_line(&requests[index]),
+            "GET /networks/default?cursor=p2 HTTP/1.1"
+        );
+        assert_eq!(
+            request_line(&requests[index + 1]),
+            "GET /networks/default?cursor=p3 HTTP/1.1"
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_network_rejects_repeated_cursors() {
+    const PAGE: &str = r#"{"id":"default","namespace":"local","cidr":"100.64.0.0/10","is_default":true,"members":0,"vni":0,"created_at_ms":0,"members_list":[],"next_cursor":"p2"}"#;
+    let (url, server) = scripted_server(vec![(200, PAGE), (200, PAGE)]).await;
+    let client = SandboxesClient::new(ClientBuilder::new(&url).build().unwrap(), "local", false);
+    assert!(matches!(
+        client.get_network("default").await,
+        Err(SdkError::ClientError(_))
+    ));
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn network_lifecycle_uses_project_or_namespaced_routes() {
     const SUMMARY: &str = r#"{"id":"build-net","namespace":"local","cidr":"10.42.0.0/24","members":0,"vni":10,"created_at_ms":123}"#;
     const LIST: &str = r#"{"networks":[{"id":"build-net","namespace":"local","cidr":"10.42.0.0/24","members":0,"vni":10,"created_at_ms":123}]}"#;

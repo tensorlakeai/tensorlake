@@ -302,7 +302,7 @@ class NetworkAttachment(BaseModel):
 
 
 class NetworkInfo(BaseModel):
-    """A private network in the selected project."""
+    """A project network. The built-in default network cannot be deleted."""
 
     id: str
     namespace: str
@@ -310,6 +310,7 @@ class NetworkInfo(BaseModel):
     vni: int
     members: int
     created_at_ms: int
+    is_default: bool = False
 
 
 class NetworkMember(BaseModel):
