@@ -4,7 +4,7 @@ import json
 import warnings
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Annotated, Any, Literal, TypeVar
+from typing import Annotated, Any, Literal, TypedDict, TypeVar
 from urllib.parse import urlparse, urlunparse
 
 from pydantic import (
@@ -270,24 +270,75 @@ explicit instruction. Containers in the pool become unrestricted.
 """
 
 
+class _NetworkClientOptions(TypedDict, total=False):
+    """Connection overrides shared by the network management methods."""
+
+    api_url: str
+    api_key: str | None
+    organization_id: str | None
+    project_id: str | None
+    namespace: str | None
+    request_timeout: float
+
+
+class CreateNetworkRequest(BaseModel):
+    id: str | None = None
+    cidr: str | None = None
+
+
+class NetworkMembership(BaseModel):
+    """Join a network at creation. Omit address for automatic assignment."""
+
+    network: str
+    address: str | None = None
+
+
+class NetworkAttachment(BaseModel):
+    """The private address assigned to a sandbox."""
+
+    network: str
+    address: str
+    cidr: str
+
+
+class NetworkInfo(BaseModel):
+    """A private network in the selected project."""
+
+    id: str
+    namespace: str
+    cidr: str
+    vni: int
+    members: int
+    created_at_ms: int
+
+
+class NetworkMember(BaseModel):
+    sandbox_id: str
+    address: str
+
+
+class NetworkDetails(NetworkInfo):
+    members_list: list[NetworkMember]
+
+
+class ListNetworksResponse(BaseModel):
+    networks: list[NetworkInfo]
+
+
 class NetworkConfig(BaseModel):
-    """Egress network access control policy for a sandbox.
+    """Ingress and egress firewall rules for a sandbox.
 
-    Enforced host-side per sandbox. ``deny_out`` takes precedence over
-    ``allow_out``: a destination matched by both is blocked. Established and
-    related connections are always permitted (stateful firewall).
+    Inbound rules match source IPv4 addresses or ranges. Deny rules win.
+    For virtual IP connections, allow the peer on both ends. Entries for
+    peer virtual IPs alone do not restrict outbound internet access.
 
-    When ``allow_out`` is empty, ``allow_internet_access`` is a simple switch:
-    ``True`` (the default) allows all outbound traffic except ``deny_out``
-    matches; ``False`` blocks all egress, including DNS. A non-empty
-    ``allow_out`` makes the sandbox default-deny in both modes: only the
-    listed destinations are reachable. ``allow_internet_access`` then only
-    controls DNS: ``True`` implicitly allows the sandbox's resolver, so
-    hostname entries work; ``False`` blocks DNS unless the resolver's IP is
-    itself listed in ``allow_out``, so hostname entries need the resolver IP
-    alongside them (or use IP/CIDR entries only).
+    By default the sandbox can reach the internet. Set allow_internet_access
+    to False to block internet access, including DNS. Listing internet
+    destinations in allow_out limits access to those destinations in either
+    mode. With internet access enabled the sandbox can also reach its DNS
+    resolver. Otherwise, include the resolver's IP to allow DNS lookups.
 
-    Entries may be IPv4 addresses, CIDR ranges, or DNS hostnames (an optional
+    Outbound entries may be IPv4 addresses, CIDR ranges, or DNS hostnames (an optional
     ``:port`` suffix is accepted but does not make the rule port-specific).
     Hostname rules are followed across DNS changes, so a CDN-backed name keeps
     working as its addresses rotate. Deny-precedence applies to the sandbox's
@@ -316,6 +367,19 @@ class NetworkConfig(BaseModel):
             "Takes precedence over allow_out."
         ),
     )
+
+    allow_in: list[str] = Field(default_factory=list)
+    deny_in: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_ingress(self, handler):
+        # Older servers reject unknown fields. A policy replaces all rules.
+        data = handler(self)
+        if not self.allow_in:
+            data.pop("allow_in", None)
+        if not self.deny_in:
+            data.pop("deny_in", None)
+        return data
 
 
 # --- File system models ---
@@ -472,6 +536,7 @@ class CreateSandboxRequest(BaseModel):
     timeout_secs: int | None = None
     entrypoint: list[str] | None = None
     network: NetworkConfig | None = None
+    network_membership: NetworkMembership | None = None
     snapshot_id: str | None = None
     allow_unauthenticated_access: bool | None = None
     exposed_ports: list[int] | None = None
@@ -789,9 +854,14 @@ class SandboxInfo(BaseModel):
     resources: ContainerResourcesInfo
     timeout_secs: int | None = None
     entrypoint: list[str] | None = None
+    virtual_ip: str | None = None
+    # Keep the deprecated .network alias for the policy on existing clients.
+    network_membership: NetworkAttachment | None = Field(
+        default=None, validation_alias="network"
+    )
     network_policy: NetworkConfig | None = Field(
         default=None,
-        description="Egress network policy currently applied to the sandbox.",
+        description="Last accepted inbound and outbound firewall rules.",
     )
     pool_id: str | None = None
     outcome: str | None = None

@@ -23,6 +23,9 @@ import {
   type CopySandboxResponse,
   type ClaimSandboxOptions,
   type CreateAndConnectOptions,
+  type CreateNetworkOptions,
+  type NetworkInfo,
+  type NetworkDetails,
   type CreatePoolOptions,
   type CreateSandboxOptions,
   type CreateSandboxPoolResponse,
@@ -66,6 +69,10 @@ export const DEFAULT_WAIT_POLL_INTERVAL_SEC = 2;
 
 function parseResponse<T>(raw: unknown, idField?: string): T {
   const response = fromSnakeKeys(raw, idField) as Record<string, unknown> | null;
+  if (idField === "sandboxId" && response && "network" in response) {
+    response.networkMembership = response.network;
+    delete response.network;
+  }
   if (Array.isArray(response?.capabilities)) {
     response.capabilities = response.capabilities.map((value) =>
       enumValue(SandboxCapability, value),
@@ -388,6 +395,32 @@ export class SandboxClient {
     return parseResponse<T>(JSON.parse(json), idField);
   }
 
+  /** Create a private network in the current project. */
+  async createNetwork(options: CreateNetworkOptions = {}): Promise<Traced<NetworkInfo>> {
+    const { id, cidr } = options;
+    return this.tracedJson<NetworkInfo>((native) =>
+      native.createNetwork(JSON.stringify({ id, cidr })),
+    );
+  }
+
+  /** List networks in the current project. */
+  async listNetworks(): Promise<Traced<NetworkInfo[]>> {
+    const { networks, traceId } = await this.tracedJson<{ networks: NetworkInfo[] }>(
+      (native) => native.listNetworks(),
+    );
+    return Object.assign(networks, { traceId });
+  }
+
+  /** Get a network and its members' private addresses. */
+  async getNetwork(networkId: string): Promise<Traced<NetworkDetails>> {
+    return this.tracedJson<NetworkDetails>((native) => native.getNetwork(networkId));
+  }
+
+  /** Delete an empty network. */
+  async deleteNetwork(networkId: string): Promise<void> {
+    await this.#owner.request((native) => native.deleteNetwork(networkId));
+  }
+
   // --- Sandbox CRUD ---
 
   /**
@@ -644,15 +677,22 @@ export class SandboxClient {
       body.file_systems = options.fileSystems.map(fileSystemMountToWire);
     }
 
+    if (options?.networkMembership != null) {
+      body.network_membership = toSnakeKeys(options.networkMembership);
+    }
     if (
       options?.allowInternetAccess === false ||
       options?.allowOut != null ||
-      options?.denyOut != null
+      options?.denyOut != null ||
+      options?.allowIn != null ||
+      options?.denyIn != null
     ) {
       body.network = {
         allow_internet_access: options?.allowInternetAccess ?? true,
         allow_out: options?.allowOut ?? [],
         deny_out: options?.denyOut ?? [],
+        allow_in: options?.allowIn,
+        deny_in: options?.denyIn,
       };
     }
     if (options?.autoResume != null) body.auto_resume = options.autoResume;
@@ -1436,6 +1476,12 @@ export class SandboxClient {
       options?.poolId != null ? null : (options?.name ?? null);
     const createStart = nowMs();
     let result: Traced<CreateSandboxResponse>;
+    if (
+      options?.poolId != null &&
+      (options.networkMembership != null || options.allowIn != null || options.denyIn != null)
+    ) {
+      throw new SandboxError("Network membership and inbound rules cannot be set when claiming a pool sandbox");
+    }
     if (options?.poolId != null && options.capabilities != null) {
       throw new SandboxError("capabilities cannot be set when claiming from a pool");
     }

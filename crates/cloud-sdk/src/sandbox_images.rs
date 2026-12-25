@@ -846,6 +846,7 @@ where
             timeout_secs: Some(BUILDER_SANDBOX_TIMEOUT_SECS),
             entrypoint: None,
             network: None,
+            network_membership: None,
             snapshot_id: None,
             allow_unauthenticated_access: None,
             exposed_ports: None,

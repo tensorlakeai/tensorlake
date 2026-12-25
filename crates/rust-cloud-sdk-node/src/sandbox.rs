@@ -29,9 +29,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use tensorlake::sandboxes::models::{
-    ArchivedSandboxesPaginationDirection, ClaimSandboxRequest, CreateSandboxPoolRequest,
-    CreateSandboxRequest, GetSandboxLogsRequest, ListArchivedSandboxesParams, SnapshotType,
-    UpdateSandboxPoolRequest, UpdateSandboxRequest,
+    ArchivedSandboxesPaginationDirection, ClaimSandboxRequest, CreateNetworkRequest,
+    CreateSandboxPoolRequest, CreateSandboxRequest, GetSandboxLogsRequest,
+    ListArchivedSandboxesParams, SnapshotType, UpdateSandboxPoolRequest, UpdateSandboxRequest,
 };
 use tensorlake::sandboxes::{
     DEFAULT_WAIT_POLL_INTERVAL, SandboxProxyClient, SandboxProxyTarget, SandboxesClient,
@@ -921,6 +921,60 @@ impl NativeSandboxClient {
             async move { c.delete_snapshot(&snapshot_id).await.map(|t| t.trace_id) }
         })
         .await
+    }
+
+    #[napi]
+    pub async fn create_network(&self, request_json: String) -> napi::Result<TracedJson> {
+        let request: CreateNetworkRequest = parse_json_payload(&request_json)?;
+        // Creating a network is not idempotent, so only failures that provably
+        // never reached the server are replayed.
+        let traced = replay_if_never_delivered(self.client().await?, |client| {
+            let request = request.clone();
+            async move { client.create_network(&request).await }
+        })
+        .await
+        .map_err(into_napi_error)?;
+        let json =
+            serde_json::to_string(&*traced).map_err(|e| into_napi_error(SdkError::from(e)))?;
+        Ok(TracedJson {
+            trace_id: traced.trace_id.clone(),
+            json,
+        })
+    }
+
+    #[napi]
+    pub async fn get_network(&self, network_id: String) -> napi::Result<TracedJson> {
+        with_retry(self.client().await?, 5, move |c| {
+            let network_id = network_id.clone();
+            async move {
+                let traced = c.get_network(&network_id).await?;
+                let trace_id = traced.trace_id.clone();
+                let json = serde_json::to_string(&*traced)?;
+                Ok(TracedJson { trace_id, json })
+            }
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn list_networks(&self) -> napi::Result<TracedJson> {
+        with_retry(self.client().await?, 5, move |c| async move {
+            let traced = c.list_networks().await?;
+            let trace_id = traced.trace_id.clone();
+            let json = serde_json::to_string(&*traced)?;
+            Ok(TracedJson { trace_id, json })
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn delete_network(&self, network_id: String) -> napi::Result<String> {
+        replay_if_never_delivered(self.client().await?, move |c| {
+            let network_id = network_id.clone();
+            async move { c.delete_network(&network_id).await.map(|t| t.trace_id) }
+        })
+        .await
+        .map_err(into_napi_error)
     }
 
     #[napi]

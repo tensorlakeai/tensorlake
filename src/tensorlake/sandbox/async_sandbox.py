@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 from urllib.parse import urlparse
 
 import httpx
+from typing_extensions import Unpack
 
 from tensorlake._tracing import USER_AGENT, Traced, TracedIterator, inject_traceparent
 
@@ -43,6 +44,9 @@ from .models import (
     ListDirectoryResponse,
     ListProcessesResponse,
     NetworkConfig,
+    NetworkDetails,
+    NetworkInfo,
+    NetworkMembership,
     OutputEvent,
     OutputMode,
     OutputResponse,
@@ -61,6 +65,7 @@ from .models import (
     SnapshotType,
     SnapshotWaitCondition,
     StdinMode,
+    _NetworkClientOptions,
 )
 from .sandbox import (
     _GET_OR_CREATE_ATTEMPTS,
@@ -273,6 +278,50 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
 
     # --- Class-level factory methods ---
 
+    @classmethod
+    async def create_network(
+        cls,
+        id: str | None = None,
+        *,
+        cidr: str | None = None,
+        **options: Unpack[_NetworkClientOptions],
+    ) -> Traced[NetworkInfo]:
+        """Create a private network. Omit the ID or CIDR for automatic allocation."""
+        from .async_client import AsyncSandboxClient
+
+        async with AsyncSandboxClient(_internal=True, **options) as client:
+            return await client.create_network(id, cidr=cidr)
+
+    @classmethod
+    async def get_network(
+        cls, network_id: str, **options: Unpack[_NetworkClientOptions]
+    ) -> Traced[NetworkDetails]:
+        """Get a network and the private address assigned to each member."""
+        from .async_client import AsyncSandboxClient
+
+        async with AsyncSandboxClient(_internal=True, **options) as client:
+            return await client.get_network(network_id)
+
+    @classmethod
+    async def list_networks(
+        cls, **options: Unpack[_NetworkClientOptions]
+    ) -> TracedIterator[NetworkInfo]:
+        """List private networks in the project."""
+        from .async_client import AsyncSandboxClient
+
+        async with AsyncSandboxClient(_internal=True, **options) as client:
+            return await client.list_networks()
+
+    @classmethod
+    async def delete_network(
+        cls, network_id: str, **options: Unpack[_NetworkClientOptions]
+    ) -> None:
+        """Delete an empty private network."""
+        from .async_client import AsyncSandboxClient
+
+        async with AsyncSandboxClient(_internal=True, **options) as client:
+            await client.delete_network(network_id)
+
     @overload
     @classmethod
     async def create(
@@ -309,6 +358,9 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
         oidc_token: str | None = None,
         oidc_policy_id: str | None = None,
         oidc_audience: str | None = None,
@@ -350,6 +402,9 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         auto_resume: bool | None = None,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
         oidc_token: str | None = None,
         oidc_policy_id: str | None = None,
         oidc_audience: str | None = None,
@@ -390,6 +445,9 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
         oidc_token: str | None = None,
         oidc_policy_id: str | None = None,
         oidc_audience: str | None = None,
@@ -445,6 +503,9 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
                     allow_internet_access=allow_internet_access,
                     allow_out=allow_out,
                     deny_out=deny_out,
+                    allow_in=allow_in,
+                    deny_in=deny_in,
+                    network_membership=network_membership,
                     snapshot_id=snapshot_id,
                     allow_unauthenticated_access=allow_unauthenticated_access,
                     exposed_ports=exposed_ports,
@@ -470,6 +531,9 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
                 allow_internet_access=allow_internet_access,
                 allow_out=allow_out,
                 deny_out=deny_out,
+                allow_in=allow_in,
+                deny_in=deny_in,
+                network_membership=network_membership,
                 pool_id=pool_id,
                 snapshot_id=snapshot_id,
                 allow_unauthenticated_access=allow_unauthenticated_access,
@@ -559,6 +623,9 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
         auto_resume: bool | None = None,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
         oidc_token: str | None = None,
         oidc_policy_id: str | None = None,
         oidc_audience: str | None = None,
@@ -638,6 +705,9 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
                             allow_internet_access=allow_internet_access,
                             allow_out=allow_out,
                             deny_out=deny_out,
+                            allow_in=allow_in,
+                            deny_in=deny_in,
+                            network_membership=network_membership,
                             snapshot_id=snapshot_id,
                             allow_unauthenticated_access=allow_unauthenticated_access,
                             exposed_ports=exposed_ports,
@@ -1103,7 +1173,7 @@ class AsyncSandbox(_SandboxHandle["AsyncSandboxClient"]):
                 cannot be combined with resource resizing.
             exposed_ports: User ports routable through the sandbox proxy.
                 Port 9501 is reserved for sandbox management.
-            network: Egress network policy. Omit to leave it unchanged, pass a
+            network: Ingress and egress firewall policy. Omit to leave it unchanged, pass a
                 NetworkConfig to replace it atomically, or CLEAR_NETWORK_POLICY
                 to restore unrestricted egress. Unresolvable destinations
                 reject the update and leave the previous policy enforced.

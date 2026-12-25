@@ -127,7 +127,7 @@ export interface GPUResources {
 }
 
 /**
- * Egress network access control policy for a sandbox.
+ * Ingress and egress firewall policy for a sandbox.
  *
  * `denyOut` takes precedence over `allowOut`: a destination matched by both is
  * blocked. Entries may be IPv4 addresses, CIDR ranges, or DNS hostnames;
@@ -138,6 +138,46 @@ export interface NetworkConfig {
   allowInternetAccess: boolean;
   allowOut: string[];
   denyOut: string[];
+  /** Allow these peer source IPv4 addresses or ranges. */
+  allowIn?: string[];
+  /** Block these source IPv4 addresses or ranges. Deny rules win. */
+  denyIn?: string[];
+}
+
+export interface CreateNetworkOptions {
+  /** Leave either field unset for automatic allocation. */
+  id?: string;
+  cidr?: string;
+}
+
+export interface NetworkInfo {
+  id: string;
+  namespace: string;
+  cidr: string;
+  vni: number;
+  members: number;
+  createdAtMs: number;
+}
+
+export interface NetworkMember {
+  sandboxId: string;
+  address: string;
+}
+
+export interface NetworkDetails extends NetworkInfo {
+  membersList: NetworkMember[];
+}
+
+export interface NetworkMembership {
+  network: string;
+  /** Omit to let Tensorlake assign an address. */
+  address?: string;
+}
+
+export interface NetworkAttachment {
+  network: string;
+  address: string;
+  cidr: string;
 }
 
 /**
@@ -224,6 +264,10 @@ export interface CreateSandboxOptions {
   allowInternetAccess?: boolean;
   allowOut?: string[];
   denyOut?: string[];
+  allowIn?: string[];
+  denyIn?: string[];
+  /** Join one private network at creation. */
+  networkMembership?: NetworkMembership;
   snapshotId?: string;
   /** Whether exposed user ports are reachable without Tensorlake auth. Defaults to false for fresh creates; snapshot restores inherit it when omitted. */
   allowUnauthenticatedAccess?: boolean;
@@ -302,11 +346,11 @@ export interface UpdateSandboxOptions extends ResourceResizeWaitOptions {
   /** User ports that should be routable through the sandbox proxy. Port 9501 is reserved. */
   exposedPorts?: number[];
   /**
-   * Egress network policy for the running sandbox, applied to the live VM's
+   * Ingress and egress policy for the running sandbox, applied to the live VM's
    * firewall in one atomic swap. Omit to keep the current policy, set to
    * replace it, or pass `null` to clear it to unrestricted egress.
    */
-  network?: NetworkConfig | null;
+  network?: Partial<NetworkConfig> | null;
 }
 
 /**
@@ -410,7 +454,11 @@ export interface SandboxInfo {
   resources: ContainerResourcesInfo;
   timeoutSecs?: number;
   entrypoint?: string[];
-  /** Egress network policy currently applied to the sandbox. */
+  /** Platform virtual IP for direct peer connections. */
+  virtualIp?: string;
+  /** Assigned private network and address. */
+  networkMembership?: NetworkAttachment;
+  /** Last accepted ingress and egress rules. */
   networkPolicy?: NetworkConfig;
   poolId?: string;
   outcome?: string;

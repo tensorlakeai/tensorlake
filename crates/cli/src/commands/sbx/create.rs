@@ -1,8 +1,8 @@
 use crate::auth::context::CliContext;
 use crate::commands::sbx::{
     DEFAULT_SANDBOX_WAIT_POLL_INTERVAL, DEFAULT_SANDBOX_WAIT_TIMEOUT, SandboxFailureDetails,
-    apply_proxy_access_settings, build_network_config, format_still_pending_message,
-    sandbox_endpoint, sandbox_failure_detail, wait_for_sandbox_status_every,
+    apply_proxy_access_settings, format_still_pending_message, sandbox_endpoint,
+    sandbox_failure_detail, wait_for_sandbox_status_every,
 };
 use crate::error::{CliError, Result};
 use serde::Deserialize;
@@ -176,9 +176,7 @@ pub struct CreateArgs<'a> {
     pub queue: bool,
     pub ports: &'a [u16],
     pub allow_unauthenticated_access: bool,
-    pub no_internet: bool,
-    pub network_allow: &'a [String],
-    pub network_deny: &'a [String],
+    pub networking: super::network::CreateArgs,
     /// Boot-time file system mounts, each as
     /// `<name>[@<snapshot_id>]:<mount_path>[:<opts>]`.
     pub file_systems: &'a [String],
@@ -280,9 +278,7 @@ pub async fn run(ctx: &CliContext, args: CreateArgs<'_>) -> Result<()> {
         queue,
         ports,
         allow_unauthenticated_access,
-        no_internet,
-        network_allow,
-        network_deny,
+        networking,
         file_systems,
         max_pending_secs,
     } = args;
@@ -311,10 +307,6 @@ pub async fn run(ctx: &CliContext, args: CreateArgs<'_>) -> Result<()> {
 
     apply_proxy_access_settings(&mut body, ports, allow_unauthenticated_access);
 
-    if let Some(network) = build_network_config(no_internet, network_allow, network_deny)? {
-        body["network"] = serde_json::to_value(network)?;
-    }
-
     let file_system_mounts = parse_file_system_mounts(file_systems)?;
     if !file_system_mounts.is_empty() {
         body["file_systems"] = serde_json::Value::Array(file_system_mounts);
@@ -323,7 +315,7 @@ pub async fn run(ctx: &CliContext, args: CreateArgs<'_>) -> Result<()> {
         body["max_pending_secs"] = serde_json::json!(bound);
     }
 
-    let create_result = create_with_request(ctx, body, queue).await?;
+    let create_result = create_with_request(ctx, networking.apply(body)?, queue).await?;
     let sandbox_id = create_result.sandbox_id.clone();
     let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let display_id = name.unwrap_or(&sandbox_id);

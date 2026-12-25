@@ -7,19 +7,7 @@ use tensorlake::{
     sandboxes::{SandboxesClient, models::SandboxInfo},
 };
 
-use crate::{
-    auth::context::CliContext,
-    error::{CliError, Result},
-};
-
-pub(super) fn client(ctx: &CliContext) -> Result<SandboxesClient> {
-    Ok(SandboxesClient::new(
-        ctx.scoped_cloud_client()?
-            .with_base_url(&super::resolve_sandbox_lifecycle_url(&ctx.api_url)),
-        &ctx.namespace,
-        super::is_localhost(&ctx.api_url),
-    ))
-}
+use crate::error::{CliError, Result};
 
 pub(super) fn print_id(info: &SandboxInfo) {
     if !std::io::stdout().is_terminal() {

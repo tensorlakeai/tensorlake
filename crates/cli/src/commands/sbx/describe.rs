@@ -21,7 +21,9 @@ struct SandboxDescription {
     resource_resize: Option<tensorlake::sandboxes::models::SandboxResourceResizeInfo>,
     #[serde(alias = "allow_unauthenticated_proxy_access")]
     allow_unauthenticated_access: Option<bool>,
-    network_policy: Option<SandboxNetwork>,
+    network_policy: Option<tensorlake::sandboxes::models::NetworkConfig>,
+    virtual_ip: Option<String>,
+    network: Option<tensorlake::sandboxes::models::NetworkAttachment>,
     created_at: Option<SandboxTimestamp>,
     terminated_at: Option<SandboxTimestamp>,
     archived_at: Option<SandboxTimestamp>,
@@ -42,13 +44,6 @@ struct SandboxResources {
     ephemeral_disk_mb: Option<i64>,
     #[serde(default, alias = "gpus")]
     gpu_configs: Option<Vec<tensorlake::sandboxes::models::GPUResources>>,
-}
-
-#[derive(Deserialize)]
-struct SandboxNetwork {
-    allow_internet_access: Option<bool>,
-    allow_out: Option<Vec<String>>,
-    deny_out: Option<Vec<String>>,
 }
 
 pub async fn run(ctx: &CliContext, sandbox_id: &str, scope_args: &[String]) -> Result<()> {
@@ -195,9 +190,7 @@ fn print_sandbox_details(item: &SandboxDescription) {
     );
 
     let network = item.network_policy.as_ref();
-    let internet = network
-        .and_then(|n| n.allow_internet_access)
-        .unwrap_or(true);
+    let internet = network.map(|n| n.allow_internet_access).unwrap_or(true);
     println!(
         "Internet:        {}",
         if internet { "allowed" } else { "blocked" }
@@ -241,17 +234,29 @@ fn print_sandbox_details(item: &SandboxDescription) {
         .unwrap_or_default();
     println!("Ports:           {}", ports);
 
-    let allow_out = network
-        .and_then(|n| n.allow_out.as_ref())
-        .map(|rules| rules.join(", "))
-        .unwrap_or_default();
-    println!("Allow out:       {}", allow_out);
-
-    let deny_out = network
-        .and_then(|n| n.deny_out.as_ref())
-        .map(|rules| rules.join(", "))
-        .unwrap_or_default();
-    println!("Deny out:        {}", deny_out);
+    if let Some(ip) = &item.virtual_ip {
+        println!("Virtual IP:      {ip}");
+    }
+    if let Some(member) = &item.network {
+        println!("Network:         {} ({})", member.network, member.cidr);
+        println!("Private IP:      {}", member.address);
+    }
+    println!(
+        "Allow out:       {}",
+        network.map(|n| n.allow_out.join(", ")).unwrap_or_default()
+    );
+    println!(
+        "Deny out:        {}",
+        network.map(|n| n.deny_out.join(", ")).unwrap_or_default()
+    );
+    println!(
+        "Allow in:        {}",
+        network.map(|n| n.allow_in.join(", ")).unwrap_or_default()
+    );
+    println!(
+        "Deny in:         {}",
+        network.map(|n| n.deny_in.join(", ")).unwrap_or_default()
+    );
 
     // Termination group — only shown for terminated sandboxes
     if status.eq_ignore_ascii_case("terminated") {
@@ -321,13 +326,16 @@ mod tests {
             current
                 .network_policy
                 .as_ref()
-                .and_then(|n| n.allow_internet_access),
+                .map(|n| n.allow_internet_access),
             Some(false)
         );
 
-        // `network` is the request key and is not an alias for the response.
-        let request_key = parse(r#","network":{"allow_internet_access":false}"#);
-        assert!(request_key.network_policy.is_none());
+        let attached = parse(
+            r#","network":{"network":"build-net","address":"10.42.0.10","cidr":"10.42.0.0/24"},"virtual_ip":"100.64.0.19""#,
+        );
+        assert_eq!(attached.network.unwrap().address, "10.42.0.10");
+        assert_eq!(attached.virtual_ip.as_deref(), Some("100.64.0.19"));
+        assert!(attached.network_policy.is_none());
 
         assert!(parse("").network_policy.is_none());
     }

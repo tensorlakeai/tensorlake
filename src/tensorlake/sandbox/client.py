@@ -33,6 +33,7 @@ from .models import (
     ClaimSandboxRequest,
     ClearNetworkPolicy,
     CopySandboxResponse,
+    CreateNetworkRequest,
     CreateSandboxPoolResponse,
     CreateSandboxRequest,
     CreateSandboxResources,
@@ -42,10 +43,14 @@ from .models import (
     GpuModel,
     GpuRequest,
     ListArchivedSandboxesResponse,
+    ListNetworksResponse,
     ListSandboxesResponse,
     ListSandboxPoolsResponse,
     ListSnapshotsResponse,
     NetworkConfig,
+    NetworkDetails,
+    NetworkInfo,
+    NetworkMembership,
     PendingSandbox,
     ResizeErrorReason,
     SandboxCapability,
@@ -298,6 +303,9 @@ def _build_create_request(
     auto_resume: bool | None = None,
     allow_unauthenticated_access: bool | None = None,
     exposed_ports: list[int] | None = None,
+    network_membership: NetworkMembership | None = None,
+    allow_in: list[str] | None = None,
+    deny_in: list[str] | None = None,
 ) -> CreateSandboxRequest:
     """Validate create arguments and build the wire request. Shared by the
     sync and async clients so both send byte-identical bodies. ``wait`` is
@@ -311,11 +319,19 @@ def _build_create_request(
     ):
         raise SandboxError("max_pending_secs must be a non-negative integer")
     network = None
-    if not allow_internet_access or allow_out is not None or deny_out is not None:
+    if (
+        not allow_internet_access
+        or allow_out is not None
+        or deny_out is not None
+        or allow_in is not None
+        or deny_in is not None
+    ):
         network = NetworkConfig(
             allow_internet_access=allow_internet_access,
             allow_out=allow_out or [],
             deny_out=deny_out or [],
+            allow_in=allow_in or [],
+            deny_in=deny_in or [],
         )
 
     # A memory snapshot can only be restored with its original resources.
@@ -339,6 +355,7 @@ def _build_create_request(
         timeout_secs=timeout_secs,
         entrypoint=entrypoint,
         network=network,
+        network_membership=network_membership,
         snapshot_id=snapshot_id,
         allow_unauthenticated_access=allow_unauthenticated_access,
         exposed_ports=(
@@ -591,6 +608,9 @@ class SandboxClient:
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> Traced[CreateSandboxResponse]: ...
 
     @overload
@@ -618,6 +638,9 @@ class SandboxClient:
         auto_resume: bool | None = None,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> PendingSandbox: ...
 
     def create(
@@ -644,6 +667,9 @@ class SandboxClient:
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> "Traced[CreateSandboxResponse] | PendingSandbox":
         """Create a new standalone sandbox.
 
@@ -678,16 +704,16 @@ class SandboxClient:
                 ``gpus`` or ``gpu_model``.
             timeout_secs: Timeout in seconds (optional)
             entrypoint: Custom entrypoint command (optional)
-            allow_internet_access: A simple switch while *allow_out* is
-                empty: True (the default) allows all outbound traffic
-                except *deny_out* matches; False blocks all egress,
-                including DNS. A non-empty *allow_out* is default-deny in
-                both modes; the flag then only controls whether the
-                sandbox's DNS resolver is implicitly allowed (True) or
-                must itself be listed in *allow_out* (False).
+            allow_internet_access: Allow internet access by default. Set False
+                to block internet access, including DNS, except for explicit
+                destinations in allow_out. Private network access is separate.
+            network_membership: Private network and optional pinned address.
+            allow_in: Peer IPv4 addresses or ranges allowed to connect.
+            deny_in: Source IPv4 addresses or ranges to block.
             allow_out: Destinations to allow: IPs, CIDRs, or hostnames
                 (e.g. ``["8.8.8.8", "10.0.0.0/8", "api.example.com"]``).
-                When non-empty, all unlisted destinations are blocked.
+                Listing internet destinations restricts access to them and DNS.
+                Peer virtual IPs alone leave internet access unchanged.
                 Overridden by any matching *deny_out* entry.
             deny_out: Destinations to deny: IPs, CIDRs, or hostnames
                 (e.g. ``["192.168.1.0/24"]``). Takes precedence over
@@ -744,6 +770,9 @@ class SandboxClient:
                 allow_internet_access=allow_internet_access,
                 allow_out=allow_out,
                 deny_out=deny_out,
+                allow_in=allow_in,
+                deny_in=deny_in,
+                network_membership=network_membership,
                 snapshot_id=snapshot_id,
                 allow_unauthenticated_access=allow_unauthenticated_access,
                 exposed_ports=exposed_ports,
@@ -766,6 +795,9 @@ class SandboxClient:
             allow_internet_access=allow_internet_access,
             allow_out=allow_out,
             deny_out=deny_out,
+            allow_in=allow_in,
+            deny_in=deny_in,
+            network_membership=network_membership,
             snapshot_id=snapshot_id,
             allow_unauthenticated_access=allow_unauthenticated_access,
             exposed_ports=exposed_ports,
@@ -833,6 +865,9 @@ class SandboxClient:
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> PendingSandbox:
         """Send the create with ``wait=False`` and return the pending handle,
         bound to this client so ``ready()`` / ``status()`` work."""
@@ -848,6 +883,9 @@ class SandboxClient:
             allow_internet_access=allow_internet_access,
             allow_out=allow_out,
             deny_out=deny_out,
+            allow_in=allow_in,
+            deny_in=deny_in,
+            network_membership=network_membership,
             snapshot_id=snapshot_id,
             allow_unauthenticated_access=allow_unauthenticated_access,
             exposed_ports=exposed_ports,
@@ -1218,7 +1256,7 @@ class SandboxClient:
                 cannot be combined with resource resizing.
             exposed_ports: User ports routable through the sandbox proxy.
                 Port 9501 is reserved for sandbox management.
-            network: Egress network policy. Omit to leave it unchanged, pass a
+            network: Ingress and egress firewall policy. Omit to leave it unchanged, pass a
                 NetworkConfig to replace it atomically, or CLEAR_NETWORK_POLICY
                 to restore unrestricted egress. Unresolvable destinations
                 reject the update and leave the previous policy enforced.
@@ -1741,6 +1779,44 @@ class SandboxClient:
                 raise SandboxNotFoundError(sandbox_id) from None
             _raise_as_sandbox_error(e)
 
+    def create_network(
+        self, id: str | None = None, *, cidr: str | None = None
+    ) -> Traced[NetworkInfo]:
+        """Create a private network. Omit the ID or range to let Tensorlake assign it."""
+        request = CreateNetworkRequest(id=id, cidr=cidr)
+        try:
+            trace_id, response = self._rust_client.create_network(
+                request.model_dump_json(exclude_none=True)
+            )
+            return Traced(trace_id, NetworkInfo.model_validate_json(response))
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
+    def list_networks(self) -> TracedIterator[NetworkInfo]:
+        """List private networks in the project."""
+        try:
+            trace_id, response = self._rust_client.list_networks_json()
+            data = ListNetworksResponse.model_validate_json(response)
+            return TracedIterator(trace_id, data.networks)
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
+    def get_network(self, network_id: str) -> Traced[NetworkDetails]:
+        """Get the network and the private address of each member."""
+        try:
+            trace_id, response = self._rust_client.get_network_json(network_id)
+            return Traced(trace_id, NetworkDetails.model_validate_json(response))
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
+    def delete_network(self, network_id: str) -> Traced[None]:
+        """Delete an empty private network."""
+        try:
+            trace_id = self._rust_client.delete_network(network_id)
+            return Traced(trace_id, None)
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
     def get_snapshot(self, snapshot_id: str) -> Traced[SnapshotInfo]:
         """Get information about a snapshot.
 
@@ -2251,6 +2327,9 @@ class SandboxClient:
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> "Sandbox":
         """Create a sandbox, wait for it to start, and return a connected Sandbox.
 
@@ -2286,16 +2365,16 @@ class SandboxClient:
                 ``gpus`` or ``gpu_model``.
             timeout_secs: Timeout in seconds (optional)
             entrypoint: Custom entrypoint command (optional)
-            allow_internet_access: A simple switch while *allow_out* is
-                empty: True (the default) allows all outbound traffic
-                except *deny_out* matches; False blocks all egress,
-                including DNS. A non-empty *allow_out* is default-deny in
-                both modes; the flag then only controls whether the
-                sandbox's DNS resolver is implicitly allowed (True) or
-                must itself be listed in *allow_out* (False).
+            allow_internet_access: Allow internet access by default. Set False
+                to block internet access, including DNS, except for explicit
+                destinations in allow_out. Private network access is separate.
+            network_membership: Private network and optional pinned address.
+            allow_in: Peer IPv4 addresses or ranges allowed to connect.
+            deny_in: Source IPv4 addresses or ranges to block.
             allow_out: Destinations to allow: IPs, CIDRs, or hostnames
                 (e.g. ``["8.8.8.8", "10.0.0.0/8", "api.example.com"]``).
-                When non-empty, all unlisted destinations are blocked.
+                Listing internet destinations restricts access to them and DNS.
+                Peer virtual IPs alone leave internet access unchanged.
                 Overridden by any matching *deny_out* entry.
             deny_out: Destinations to deny: IPs, CIDRs, or hostnames
                 (e.g. ``["192.168.1.0/24"]``). Takes precedence over
@@ -2341,6 +2420,14 @@ class SandboxClient:
                 when access overrides are combined with ``pool_id``.
             SandboxConnectionError: If the server is unreachable
         """
+        if pool_id is not None and (
+            network_membership is not None
+            or allow_in is not None
+            or deny_in is not None
+        ):
+            raise SandboxError(
+                "Network membership and inbound rules cannot be set when claiming a pool sandbox"
+            )
         if pool_id is not None and (
             allow_unauthenticated_access is not None or exposed_ports is not None
         ):
@@ -2390,6 +2477,9 @@ class SandboxClient:
                     allow_internet_access=allow_internet_access,
                     allow_out=allow_out,
                     deny_out=deny_out,
+                    allow_in=allow_in,
+                    deny_in=deny_in,
+                    network_membership=network_membership,
                     snapshot_id=snapshot_id,
                     allow_unauthenticated_access=allow_unauthenticated_access,
                     exposed_ports=exposed_ports,

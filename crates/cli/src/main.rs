@@ -1083,21 +1083,8 @@ enum SbxCommands {
         #[arg(long, hide = true)]
         allow_unauthenticated_access: bool,
 
-        /// Block all outbound internet access, including DNS
-        #[arg(
-            short = 'N',
-            long,
-            conflicts_with_all = ["network_allow", "network_deny"]
-        )]
-        no_internet: bool,
-
-        /// Allow outbound traffic only to this IP, CIDR, or hostname, plus resolver-scoped DNS (can be repeated)
-        #[arg(short = 'A', long = "network-allow", conflicts_with = "no_internet")]
-        network_allow: Vec<String>,
-
-        /// Deny outbound traffic to this IP, CIDR, or hostname (can be repeated)
-        #[arg(short = 'D', long = "network-deny", conflicts_with = "no_internet")]
-        network_deny: Vec<String>,
+        #[command(flatten)]
+        networking: Box<commands::sbx::network::CreateArgs>,
 
         /// Mount a registered file system at boot as
         /// `<name>[@<snapshot_id>]:<mount_path>[:<opts>]`, where `<opts>` is
@@ -1293,6 +1280,10 @@ enum SbxCommands {
     #[command(alias = "snapshot")]
     Checkpoint(SnapshotArgs),
 
+    /// Manage private sandbox networks
+    #[command(subcommand)]
+    Network(commands::sbx::network::Commands),
+
     /// Manage user-exposed sandbox ports
     #[command(subcommand)]
     Port(PortCommands),
@@ -1355,21 +1346,8 @@ enum SbxCommands {
         #[arg(long, hide = true)]
         allow_unauthenticated_access: bool,
 
-        /// Block all outbound internet access, including DNS
-        #[arg(
-            short = 'N',
-            long,
-            conflicts_with_all = ["network_allow", "network_deny"]
-        )]
-        no_internet: bool,
-
-        /// Allow outbound traffic only to this IP, CIDR, or hostname, plus resolver-scoped DNS (can be repeated)
-        #[arg(short = 'A', long = "network-allow", conflicts_with = "no_internet")]
-        network_allow: Vec<String>,
-
-        /// Deny outbound traffic to this IP, CIDR, or hostname (can be repeated)
-        #[arg(short = 'D', long = "network-deny", conflicts_with = "no_internet")]
-        network_deny: Vec<String>,
+        #[command(flatten)]
+        networking: Box<commands::sbx::network::CreateArgs>,
     },
 
     /// Set or update the name of a sandbox
@@ -1388,7 +1366,7 @@ enum SbxCommands {
         clap::ArgGroup::new("sandbox_update")
             .required(true)
             .multiple(true)
-            .args(["no_internet", "network_allow", "network_deny", "clear_network", "cpus", "memory", "disk_mb"])
+            .args(["no_internet", "network_allow", "network_deny", "allow_in", "deny_in", "clear_network", "cpus", "memory", "disk_mb"])
     ), group(
         clap::ArgGroup::new("resize_resources")
             .multiple(true)
@@ -1399,15 +1377,15 @@ enum SbxCommands {
         sandbox_id: String,
 
         /// Whole CPU target (omitted leaves the allocation unchanged)
-        #[arg(short, long, conflicts_with_all = ["no_internet", "network_allow", "network_deny", "clear_network"])]
+        #[arg(short, long, conflicts_with_all = ["no_internet", "network_allow", "network_deny", "allow_in", "deny_in", "clear_network"])]
         cpus: Option<f64>,
 
         /// Memory target in MiB (omitted leaves the allocation unchanged)
-        #[arg(short, long, conflicts_with_all = ["no_internet", "network_allow", "network_deny", "clear_network"])]
+        #[arg(short, long, conflicts_with_all = ["no_internet", "network_allow", "network_deny", "allow_in", "deny_in", "clear_network"])]
         memory: Option<i64>,
 
         /// Root disk target in MiB; can only grow
-        #[arg(long = "disk_mb", conflicts_with_all = ["no_internet", "network_allow", "network_deny", "clear_network"])]
+        #[arg(long = "disk_mb", conflicts_with_all = ["no_internet", "network_allow", "network_deny", "allow_in", "deny_in", "clear_network"])]
         disk_mb: Option<u64>,
 
         /// Return on resize admission instead of waiting for completion
@@ -1431,10 +1409,10 @@ enum SbxCommands {
         )]
         no_internet: bool,
 
-        /// Allow outbound traffic only to this IP, CIDR, or hostname, plus resolver-scoped DNS (can be repeated)
+        /// Allow this destination. Listing internet destinations restricts internet access (repeatable)
         #[arg(
             short = 'A',
-            long = "network-allow",
+            long = "network-allow", visible_alias = "allow-out",
             conflicts_with_all = ["no_internet", "clear_network"]
         )]
         network_allow: Vec<String>,
@@ -1442,13 +1420,21 @@ enum SbxCommands {
         /// Deny outbound traffic to this IP, CIDR, or hostname (can be repeated)
         #[arg(
             short = 'D',
-            long = "network-deny",
+            long = "network-deny", visible_alias = "deny-out",
             conflicts_with_all = ["no_internet", "clear_network"]
         )]
         network_deny: Vec<String>,
 
+        /// Allow inbound connections from this peer IPv4 address or range (repeatable)
+        #[arg(long)]
+        allow_in: Vec<String>,
+
+        /// Block inbound connections from this IPv4 address or range (repeatable)
+        #[arg(long)]
+        deny_in: Vec<String>,
+
         /// Remove the network policy and restore unrestricted outbound access
-        #[arg(long, conflicts_with_all = ["no_internet", "network_allow", "network_deny"])]
+        #[arg(long, conflicts_with_all = ["no_internet", "network_allow", "network_deny", "allow_in", "deny_in"])]
         clear_network: bool,
     },
 
@@ -2009,10 +1995,14 @@ enum PortCommands {
         sandbox_id: String,
     },
 
-    /// Expose one or more ports and enable unauthenticated access
+    /// Expose ports publicly, or use --require-auth to require credentials on all ports
     Expose {
         /// Sandbox ID or name
         sandbox_id: String,
+
+        /// Require Tensorlake credentials on all exposed ports
+        #[arg(long)]
+        require_auth: bool,
 
         /// Ports to expose
         #[arg(required = true, value_parser = parse_user_port)]
@@ -2464,9 +2454,7 @@ async fn run_command(
                         max_pending_secs,
                         ports,
                         allow_unauthenticated_access,
-                        no_internet,
-                        network_allow,
-                        network_deny,
+                        networking,
                         file_systems,
                     } => {
                         let disk_mb = if let Some(value) = disk_mb {
@@ -2497,9 +2485,7 @@ async fn run_command(
                                 queue,
                                 ports: &ports,
                                 allow_unauthenticated_access,
-                                no_internet,
-                                network_allow: &network_allow,
-                                network_deny: &network_deny,
+                                networking: *networking,
                                 file_systems: &file_systems,
                                 max_pending_secs,
                             },
@@ -2520,6 +2506,8 @@ async fn run_command(
                         no_internet,
                         network_allow,
                         network_deny,
+                        allow_in,
+                        deny_in,
                         clear_network,
                     } => {
                         commands::sbx::update::run(
@@ -2530,6 +2518,8 @@ async fn run_command(
                                 no_internet,
                                 network_allow: &network_allow,
                                 network_deny: &network_deny,
+                                allow_in: &allow_in,
+                                deny_in: &deny_in,
                             },
                             commands::sbx::update::UpdateResourceArgs {
                                 cpus,
@@ -2685,12 +2675,18 @@ async fn run_command(
                             .await
                         }
                     },
+                    SbxCommands::Network(cmd) => commands::sbx::network::run(ctx, cmd).await,
                     SbxCommands::Port(port_cmd) => match port_cmd {
                         PortCommands::Ls { sandbox_id } => {
                             commands::sbx::port::list(ctx, &sandbox_id).await
                         }
-                        PortCommands::Expose { sandbox_id, ports } => {
-                            commands::sbx::port::expose(ctx, &sandbox_id, &ports).await
+                        PortCommands::Expose {
+                            sandbox_id,
+                            ports,
+                            require_auth,
+                        } => {
+                            commands::sbx::port::expose(ctx, &sandbox_id, &ports, require_auth)
+                                .await
                         }
                         PortCommands::Rm { sandbox_id, ports } => {
                             commands::sbx::port::remove(ctx, &sandbox_id, &ports).await
@@ -2711,9 +2707,7 @@ async fn run_command(
                         keep,
                         ports,
                         allow_unauthenticated_access,
-                        no_internet,
-                        network_allow,
-                        network_deny,
+                        networking,
                     } => {
                         commands::sbx::run::run(
                             ctx,
@@ -2731,9 +2725,7 @@ async fn run_command(
                             keep,
                             &ports,
                             allow_unauthenticated_access,
-                            no_internet,
-                            &network_allow,
-                            &network_deny,
+                            *networking,
                         )
                         .await
                     }
@@ -5067,6 +5059,64 @@ mod tests {
             }
             _ => panic!("expected sbx update command"),
         }
+    }
+
+    #[test]
+    fn sbx_membership_and_ingress_flags() {
+        let cmd = parse_command([
+            "tl",
+            "sbx",
+            "create",
+            "server",
+            "--network",
+            "build-net",
+            "--address",
+            "10.42.0.10",
+            "--allow-in",
+            "100.64.0.18",
+            "--no-internet",
+        ]);
+        let Commands::Sbx(SbxCommands::Create { networking, .. }) = cmd else {
+            panic!("expected create")
+        };
+        let request: tensorlake::sandboxes::models::CreateSandboxRequest = serde_json::from_value(
+            networking
+                .apply(serde_json::Value::Object(Default::default()))
+                .unwrap(),
+        )
+        .unwrap();
+        let membership = request.network_membership.unwrap();
+        assert_eq!(membership.network, "build-net");
+        assert_eq!(membership.address.as_deref(), Some("10.42.0.10"));
+        let policy = request.network.unwrap();
+        assert_eq!(policy.allow_in, ["100.64.0.18"]);
+        assert!(!policy.allow_internet_access);
+        assert!(Cli::try_parse_from(["tl", "sbx", "create", "--address", "10.42.0.10"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "tl",
+                "sbx",
+                "update",
+                "server",
+                "--deny-in",
+                "10.42.0.1",
+                "--clear-network"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "tl",
+                "sbx",
+                "update",
+                "server",
+                "--deny-in",
+                "10.42.0.1",
+                "--cpus",
+                "2"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
