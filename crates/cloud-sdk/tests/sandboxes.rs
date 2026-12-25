@@ -5,10 +5,10 @@ use tensorlake::{
     sandboxes::{
         SandboxProxyClient, SandboxesClient, TERMINATION_REASON_NO_CAPACITY,
         models::{
-            ClaimSandboxRequest, CreateSandboxPoolRequest, CreateSandboxRequest,
-            CreateSandboxResources, FileSystemMount, GpuModel, GpuRequest, NetworkConfig,
-            NetworkPolicyUpdate, SandboxCapability, SandboxPoolRequest, UpdateSandboxPoolRequest,
-            UpdateSandboxRequest,
+            ClaimSandboxRequest, CreateNetworkRequest, CreateSandboxPoolRequest,
+            CreateSandboxRequest, CreateSandboxResources, FileSystemMount, GpuModel, GpuRequest,
+            NetworkConfig, NetworkMembership, NetworkPolicyUpdate, SandboxCapability,
+            SandboxPoolRequest, UpdateSandboxPoolRequest, UpdateSandboxRequest,
         },
     },
 };
@@ -368,6 +368,8 @@ async fn pool_network_policy_is_sent_and_preserved_on_update() {
         allow_internet_access: false,
         allow_out: vec!["10.0.0.0/8".to_string()],
         deny_out: vec!["192.0.2.0/24".to_string()],
+        allow_in: vec![],
+        deny_in: vec![],
     };
 
     sandboxes
@@ -480,6 +482,8 @@ async fn update_pool_with_network_replaces_policy_without_get() {
                     allow_internet_access: true,
                     allow_out: vec![],
                     deny_out: vec!["198.51.100.0/24".to_string()],
+                    allow_in: vec![],
+                    deny_in: vec![],
                 }),
             },
         )
@@ -498,6 +502,8 @@ async fn update_pool_with_network_replaces_policy_without_get() {
             allow_internet_access: true,
             allow_out: vec![],
             deny_out: vec!["198.51.100.0/24".to_string()],
+            allow_in: vec![],
+            deny_in: vec![],
         })
     );
 }
@@ -601,6 +607,8 @@ fn network_policy_update_wire_shapes() {
             allow_internet_access: false,
             allow_out: vec![],
             deny_out: vec![],
+            allow_in: vec![],
+            deny_in: vec![],
         }))
         .contains(r#""network":{"allow_internet_access":false"#)
     );
@@ -634,6 +642,8 @@ fn create_pool_wire_round_trips_with_arbitrary_precision() {
             allow_internet_access: false,
             allow_out: vec!["example.com".to_string()],
             deny_out: vec![],
+            allow_in: vec![],
+            deny_in: vec![],
         }),
     };
 
@@ -689,6 +699,8 @@ async fn update_sandbox_replaces_network_policy() {
                     allow_internet_access: true,
                     allow_out: vec!["example.com".to_string()],
                     deny_out: vec![],
+                    allow_in: vec![],
+                    deny_in: vec![],
                 }),
             },
         )
@@ -776,6 +788,8 @@ fn sandbox_network_policy_update_wire_shapes() {
             allow_internet_access: false,
             allow_out: vec![],
             deny_out: vec![],
+            allow_in: vec![],
+            deny_in: vec![],
         }))
         .contains(r#""network":{"allow_internet_access":false"#)
     );
@@ -833,6 +847,7 @@ fn create_request() -> CreateSandboxRequest {
         timeout_secs: None,
         entrypoint: None,
         network: None,
+        network_membership: None,
         snapshot_id: None,
         allow_unauthenticated_access: None,
         exposed_ports: None,
@@ -2663,4 +2678,113 @@ async fn auto_resume_unnamed_rejection_preserves_server_error() {
         );
     }
     assert_eq!(server.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn network_lifecycle_uses_project_or_namespaced_routes() {
+    const SUMMARY: &str = r#"{"id":"build-net","namespace":"local","cidr":"10.42.0.0/24","members":0,"vni":10,"created_at_ms":123}"#;
+    const LIST: &str = r#"{"networks":[{"id":"build-net","namespace":"local","cidr":"10.42.0.0/24","members":0,"vni":10,"created_at_ms":123}]}"#;
+    const DETAILS: &str = r#"{"id":"build-net","namespace":"local","cidr":"10.42.0.0/24","members":1,"vni":10,"created_at_ms":123,"members_list":[{"sandbox_id":"sbx-1","address":"10.42.0.10"}]}"#;
+    for namespaced in [false, true] {
+        let (url, server) =
+            scripted_server(vec![(201, SUMMARY), (200, LIST), (200, DETAILS), (204, "")]).await;
+        let client = SandboxesClient::new(
+            ClientBuilder::new(&url).build().unwrap(),
+            "local",
+            namespaced,
+        );
+        let request = CreateNetworkRequest {
+            id: Some("build-net".into()),
+            cidr: Some("10.42.0.0/24".into()),
+        };
+        let network = client.create_network(&request).await.unwrap();
+        assert_eq!(client.list_networks().await.unwrap().networks[0], *network);
+        let details = client.get_network(&network.id).await.unwrap();
+        assert_eq!(details.members_list[0].address, "10.42.0.10");
+        assert_eq!(details.members_list[0].sandbox_id, "sbx-1");
+        client.delete_network(&network.id).await.unwrap();
+        let requests = server.await.unwrap();
+        let base = if namespaced {
+            "/v1/namespaces/local/networks"
+        } else {
+            "/networks"
+        };
+        assert_eq!(request_line(&requests[0]), format!("POST {base} HTTP/1.1"));
+        assert_eq!(
+            serde_json::from_str::<CreateNetworkRequest>(request_body(&requests[0])).unwrap(),
+            request
+        );
+        assert_eq!(request_line(&requests[1]), format!("GET {base} HTTP/1.1"));
+        assert_eq!(
+            request_line(&requests[2]),
+            format!("GET {base}/build-net HTTP/1.1")
+        );
+        assert_eq!(
+            request_line(&requests[3]),
+            format!("DELETE {base}/build-net HTTP/1.1")
+        );
+    }
+}
+
+#[tokio::test]
+async fn network_generation_and_delete_conflict() {
+    let (url, server) = scripted_server(vec![
+        (201,r#"{"id":"net-1","namespace":"local","cidr":"10.0.0.0/24","members":0,"vni":1,"created_at_ms":123}"#),
+        (409,r#"{"message":"network has members"}"#),
+    ]).await;
+    let client = SandboxesClient::new(ClientBuilder::new(&url).build().unwrap(), "local", false);
+    let network = client
+        .create_network(&CreateNetworkRequest::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.delete_network("..").await,
+        Err(SdkError::ClientError(_))
+    ));
+    let err = client.delete_network(&network.id).await.unwrap_err();
+    assert!(err.to_string().contains("409"), "{err}");
+    assert_eq!(request_body(&server.await.unwrap()[0]), "{}");
+}
+
+#[tokio::test]
+async fn membership_is_independent_of_firewall_on_create_and_update() {
+    const RESPONSE: &str = r#"{"id":"sbx-1","namespace":"local","status":"running","resources":{"cpus":1.0,"memory_mb":512,"disk_mb":1024},"virtual_ip":"100.64.0.19","network":{"network":"build-net","address":"10.42.0.10","cidr":"10.42.0.0/24"},"network_policy":{"allow_in":["100.64.0.18"],"deny_in":["10.42.0.1"]}}"#;
+    let (url, server) = scripted_server(vec![
+        (200, r#"{"sandbox_id":"sbx-1","status":"running"}"#),
+        (200, RESPONSE),
+    ])
+    .await;
+    let client = SandboxesClient::new(ClientBuilder::new(&url).build().unwrap(), "local", false);
+    let firewall = NetworkConfig {
+        allow_internet_access: true,
+        allow_out: vec![],
+        deny_out: vec![],
+        allow_in: vec!["100.64.0.18".into()],
+        deny_in: vec!["10.42.0.1".into()],
+    };
+    let mut request = create_request();
+    request.network_membership = Some(NetworkMembership {
+        network: "build-net".into(),
+        address: None,
+    });
+    request.network = Some(firewall.clone());
+    client.create(&request).await.unwrap();
+    let update = UpdateSandboxRequest {
+        name: None,
+        auto_resume: None,
+        resources: None,
+        exposed_ports: None,
+        allow_unauthenticated_access: None,
+        network: NetworkPolicyUpdate::Set(firewall.clone()),
+    };
+    let info = client.update("sbx-1", &update).await.unwrap();
+    assert_eq!(info.network_policy.as_ref(), Some(&firewall));
+    assert_eq!(info.network.as_ref().unwrap().address, "10.42.0.10");
+    let requests = server.await.unwrap();
+    assert!(request_body(&requests[0]).contains(r#""network_membership":{"network":"build-net"}"#));
+    assert!(!request_body(&requests[1]).contains("network_membership"));
+    for req in &requests {
+        assert!(request_body(req).contains(r#""allow_in":["100.64.0.18"]"#));
+        assert!(request_body(req).contains(r#""deny_in":["10.42.0.1"]"#));
+    }
 }

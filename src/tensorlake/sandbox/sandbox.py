@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 import httpx
 from pydantic import ValidationError
+from typing_extensions import Unpack
 
 from tensorlake._tracing import USER_AGENT, Traced, TracedIterator, inject_traceparent
 
@@ -40,6 +41,9 @@ from .models import (
     ListDirectoryResponse,
     ListProcessesResponse,
     NetworkConfig,
+    NetworkDetails,
+    NetworkInfo,
+    NetworkMembership,
     OutputEvent,
     OutputMode,
     OutputResponse,
@@ -60,6 +64,7 @@ from .models import (
     SnapshotType,
     SnapshotWaitCondition,
     StdinMode,
+    _NetworkClientOptions,
 )
 from .tunnel import DEFAULT_LOCAL_HOST, DEFAULT_TUNNEL_CONNECT_TIMEOUT, TcpTunnel
 
@@ -379,6 +384,50 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
 
     # --- Class-level factory methods ---
 
+    @classmethod
+    def create_network(
+        cls,
+        id: str | None = None,
+        *,
+        cidr: str | None = None,
+        **options: Unpack[_NetworkClientOptions],
+    ) -> Traced[NetworkInfo]:
+        """Create a private network. Omit the ID or CIDR for automatic allocation."""
+        from .client import SandboxClient
+
+        with SandboxClient(_internal=True, **options) as client:
+            return client.create_network(id, cidr=cidr)
+
+    @classmethod
+    def get_network(
+        cls, network_id: str, **options: Unpack[_NetworkClientOptions]
+    ) -> Traced[NetworkDetails]:
+        """Get a network and the private address assigned to each member."""
+        from .client import SandboxClient
+
+        with SandboxClient(_internal=True, **options) as client:
+            return client.get_network(network_id)
+
+    @classmethod
+    def list_networks(
+        cls, **options: Unpack[_NetworkClientOptions]
+    ) -> TracedIterator[NetworkInfo]:
+        """List private networks in the project."""
+        from .client import SandboxClient
+
+        with SandboxClient(_internal=True, **options) as client:
+            return client.list_networks()
+
+    @classmethod
+    def delete_network(
+        cls, network_id: str, **options: Unpack[_NetworkClientOptions]
+    ) -> None:
+        """Delete an empty private network."""
+        from .client import SandboxClient
+
+        with SandboxClient(_internal=True, **options) as client:
+            client.delete_network(network_id)
+
     @overload
     @classmethod
     def create(
@@ -415,6 +464,9 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
         oidc_token: str | None = None,
         oidc_policy_id: str | None = None,
         oidc_audience: str | None = None,
@@ -456,6 +508,9 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         auto_resume: bool | None = None,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
         oidc_token: str | None = None,
         oidc_policy_id: str | None = None,
         oidc_audience: str | None = None,
@@ -496,6 +551,9 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
         oidc_token: str | None = None,
         oidc_policy_id: str | None = None,
         oidc_audience: str | None = None,
@@ -540,14 +598,15 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
                 ``gpus`` or ``gpu_model``.
             timeout_secs: Sandbox timeout in seconds.
             entrypoint: Custom entrypoint command.
-            allow_internet_access: While ``allow_out`` is empty: True (the
-                default) allows all outbound traffic except ``deny_out``
-                matches; False blocks all egress, including DNS. A
-                non-empty ``allow_out`` is default-deny in both modes; the
-                flag then only controls implicit access to the DNS
-                resolver.
+            allow_internet_access: Allow internet access by default. Set False
+                to block internet access, including DNS, except for explicit
+                destinations in allow_out. Private network access is separate.
+            network_membership: Private network and optional pinned address.
+            allow_in: Peer IPv4 addresses or ranges allowed to connect.
+            deny_in: Source IPv4 addresses or ranges to block.
             allow_out: Destinations to allow (IPs, CIDRs, or hostnames).
-                When non-empty, all unlisted destinations are blocked.
+                Listing internet destinations restricts access to them and DNS.
+                Peer virtual IPs alone leave internet access unchanged.
             deny_out: Destinations to deny; takes precedence over allow_out.
             pool_id: Pool ID to claim a warm container from.
             snapshot_id: Restore from this snapshot ID.
@@ -643,6 +702,9 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
                     allow_internet_access=allow_internet_access,
                     allow_out=allow_out,
                     deny_out=deny_out,
+                    allow_in=allow_in,
+                    deny_in=deny_in,
+                    network_membership=network_membership,
                     snapshot_id=snapshot_id,
                     allow_unauthenticated_access=allow_unauthenticated_access,
                     exposed_ports=exposed_ports,
@@ -668,6 +730,9 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
                 allow_internet_access=allow_internet_access,
                 allow_out=allow_out,
                 deny_out=deny_out,
+                allow_in=allow_in,
+                deny_in=deny_in,
+                network_membership=network_membership,
                 pool_id=pool_id,
                 snapshot_id=snapshot_id,
                 allow_unauthenticated_access=allow_unauthenticated_access,
@@ -776,6 +841,9 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
         auto_resume: bool | None = None,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
         oidc_token: str | None = None,
         oidc_policy_id: str | None = None,
         oidc_audience: str | None = None,
@@ -911,6 +979,9 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
                             allow_internet_access=allow_internet_access,
                             allow_out=allow_out,
                             deny_out=deny_out,
+                            allow_in=allow_in,
+                            deny_in=deny_in,
+                            network_membership=network_membership,
                             snapshot_id=snapshot_id,
                             allow_unauthenticated_access=allow_unauthenticated_access,
                             exposed_ports=exposed_ports,
@@ -1577,7 +1648,7 @@ class Sandbox(_SandboxHandle["SandboxClient"]):
                 cannot be combined with resource resizing.
             exposed_ports: User ports routable through the sandbox proxy.
                 Port 9501 is reserved for sandbox management.
-            network: Egress network policy. Omit to leave it unchanged, pass a
+            network: Ingress and egress firewall policy. Omit to leave it unchanged, pass a
                 NetworkConfig to replace it atomically, or CLEAR_NETWORK_POLICY
                 to restore unrestricted egress. Unresolvable destinations
                 reject the update and leave the previous policy enforced.

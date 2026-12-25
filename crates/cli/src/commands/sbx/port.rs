@@ -21,6 +21,17 @@ struct PatchSandboxRequest {
     exposed_ports: Vec<u16>,
 }
 
+impl SandboxProxySettings {
+    fn without_ports(&self, ports: &[u16]) -> PatchSandboxRequest {
+        let exposed_ports = remove_ports(&self.exposed_ports, ports);
+        PatchSandboxRequest {
+            allow_unauthenticated_access: self.allow_unauthenticated_access
+                && !exposed_ports.is_empty(),
+            exposed_ports,
+        }
+    }
+}
+
 pub async fn list(ctx: &CliContext, sandbox_id: &str) -> Result<()> {
     let sandbox = get_sandbox(ctx, sandbox_id).await?;
     let settings = parse_proxy_settings(&sandbox);
@@ -52,12 +63,19 @@ pub async fn list(ctx: &CliContext, sandbox_id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn expose(ctx: &CliContext, sandbox_id: &str, ports: &[u16]) -> Result<()> {
+pub async fn expose(
+    ctx: &CliContext,
+    sandbox_id: &str,
+    ports: &[u16],
+    require_auth: bool,
+) -> Result<()> {
     let sandbox = get_sandbox(ctx, sandbox_id).await?;
     let settings = parse_proxy_settings(&sandbox);
     let desired_ports = merge_ports(&settings.exposed_ports, ports);
 
-    if desired_ports == settings.exposed_ports && settings.allow_unauthenticated_access {
+    if desired_ports == settings.exposed_ports
+        && settings.allow_unauthenticated_access != require_auth
+    {
         println!(
             "Sandbox {} already exposes {}",
             sandbox_id,
@@ -66,7 +84,7 @@ pub async fn expose(ctx: &CliContext, sandbox_id: &str, ports: &[u16]) -> Result
         return Ok(());
     }
 
-    let updated = patch_proxy_settings(ctx, sandbox_id, true, &desired_ports).await?;
+    let updated = patch_proxy_settings(ctx, sandbox_id, !require_auth, &desired_ports).await?;
     let updated_settings = parse_proxy_settings(&updated);
 
     println!(
@@ -74,15 +92,24 @@ pub async fn expose(ctx: &CliContext, sandbox_id: &str, ports: &[u16]) -> Result
         format_ports(&updated_settings.exposed_ports),
         sandbox_id
     );
-    println!("Unauthenticated access enabled");
+    println!(
+        "Unauthenticated access {}",
+        if updated_settings.allow_unauthenticated_access {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
     Ok(())
 }
 
 pub async fn remove(ctx: &CliContext, sandbox_id: &str, ports: &[u16]) -> Result<()> {
     let sandbox = get_sandbox(ctx, sandbox_id).await?;
     let settings = parse_proxy_settings(&sandbox);
-    let desired_ports = remove_ports(&settings.exposed_ports, ports);
-    let allow_unauthenticated_access = !desired_ports.is_empty();
+    let PatchSandboxRequest {
+        exposed_ports: desired_ports,
+        allow_unauthenticated_access,
+    } = settings.without_ports(ports);
 
     if desired_ports == settings.exposed_ports
         && allow_unauthenticated_access == settings.allow_unauthenticated_access
@@ -117,7 +144,14 @@ pub async fn remove(ctx: &CliContext, sandbox_id: &str, ports: &[u16]) -> Result
             sandbox_id,
             format_ports(&updated_settings.exposed_ports)
         );
-        println!("Unauthenticated access enabled");
+        println!(
+            "Unauthenticated access {}",
+            if updated_settings.allow_unauthenticated_access {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        );
     }
 
     Ok(())
@@ -261,6 +295,25 @@ mod tests {
         let merged = merge_ports(&[8080, 3000], &[8080, 9090, 80]);
 
         assert_eq!(merged, vec![80, 3000, 8080, 9090]);
+    }
+
+    #[test]
+    fn removing_ports_preserves_authentication_on_remaining_routes() {
+        for public in [false, true] {
+            let settings = super::SandboxProxySettings {
+                allow_unauthenticated_access: public,
+                exposed_ports: vec![8080, 8081],
+                sandbox_url: None,
+            };
+            let request = settings.without_ports(&[8080]);
+            assert_eq!(request.exposed_ports, vec![8081]);
+            assert_eq!(request.allow_unauthenticated_access, public);
+            assert!(
+                !settings
+                    .without_ports(&[8080, 8081])
+                    .allow_unauthenticated_access
+            );
+        }
     }
 
     #[test]

@@ -142,6 +142,10 @@ export interface NativeSandboxClient {
   listSnapshots(): Promise<TracedJson>;
   listSandboxSnapshots(sandboxId: string): Promise<TracedJson>;
   deleteSnapshot(snapshotId: string): Promise<string>;
+  createNetwork(requestJson: string): Promise<TracedJson>;
+  listNetworks(): Promise<TracedJson>;
+  getNetwork(networkId: string): Promise<TracedJson>;
+  deleteNetwork(networkId: string): Promise<string>;
   createPool(requestJson: string): Promise<TracedJson>;
   getPool(poolId: string): Promise<TracedJson>;
   listPools(): Promise<TracedJson>;

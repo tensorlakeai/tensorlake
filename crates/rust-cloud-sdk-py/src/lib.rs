@@ -35,9 +35,9 @@ use tensorlake::image_builds::{
 use tensorlake::sandbox_image_catalog::SandboxImageCatalog;
 use tensorlake::sandbox_images::{SandboxImageBuildError, SandboxImageBuildEvent};
 use tensorlake::sandboxes::models::{
-    ArchivedSandboxesPaginationDirection, ClaimSandboxRequest, CreateSandboxPoolRequest,
-    CreateSandboxRequest, GetSandboxLogsRequest, ListArchivedSandboxesParams, SnapshotType,
-    UpdateSandboxPoolRequest, UpdateSandboxRequest,
+    ArchivedSandboxesPaginationDirection, ClaimSandboxRequest, CreateNetworkRequest,
+    CreateSandboxPoolRequest, CreateSandboxRequest, GetSandboxLogsRequest,
+    ListArchivedSandboxesParams, SnapshotType, UpdateSandboxPoolRequest, UpdateSandboxRequest,
 };
 use tensorlake::sandboxes::{
     DEFAULT_WAIT_POLL_INTERVAL, SandboxDesktopClient as RustSandboxDesktopClient,
@@ -1819,6 +1819,49 @@ impl CloudSandboxClient {
         })
     }
 
+    fn create_network(&self, request_json: String) -> PyResult<(String, String)> {
+        let request: CreateNetworkRequest = parse_json_payload(&request_json)?;
+        // Creating a network is not idempotent, so only failures that provably
+        // never reached the server are replayed.
+        self.run_with_connect_replay(move |client| {
+            let request = request.clone();
+            async move {
+                let traced = client.create_network(&request).await?;
+                let trace_id = traced.trace_id.clone();
+                let json = serde_json::to_string(&*traced).map_err(SdkError::from)?;
+                Ok((trace_id, json))
+            }
+        })
+    }
+
+    fn get_network_json(&self, network_id: String) -> PyResult<(String, String)> {
+        self.run_with_retry(5, move |client| {
+            let network_id = network_id.clone();
+            async move {
+                let traced = client.get_network(&network_id).await?;
+                let trace_id = traced.trace_id.clone();
+                let json = serde_json::to_string(&*traced).map_err(SdkError::from)?;
+                Ok((trace_id, json))
+            }
+        })
+    }
+
+    fn list_networks_json(&self) -> PyResult<(String, String)> {
+        self.run_with_retry(5, move |client| async move {
+            let traced = client.list_networks().await?;
+            let trace_id = traced.trace_id.clone();
+            let json = serde_json::to_string(&*traced).map_err(SdkError::from)?;
+            Ok((trace_id, json))
+        })
+    }
+
+    fn delete_network(&self, network_id: String) -> PyResult<String> {
+        self.run_with_connect_replay(move |client| {
+            let network_id = network_id.clone();
+            async move { client.delete_network(&network_id).await.map(|t| t.trace_id) }
+        })
+    }
+
     fn create_pool(&self, request_json: String) -> PyResult<(String, String)> {
         let request: CreateSandboxPoolRequest = parse_json_payload(&request_json)?;
         self.run_with_retry(5, move |client| {
@@ -2436,6 +2479,75 @@ impl CloudSandboxClient {
             let trace_id = retry_async_op(client, 5, move |c| {
                 let snapshot_id = snapshot_id.clone();
                 async move { c.delete_snapshot(&snapshot_id).await.map(|t| t.trace_id) }
+            })
+            .await
+            .map_err(into_sandbox_py_error)?;
+            Ok(trace_id)
+        })
+    }
+
+    fn create_network_async<'py>(
+        &self,
+        py: Python<'py>,
+        request_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request: CreateNetworkRequest = parse_json_payload(&request_json)?;
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
+        future_into_py(py, async move {
+            // See `create_network`: replay only what never reached the server.
+            let traced = replay_if_never_delivered(client, move |c| {
+                let request = request.clone();
+                async move { c.create_network(&request).await }
+            })
+            .await
+            .map_err(into_sandbox_py_error)?;
+            let trace_id = traced.trace_id.clone();
+            let json = serde_json::to_string(&*traced).map_err(sandbox_serde_err)?;
+            Ok((trace_id, json))
+        })
+    }
+
+    fn get_network_json_async<'py>(
+        &self,
+        py: Python<'py>,
+        network_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
+        future_into_py(py, async move {
+            let traced = retry_async_op(client, 5, move |c| {
+                let network_id = network_id.clone();
+                async move { c.get_network(&network_id).await }
+            })
+            .await
+            .map_err(into_sandbox_py_error)?;
+            let trace_id = traced.trace_id.clone();
+            let json = serde_json::to_string(&*traced).map_err(sandbox_serde_err)?;
+            Ok((trace_id, json))
+        })
+    }
+
+    fn list_networks_json_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
+        future_into_py(py, async move {
+            let traced = retry_async_op(client, 5, move |c| async move { c.list_networks().await })
+                .await
+                .map_err(into_sandbox_py_error)?;
+            let trace_id = traced.trace_id.clone();
+            let json = serde_json::to_string(&*traced).map_err(sandbox_serde_err)?;
+            Ok((trace_id, json))
+        })
+    }
+
+    fn delete_network_async<'py>(
+        &self,
+        py: Python<'py>,
+        network_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client.get().map_err(into_sandbox_py_error)?;
+        future_into_py(py, async move {
+            let trace_id = replay_if_never_delivered(client, move |c| {
+                let network_id = network_id.clone();
+                async move { c.delete_network(&network_id).await.map(|t| t.trace_id) }
             })
             .await
             .map_err(into_sandbox_py_error)?;

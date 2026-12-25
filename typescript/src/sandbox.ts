@@ -27,6 +27,9 @@ import {
   type CopySandboxOptions,
   type CopySandboxResponse,
   type CreateAndConnectOptions,
+  type CreateNetworkOptions,
+  type NetworkInfo,
+  type NetworkDetails,
   type CreatePtySessionOptions,
   type DaemonInfo,
   type GetOrCreateOptions,
@@ -1094,6 +1097,56 @@ export class Sandbox {
     const client = new SandboxClient(options, /* _internal */ true);
     try {
       return await client.listSnapshots();
+    } finally {
+      client.close();
+    }
+  }
+
+  /** Create a private network. Omit the ID or CIDR for automatic allocation. */
+  static async createNetwork(
+    options?: CreateNetworkOptions & Partial<SandboxClientOptions>,
+  ): Promise<Traced<NetworkInfo>> {
+    const client = new SandboxClient(options, /* _internal */ true);
+    try {
+      return await client.createNetwork(options);
+    } finally {
+      client.close();
+    }
+  }
+
+  /** List private networks in the project. */
+  static async listNetworks(
+    options?: Partial<SandboxClientOptions>,
+  ): Promise<Traced<NetworkInfo[]>> {
+    const client = new SandboxClient(options, /* _internal */ true);
+    try {
+      return await client.listNetworks();
+    } finally {
+      client.close();
+    }
+  }
+
+  /** Get a network and the private address assigned to each member. */
+  static async getNetwork(
+    networkId: string,
+    options?: Partial<SandboxClientOptions>,
+  ): Promise<Traced<NetworkDetails>> {
+    const client = new SandboxClient(options, /* _internal */ true);
+    try {
+      return await client.getNetwork(networkId);
+    } finally {
+      client.close();
+    }
+  }
+
+  /** Delete an empty private network. */
+  static async deleteNetwork(
+    networkId: string,
+    options?: Partial<SandboxClientOptions>,
+  ): Promise<void> {
+    const client = new SandboxClient(options, /* _internal */ true);
+    try {
+      await client.deleteNetwork(networkId);
     } finally {
       client.close();
     }

@@ -93,15 +93,16 @@ pub const WAIT_POLL_MIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
 use models::{
     ArchivedSandboxInfo, ArchivedSandboxesPaginationDirection, ClaimSandboxRequest,
-    CopySandboxResponse, CreateSandboxPoolRequest, CreateSandboxPoolResponse, CreateSandboxRequest,
-    CreateSandboxResponse, CreateSnapshotRequest, CreateSnapshotResponse, DaemonInfo,
-    DetachFileSystemRequest, FileSystemMount, GetSandboxLogsRequest, HealthResponse,
+    CopySandboxResponse, CreateNetworkRequest, CreateSandboxPoolRequest, CreateSandboxPoolResponse,
+    CreateSandboxRequest, CreateSandboxResponse, CreateSnapshotRequest, CreateSnapshotResponse,
+    DaemonInfo, DetachFileSystemRequest, FileSystemMount, GetSandboxLogsRequest, HealthResponse,
     ListArchivedSandboxesParams, ListArchivedSandboxesResponse, ListDirectoryResponse,
-    ListProcessesResponse, ListSandboxPoolsResponse, ListSandboxesResponse, ListSnapshotsResponse,
-    NetworkPolicyUpdate, OutputEvent, OutputResponse, ProcessInfo, RunProcessEvent,
-    SandboxAccepted, SandboxCapability, SandboxInfo, SandboxLogsResponse, SandboxPoolInfo,
-    SandboxPoolRequest, SandboxProcessLogFiltersResponse, SendSignalResponse, SignBlobRequest,
-    SnapshotInfo, SnapshotType, UpdateSandboxPoolRequest, UpdateSandboxRequest,
+    ListNetworksResponse, ListProcessesResponse, ListSandboxPoolsResponse, ListSandboxesResponse,
+    ListSnapshotsResponse, NetworkDetails, NetworkInfo, NetworkPolicyUpdate, OutputEvent,
+    OutputResponse, ProcessInfo, RunProcessEvent, SandboxAccepted, SandboxCapability, SandboxInfo,
+    SandboxLogsResponse, SandboxPoolInfo, SandboxPoolRequest, SandboxProcessLogFiltersResponse,
+    SendSignalResponse, SignBlobRequest, SnapshotInfo, SnapshotType, UpdateSandboxPoolRequest,
+    UpdateSandboxRequest,
 };
 
 pub const DEFAULT_SANDBOX_PROXY_URL: &str = "https://sandbox.tensorlake.ai";
@@ -1019,6 +1020,52 @@ impl SandboxesClient {
             self.client.build_empty_post_request(&uri)?
         };
         self.client.execute_json(req).await
+    }
+
+    /// Create a project network. This POST must not be replayed after delivery.
+    pub async fn create_network(
+        &self,
+        request: &CreateNetworkRequest,
+    ) -> Result<Traced<NetworkInfo>, SdkError> {
+        let uri = self.endpoint("networks");
+        let req = self
+            .client
+            .build_post_json_request(Method::POST, &uri, request)?;
+        self.client.execute_json(req).await
+    }
+
+    pub async fn list_networks(&self) -> Result<Traced<ListNetworksResponse>, SdkError> {
+        let req = self
+            .client
+            .request(Method::GET, &self.endpoint("networks"))
+            .build()?;
+        self.client.execute_read_json(req).await
+    }
+
+    fn network_endpoint(&self, id: &str) -> Result<String, SdkError> {
+        // Keep a caller-supplied ID in one path segment, especially for DELETE.
+        if matches!(id, "" | "." | "..") {
+            return Err(SdkError::ClientError("invalid network ID".into()));
+        }
+        Ok(self.endpoint(&format!("networks/{}", urlencoding::encode(id))))
+    }
+
+    /// Get a network and the private address assigned to each member.
+    pub async fn get_network(&self, id: &str) -> Result<Traced<NetworkDetails>, SdkError> {
+        let req = self
+            .client
+            .request(Method::GET, &self.network_endpoint(id)?)
+            .build()?;
+        self.client.execute_read_json(req).await
+    }
+
+    /// Delete an empty network.
+    pub async fn delete_network(&self, id: &str) -> Result<Traced<()>, SdkError> {
+        let req = self
+            .client
+            .request(Method::DELETE, &self.network_endpoint(id)?)
+            .build()?;
+        Ok(self.client.execute_traced(req).await?.map(|_| ()))
     }
 
     pub async fn get_snapshot(&self, snapshot_id: &str) -> Result<Traced<SnapshotInfo>, SdkError> {

@@ -8,6 +8,7 @@ pub mod image;
 pub mod ls;
 pub mod name;
 pub mod native_ssh;
+pub mod network;
 pub mod port;
 pub mod process;
 pub mod pty;
@@ -30,6 +31,7 @@ use crate::error::{CliError, Result};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use serde::Deserialize;
 use tensorlake::sandboxes::{
+    SandboxesClient,
     models::{GPUResources, NetworkConfig},
     resolve_default_sandbox_proxy_url, resolve_sandbox_proxy_target as resolve_core_proxy_target,
     select_sandbox_proxy_url,
@@ -130,16 +132,25 @@ pub fn apply_proxy_access_settings(
     }
 }
 
-/// Build the CLI's egress policy from its mutually exclusive network modes.
+fn lifecycle_client(ctx: &CliContext) -> Result<SandboxesClient> {
+    Ok(SandboxesClient::new(
+        ctx.scoped_cloud_client()?
+            .with_base_url(&resolve_sandbox_lifecycle_url(&ctx.api_url)),
+        &ctx.namespace,
+        is_localhost(&ctx.api_url),
+    ))
+}
+
+/// Build the sandbox firewall. Inbound rules are independent of internet access.
 ///
-/// A non-empty `allow_out` is itself a default-drop allowlist in the
-/// dataplane while preserving resolver-scoped DNS. `allow_internet_access`
-/// must therefore remain true for `--network-allow`; false is reserved for
-/// the absolute `--no-internet` mode, which also blocks DNS.
+/// Listing internet destinations restricts egress to those destinations and
+/// DNS. Peer virtual IPs alone leave the internet default unchanged.
 pub fn build_network_config(
     no_internet: bool,
     network_allow: &[String],
     network_deny: &[String],
+    allow_in: &[String],
+    deny_in: &[String],
 ) -> Result<Option<NetworkConfig>> {
     if no_internet && (!network_allow.is_empty() || !network_deny.is_empty()) {
         return Err(CliError::usage(
@@ -147,7 +158,12 @@ pub fn build_network_config(
         ));
     }
 
-    if !no_internet && network_allow.is_empty() && network_deny.is_empty() {
+    if !no_internet
+        && network_allow.is_empty()
+        && network_deny.is_empty()
+        && allow_in.is_empty()
+        && deny_in.is_empty()
+    {
         return Ok(None);
     }
 
@@ -155,6 +171,8 @@ pub fn build_network_config(
         allow_internet_access: !no_internet,
         allow_out: network_allow.to_vec(),
         deny_out: network_deny.to_vec(),
+        allow_in: allow_in.to_vec(),
+        deny_in: deny_in.to_vec(),
     }))
 }
 
@@ -656,13 +674,18 @@ mod network_config_tests {
 
     #[test]
     fn no_network_flags_omit_the_policy() {
-        assert_eq!(build_network_config(false, &[], &[]).unwrap(), None);
+        assert_eq!(
+            build_network_config(false, &[], &[], &[], &[]).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn allow_rules_keep_dns_enabled_for_dataplane_allowlist_mode() {
         let allow = vec!["api.example.com".to_string()];
-        let policy = build_network_config(false, &allow, &[]).unwrap().unwrap();
+        let policy = build_network_config(false, &allow, &[], &[], &[])
+            .unwrap()
+            .unwrap();
 
         assert!(policy.allow_internet_access);
         assert_eq!(policy.allow_out, allow);
@@ -672,7 +695,9 @@ mod network_config_tests {
     #[test]
     fn deny_rules_use_default_allow_mode() {
         let deny = vec!["ads.example.com".to_string()];
-        let policy = build_network_config(false, &[], &deny).unwrap().unwrap();
+        let policy = build_network_config(false, &[], &deny, &[], &[])
+            .unwrap()
+            .unwrap();
 
         assert!(policy.allow_internet_access);
         assert!(policy.allow_out.is_empty());
@@ -681,7 +706,9 @@ mod network_config_tests {
 
     #[test]
     fn no_internet_builds_an_absolute_block_policy() {
-        let policy = build_network_config(true, &[], &[]).unwrap().unwrap();
+        let policy = build_network_config(true, &[], &[], &[], &[])
+            .unwrap()
+            .unwrap();
 
         assert!(!policy.allow_internet_access);
         assert!(policy.allow_out.is_empty());
@@ -692,8 +719,8 @@ mod network_config_tests {
     fn no_internet_rejects_allow_and_deny_rules() {
         let rule = vec!["example.com".to_string()];
 
-        assert!(build_network_config(true, &rule, &[]).is_err());
-        assert!(build_network_config(true, &[], &rule).is_err());
+        assert!(build_network_config(true, &rule, &[], &[], &[]).is_err());
+        assert!(build_network_config(true, &[], &rule, &[], &[]).is_err());
     }
 }
 

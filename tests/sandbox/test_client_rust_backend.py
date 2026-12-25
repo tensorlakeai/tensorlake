@@ -1051,12 +1051,18 @@ class TestSandboxClientRustBackend(unittest.TestCase):
         listed = list(client.list())
         self.assertEqual(listed[0].network_policy, expected)
 
-    def test_sandbox_info_ignores_request_side_network_key(self):
-        # ``network`` is the create/update request key. The server never
-        # reports the policy under it, so it must not populate the model.
+    def test_sandbox_info_separates_network_membership_from_policy(self):
         payload = _sandbox_info_payload("sbx-1")
-        payload["network"] = {"allow_internet_access": False}
-        self.assertIsNone(SandboxInfo.model_validate(payload).network_policy)
+        payload["network"] = {
+            "network": "build-net",
+            "address": "10.42.0.10",
+            "cidr": "10.42.0.0/24",
+        }
+        payload["virtual_ip"] = "100.64.0.19"
+        info = SandboxInfo.model_validate(payload)
+        self.assertIsNone(info.network_policy)
+        self.assertEqual(info.network_membership.address, "10.42.0.10")
+        self.assertEqual(info.virtual_ip, "100.64.0.19")
 
     def test_connect_prefers_server_sandbox_url_when_proxy_url_omitted(self):
         client = SandboxClient(api_url="https://api.tensorlake.ai", api_key="k")

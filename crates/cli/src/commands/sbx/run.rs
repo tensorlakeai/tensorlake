@@ -1,5 +1,5 @@
 use crate::auth::context::CliContext;
-use crate::commands::sbx::{apply_proxy_access_settings, build_network_config, sandbox_endpoint};
+use crate::commands::sbx::{apply_proxy_access_settings, sandbox_endpoint};
 use crate::error::{CliError, Result};
 
 #[allow(clippy::too_many_arguments)]
@@ -19,9 +19,7 @@ pub async fn run(
     keep: bool,
     ports: &[u16],
     allow_unauthenticated_access: bool,
-    no_internet: bool,
-    network_allow: &[String],
-    network_deny: &[String],
+    networking: super::network::CreateArgs,
 ) -> Result<()> {
     let client = ctx.client()?;
 
@@ -47,9 +45,7 @@ pub async fn run(
         create_body["image"] = serde_json::Value::String(img.to_string());
     }
     apply_proxy_access_settings(&mut create_body, ports, allow_unauthenticated_access);
-    if let Some(network) = build_network_config(no_internet, network_allow, network_deny)? {
-        create_body["network"] = serde_json::to_value(network)?;
-    }
+    let create_body = networking.apply(create_body)?;
 
     let create_resp = client
         .post(sandbox_endpoint(ctx, "sandboxes"))

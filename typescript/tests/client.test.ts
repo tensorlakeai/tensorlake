@@ -72,6 +72,70 @@ describe("SandboxClient", () => {
     }
   });
 
+  it("keeps client credentials out of network payloads and decodes members", async () => {
+    const network = { id: "build-net", cidr: "10.42.0.0/24", created_at_ms: 123 };
+    const response = (data: object) => ({ traceId: "net", json: JSON.stringify(data) });
+    const stub = installNativeStub({
+      client: {
+        createNetwork: vi.fn(async () => response(network)),
+        listNetworks: vi.fn(async () => response({ networks: [network] })),
+        getNetwork: vi.fn(async () => response({
+          ...network,
+          members_list: [{ sandbox_id: "sbx-1", address: "10.42.0.10" }],
+        })),
+      },
+    });
+    const options = { apiKey: "k" };
+    const created = await Sandbox.createNetwork({ id: network.id, ...options });
+    expect(JSON.parse(stub.client.createNetwork.mock.calls[0][0])).toEqual({ id: network.id });
+    expect(created.createdAtMs).toBe(123);
+    const list = await Sandbox.listNetworks(options);
+    expect(list.traceId).toBe("net");
+    expect(list[0].id).toBe(created.id);
+    const details = await Sandbox.getNetwork(created.id, options);
+    expect(details.membersList[0]).toEqual({ sandboxId: "sbx-1", address: "10.42.0.10" });
+    await Sandbox.deleteNetwork(created.id, options);
+    expect(stub.client.deleteNetwork).toHaveBeenCalledWith("build-net");
+  });
+
+  it("keeps firewall rules separate from membership and virtual IPs", async () => {
+    const membership = { network: "build-net", address: "10.42.0.10" };
+    const stub = installNativeStub({
+      client: {
+        createSandbox: vi.fn(async () => ({
+          traceId: "create",
+          json: JSON.stringify({ sandbox_id: "sbx-1", status: "running" }),
+        })),
+        updateSandbox: vi.fn(async () => ({
+          traceId: "update",
+          json: JSON.stringify({
+            id: "sbx-1",
+            network: { ...membership, cidr: "10.42.0.0/24" },
+            virtual_ip: "100.64.0.19",
+            network_policy: { deny_in: ["10.42.0.1"] },
+          }),
+        })),
+      },
+    });
+    const client = SandboxClient.forLocalhost();
+    try {
+      await client.create({ networkMembership: membership, allowIn: ["100.64.0.18"] });
+      expect(JSON.parse(stub.client.createSandbox.mock.calls[0][0])).toMatchObject({
+        network_membership: membership,
+        network: { allow_in: ["100.64.0.18"] },
+      });
+      const info = await client.update("sbx-1", { network: { denyIn: ["10.42.0.1"] } });
+      expect(JSON.parse(stub.client.updateSandbox.mock.calls[0][1])).toEqual({
+        network: { deny_in: ["10.42.0.1"] },
+      });
+      expect(info.networkMembership?.address).toBe(membership.address);
+      expect(info.virtualIp).toBe("100.64.0.19");
+      expect(info.networkPolicy?.denyIn).toEqual(["10.42.0.1"]);
+    } finally {
+      client.close();
+    }
+  });
+
   describe("create", () => {
     it.each(["create", "queued", "createAndConnect", "Sandbox.create"] as const)(
       "%s configures exposed ports in the initial request",

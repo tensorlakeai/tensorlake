@@ -11,6 +11,8 @@ pub struct UpdateNetworkArgs<'a> {
     pub no_internet: bool,
     pub network_allow: &'a [String],
     pub network_deny: &'a [String],
+    pub allow_in: &'a [String],
+    pub deny_in: &'a [String],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -38,6 +40,8 @@ pub async fn run(
             || args.no_internet
             || !args.network_allow.is_empty()
             || !args.network_deny.is_empty()
+            || !args.allow_in.is_empty()
+            || !args.deny_in.is_empty()
         {
             return Err(CliError::usage(
                 "resource changes cannot be combined with network settings",
@@ -46,7 +50,7 @@ pub async fn run(
         target
             .validate()
             .map_err(|e| CliError::usage(e.to_string()))?;
-        let client = resize::client(ctx)?;
+        let client = super::lifecycle_client(ctx)?;
         let request = UpdateSandboxRequest {
             auto_resume: None,
             resources: Some(target),
@@ -128,7 +132,11 @@ pub async fn run(
 
 fn build_update_request(args: UpdateNetworkArgs<'_>) -> Result<UpdateSandboxRequest> {
     if args.clear_network
-        && (args.no_internet || !args.network_allow.is_empty() || !args.network_deny.is_empty())
+        && (args.no_internet
+            || !args.network_allow.is_empty()
+            || !args.network_deny.is_empty()
+            || !args.allow_in.is_empty()
+            || !args.deny_in.is_empty())
     {
         return Err(CliError::usage(
             "--clear-network cannot be combined with replacement network settings",
@@ -138,8 +146,14 @@ fn build_update_request(args: UpdateNetworkArgs<'_>) -> Result<UpdateSandboxRequ
     let network = if args.clear_network {
         NetworkPolicyUpdate::Clear
     } else {
-        let config = build_network_config(args.no_internet, args.network_allow, args.network_deny)?
-            .ok_or_else(|| CliError::usage("provide a network setting or use --clear-network"))?;
+        let config = build_network_config(
+            args.no_internet,
+            args.network_allow,
+            args.network_deny,
+            args.allow_in,
+            args.deny_in,
+        )?
+        .ok_or_else(|| CliError::usage("provide a network setting or use --clear-network"))?;
         NetworkPolicyUpdate::Set(config)
     };
 
@@ -171,6 +185,8 @@ mod tests {
             no_internet: false,
             network_allow: &allow,
             network_deny: &deny,
+            allow_in: &[],
+            deny_in: &[],
         });
 
         assert_eq!(request["network"]["allow_internet_access"], true);
@@ -186,6 +202,8 @@ mod tests {
             no_internet: true,
             network_allow: &[],
             network_deny: &[],
+            allow_in: &[],
+            deny_in: &[],
         });
 
         assert_eq!(request["network"]["allow_internet_access"], false);
@@ -202,6 +220,8 @@ mod tests {
             no_internet: false,
             network_allow: &[],
             network_deny: &deny,
+            allow_in: &[],
+            deny_in: &[],
         });
 
         assert_eq!(request["network"]["allow_internet_access"], true);
@@ -216,6 +236,8 @@ mod tests {
             no_internet: false,
             network_allow: &[],
             network_deny: &[],
+            allow_in: &[],
+            deny_in: &[],
         });
 
         assert_eq!(request["network"], serde_json::Value::Null);
@@ -228,6 +250,8 @@ mod tests {
             no_internet: false,
             network_allow: &[],
             network_deny: &[],
+            allow_in: &[],
+            deny_in: &[],
         });
 
         assert!(result.is_err());
@@ -241,6 +265,8 @@ mod tests {
             no_internet: false,
             network_allow: &[],
             network_deny: &deny,
+            allow_in: &[],
+            deny_in: &[],
         });
 
         assert!(result.is_err());
@@ -254,6 +280,8 @@ mod tests {
             no_internet: true,
             network_allow: &allow,
             network_deny: &[],
+            allow_in: &[],
+            deny_in: &[],
         });
 
         assert!(result.is_err());

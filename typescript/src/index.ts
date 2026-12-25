@@ -178,6 +178,12 @@ export type {
 export type {
   ContainerResourcesInfo,
   NetworkConfig,
+  CreateNetworkOptions,
+  NetworkInfo,
+  NetworkDetails,
+  NetworkMember,
+  NetworkMembership,
+  NetworkAttachment,
   FileSystemMount,
   AttachFileSystemOptions,
   ClaimSandboxOptions,

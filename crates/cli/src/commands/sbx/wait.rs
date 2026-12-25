@@ -19,7 +19,7 @@ pub async fn run(
     resize_generation: Option<u64>,
 ) -> Result<()> {
     if let Some(generation) = resize_generation {
-        let client = super::resize::client(ctx)?;
+        let client = super::lifecycle_client(ctx)?;
         let completed = super::resize::wait(&client, sandbox_id, generation, timeout, None).await?;
         super::resize::print_completed(&completed);
         super::resize::print_id(&completed);

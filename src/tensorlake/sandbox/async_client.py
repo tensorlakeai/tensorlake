@@ -56,6 +56,7 @@ from .models import (
     ClaimSandboxRequest,
     ClearNetworkPolicy,
     CopySandboxResponse,
+    CreateNetworkRequest,
     CreateSandboxPoolResponse,
     CreateSandboxResources,
     CreateSandboxResponse,
@@ -64,10 +65,14 @@ from .models import (
     GpuModel,
     GpuRequest,
     ListArchivedSandboxesResponse,
+    ListNetworksResponse,
     ListSandboxesResponse,
     ListSandboxPoolsResponse,
     ListSnapshotsResponse,
     NetworkConfig,
+    NetworkDetails,
+    NetworkInfo,
+    NetworkMembership,
     SandboxCapability,
     SandboxInfo,
     SandboxLogLevel,
@@ -292,6 +297,9 @@ class AsyncSandboxClient:
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> Traced[CreateSandboxResponse]: ...
 
     @overload
@@ -319,6 +327,9 @@ class AsyncSandboxClient:
         auto_resume: bool | None = None,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> AsyncPendingSandbox: ...
 
     async def create(
@@ -345,6 +356,9 @@ class AsyncSandboxClient:
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> "Traced[CreateSandboxResponse] | AsyncPendingSandbox":
         """Create a new standalone sandbox.
 
@@ -369,6 +383,9 @@ class AsyncSandboxClient:
                 allow_internet_access=allow_internet_access,
                 allow_out=allow_out,
                 deny_out=deny_out,
+                allow_in=allow_in,
+                deny_in=deny_in,
+                network_membership=network_membership,
                 snapshot_id=snapshot_id,
                 allow_unauthenticated_access=allow_unauthenticated_access,
                 exposed_ports=exposed_ports,
@@ -391,6 +408,9 @@ class AsyncSandboxClient:
             allow_internet_access=allow_internet_access,
             allow_out=allow_out,
             deny_out=deny_out,
+            allow_in=allow_in,
+            deny_in=deny_in,
+            network_membership=network_membership,
             snapshot_id=snapshot_id,
             allow_unauthenticated_access=allow_unauthenticated_access,
             exposed_ports=exposed_ports,
@@ -459,6 +479,9 @@ class AsyncSandboxClient:
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> AsyncPendingSandbox:
         """Send the create with ``wait=False`` and return the pending handle,
         bound to this client so ``ready()`` / ``status()`` work."""
@@ -474,6 +497,9 @@ class AsyncSandboxClient:
             allow_internet_access=allow_internet_access,
             allow_out=allow_out,
             deny_out=deny_out,
+            allow_in=allow_in,
+            deny_in=deny_in,
+            network_membership=network_membership,
             snapshot_id=snapshot_id,
             allow_unauthenticated_access=allow_unauthenticated_access,
             exposed_ports=exposed_ports,
@@ -768,7 +794,7 @@ class AsyncSandboxClient:
                 cannot be combined with resource resizing.
             exposed_ports: User ports routable through the sandbox proxy.
                 Port 9501 is reserved for sandbox management.
-            network: Egress network policy. Omit to leave it unchanged, pass a
+            network: Ingress and egress firewall policy. Omit to leave it unchanged, pass a
                 NetworkConfig to replace it atomically, or CLEAR_NETWORK_POLICY
                 to restore unrestricted egress. Unresolvable destinations
                 reject the update and leave the previous policy enforced.
@@ -1175,6 +1201,46 @@ class AsyncSandboxClient:
                 raise SandboxNotFoundError(sandbox_id) from None
             _raise_as_sandbox_error(e)
 
+    async def create_network(
+        self, id: str | None = None, *, cidr: str | None = None
+    ) -> Traced[NetworkInfo]:
+        """Create a private network. Omit the ID or range to let Tensorlake assign it."""
+        request = CreateNetworkRequest(id=id, cidr=cidr)
+        try:
+            trace_id, response = await self._rust_client.create_network_async(
+                request.model_dump_json(exclude_none=True)
+            )
+            return Traced(trace_id, NetworkInfo.model_validate_json(response))
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
+    async def list_networks(self) -> TracedIterator[NetworkInfo]:
+        """List private networks in the project."""
+        try:
+            trace_id, response = await self._rust_client.list_networks_json_async()
+            data = ListNetworksResponse.model_validate_json(response)
+            return TracedIterator(trace_id, data.networks)
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
+    async def get_network(self, network_id: str) -> Traced[NetworkDetails]:
+        """Get the network and the private address of each member."""
+        try:
+            trace_id, response = await self._rust_client.get_network_json_async(
+                network_id
+            )
+            return Traced(trace_id, NetworkDetails.model_validate_json(response))
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
+    async def delete_network(self, network_id: str) -> Traced[None]:
+        """Delete an empty private network."""
+        try:
+            trace_id = await self._rust_client.delete_network_async(network_id)
+            return Traced(trace_id, None)
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
     async def get_snapshot(self, snapshot_id: str) -> Traced[SnapshotInfo]:
         try:
             trace_id, response_json = await self._rust_client.get_snapshot_json_async(
@@ -1544,6 +1610,9 @@ class AsyncSandboxClient:
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> "AsyncSandbox":
         """Create a sandbox, wait for it to start, and return a connection.
 
@@ -1555,6 +1624,14 @@ class AsyncSandboxClient:
         ``cancel_on_timeout=True`` for the previous delete-then-raise
         behaviour, or ``max_pending_secs`` for a server-side bound.
         """
+        if pool_id is not None and (
+            network_membership is not None
+            or allow_in is not None
+            or deny_in is not None
+        ):
+            raise SandboxError(
+                "Network membership and inbound rules cannot be set when claiming a pool sandbox"
+            )
         if pool_id is not None and (
             allow_unauthenticated_access is not None or exposed_ports is not None
         ):
@@ -1602,6 +1679,9 @@ class AsyncSandboxClient:
                     allow_internet_access=allow_internet_access,
                     allow_out=allow_out,
                     deny_out=deny_out,
+                    allow_in=allow_in,
+                    deny_in=deny_in,
+                    network_membership=network_membership,
                     snapshot_id=snapshot_id,
                     allow_unauthenticated_access=allow_unauthenticated_access,
                     exposed_ports=exposed_ports,
