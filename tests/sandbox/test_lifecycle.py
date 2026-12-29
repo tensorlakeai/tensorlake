@@ -71,12 +71,19 @@ def _poll_sandbox_status(
     )
 
 
+def _is_running_container(container: PoolContainerInfo) -> bool:
+    """Return True when a pool container is in the running state."""
+    return container.state.lower() == "running"
+
+
 def _poll_pool_containers(
     client: SandboxClient,
     pool_id: str,
     min_count: int,
     timeout: float = 120.0,
     interval: float = 1.0,
+    *,
+    require_running: bool = False,
 ) -> list[PoolContainerInfo]:
     """Poll until the pool has at least *min_count* containers or times out."""
     deadline = time.time() + timeout
@@ -84,12 +91,19 @@ def _poll_pool_containers(
     while time.time() < deadline:
         detail = client.get_pool(pool_id)
         containers = detail.containers or []
-        if len(containers) >= min_count:
+        ready = (
+            [c for c in containers if _is_running_container(c)]
+            if require_running
+            else containers
+        )
+        if len(ready) >= min_count:
             return containers
         time.sleep(interval)
+    summary = [(c.id, c.state, c.sandbox_id) for c in containers]
     raise TimeoutError(
-        f"Pool {pool_id} did not reach {min_count} containers within {timeout}s "
-        f"(last count: {len(containers)})"
+        f"Pool {pool_id} did not reach {min_count} "
+        f"{'running ' if require_running else ''}containers within {timeout}s "
+        f"(last containers: {summary})"
     )
 
 
@@ -634,10 +648,16 @@ class TestWarmContainers(BaseSandboxTest):
     def test_2_warm_container_is_created(self):
         """Exactly one warm container should be spun up, unassigned."""
         self.assertIsNotNone(self.__class__.pool_id, "Depends on test_1")
+        # Pool claims require a running warm container.
         containers = _poll_pool_containers(
-            self.client, self.__class__.pool_id, min_count=1, timeout=60
+            self.client,
+            self.__class__.pool_id,
+            min_count=1,
+            timeout=60,
+            require_running=True,
         )
         self.assertEqual(len(containers), 1)
+        self.assertTrue(_is_running_container(containers[0]))
         self.assertIsNone(containers[0].sandbox_id)
         self.__class__.warm_container_id = containers[0].id
 
@@ -783,7 +803,11 @@ class TestMaxContainers(BaseSandboxTest):
     def test_2_warm_container_created(self):
         self.assertIsNotNone(self.__class__.pool_id, "Depends on test_1")
         containers = _poll_pool_containers(
-            self.client, self.__class__.pool_id, min_count=1, timeout=60
+            self.client,
+            self.__class__.pool_id,
+            min_count=1,
+            timeout=60,
+            require_running=True,
         )
         self.assertEqual(len(containers), 1)
         self.assertIsNone(containers[0].sandbox_id)
@@ -802,11 +826,15 @@ class TestMaxContainers(BaseSandboxTest):
         )
         self.assertEqual(status, SandboxStatus.RUNNING)
 
-        # Wait for the reconciler to create a replacement warm container
-        # before creating sandbox 2, so it can claim the warm rather than
-        # needing an on-demand container.
+        # Wait for the reconciler to create a running replacement warm
+        # container before creating sandbox 2, so it can claim the warm
+        # container instead of creating an on-demand container.
         _poll_pool_containers(
-            self.client, self.__class__.pool_id, min_count=2, timeout=60
+            self.client,
+            self.__class__.pool_id,
+            min_count=2,
+            timeout=60,
+            require_running=True,
         )
 
         # Sandbox 2 claims the replacement warm container.
@@ -959,7 +987,11 @@ class TestSandboxTimeout(BaseSandboxTest):
         self.assertIsNotNone(self.__class__.pool_id, "Depends on test_1")
 
         _poll_pool_containers(
-            self.client, self.__class__.pool_id, min_count=1, timeout=60
+            self.client,
+            self.__class__.pool_id,
+            min_count=1,
+            timeout=60,
+            require_running=True,
         )
 
         resp = self.client.claim(self.__class__.pool_id)
